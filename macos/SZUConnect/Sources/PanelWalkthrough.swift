@@ -216,7 +216,7 @@ private struct WalkCard: View {
     let step: WalkStop
     let detail: String
     let action: (Int) -> Void
-    private var palette = PanelPalette()
+    var palette = PanelPalette()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric private var scale: CGFloat = 1
 

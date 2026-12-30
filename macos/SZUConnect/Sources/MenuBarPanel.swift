@@ -72,7 +72,7 @@ private struct PanelContents: View {
     @ObservedObject var model: AppModel
     @ObservedObject var wifi: WiFiRecoveryController
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private var palette = PanelPalette()
+    var palette = PanelPalette()
     @State private var scrub: PanelTimeline.Point?
     @State private var lowerTop: CGFloat = 0
     private static let panelSpace = "dashboardContent"

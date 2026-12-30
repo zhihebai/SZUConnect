@@ -38,7 +38,7 @@ private struct PreferencesForm: View {
     @State private var editingAccount = false
     @State private var pointerSelection: PreferencePane?
     @FocusState private var focused: PreferencePane?
-    private var palette = PanelPalette()
+    var palette = PanelPalette()
 
     private func select(_ tab: PreferencePane, byPointer: Bool = false) {
         // Tab can move focus independently of the currently selected pane.

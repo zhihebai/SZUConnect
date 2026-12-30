@@ -339,7 +339,7 @@ private struct HistoryEntry: View, Equatable {
     }
 
     @State private var hover = false
-    private var palette = PanelPalette()
+    var palette = PanelPalette()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {

@@ -223,7 +223,7 @@ private struct ControlFace: ViewModifier {
     var pressed: Bool
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduce
-    private var palette = PanelPalette()
+    var palette = PanelPalette()
 
     func body(content: Content) -> some View {
         let colored = prominent || destructive
@@ -289,7 +289,7 @@ private struct PanelField: ViewModifier {
     let radius: CGFloat
     let focused: Bool
     let invalid: Bool
-    private var palette = PanelPalette()
+    var palette = PanelPalette()
     @Environment(\.isFocused) private var isFocused
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .circular)
@@ -351,7 +351,7 @@ struct PanelToggle: ToggleStyle {
         let on: Bool
         let compact: Bool
         let enabled: Bool
-        private var palette = PanelPalette()
+        var palette = PanelPalette()
         @Environment(\.accessibilityReduceMotion) private var reduce
         func makeBody(configuration: Configuration) -> some View {
             let side: CGFloat = compact ? 12 : 14

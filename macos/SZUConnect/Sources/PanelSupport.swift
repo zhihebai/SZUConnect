@@ -141,7 +141,7 @@ struct PanelHelp: View {
 struct PanelAbout: View {
     @ObservedObject var session: PanelSession
     @State private var mailCopied = false
-    private var palette = PanelPalette()
+    var palette = PanelPalette()
     private let licenses = OpenSourceLicenses.documents()
 
     var body: some View {
