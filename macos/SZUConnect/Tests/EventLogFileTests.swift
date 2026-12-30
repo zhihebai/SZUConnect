@@ -11,6 +11,9 @@ import Foundation
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let url = folder.appendingPathComponent("events.json")
+        let legacy = ConnectionEvent(date: Date(), message: "连接已刷新 · 12:30")
+        check(legacy.displayMessage == "连接已刷新，12:30" && legacy.message == "连接已刷新 · 12:30",
+              "History formats old messages without rewriting stored text")
         let events = (0..<301).map { ConnectionEvent(date: Date(), message: "fixture \($0)") }
         try JSONEncoder().encode(events).write(to: url)
         let loaded = try EventLogFile.read(from: url)
@@ -71,6 +74,7 @@ import Foundation
                   "Previous reviewed failure wording remains visible after loading a saved event log")
         }
         let uncertainBodies = [
+            "登录请求可能已到达服务器，暂时无法确认结果。请先做一次完整检测。",
             "登录已经提交，结果还没确认。先做一次完整检测。",
             "登录请求已发出，但暂未收到结果。请先做一次完整检测。",
             "暂时无法确认登录结果，请先做一次完整检测。",
@@ -174,6 +178,23 @@ import Foundation
         dormitoryAuthentication.area = "dormitory"; dormitoryAuthentication.path = "/eportal/portal/login"
         dormitoryAuthentication.acID = nil; dormitoryAuthentication.httpStatus = nil; dormitoryAuthentication.serverCode = nil
         check(dormitoryAuthentication.valid, "Dormitory submissions allow unavailable optional metadata")
+        var writer = EventLogFile.FileEncoder()
+        let edit = ConnectionEvent(id: combined.id, date: eventTime, message: "quoted \" slash / line\n换行")
+        let full = (0..<300).map { ConnectionEvent(date: eventTime, message: "event \($0)") }
+        let snapshots = [[combined], [edit, combined], [edit], full, [combined] + full.dropLast(),
+                         [authenticationEvent, edit], [edit, authenticationEvent], [], [combined]]
+        for rows in snapshots {
+            let encoded = try writer.encode(rows)
+            let readBack = try JSONDecoder().decode([ConnectionEvent].self, from: encoded)
+            check(readBack == rows, "Rolling snapshots must preserve every field, order, duplicate ID and escape")
+        }
+        do {
+            _ = try writer.encode([edit, ConnectionEvent(date: Date(timeIntervalSinceReferenceDate: .infinity), message: "invalid")])
+            check(false, "An invalid date must fail before replacement")
+        } catch is EncodingError {
+            let recovered = try JSONDecoder().decode([ConnectionEvent].self, from: writer.encode([combined]))
+            check(recovered == [combined], "An unsuccessful encode must leave the writer usable")
+        }
         print("\(passed) disposable-file event-store assertions passed. No formal user data or network was accessed.")
     }
 }

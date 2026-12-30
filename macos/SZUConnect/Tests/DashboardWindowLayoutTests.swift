@@ -21,55 +21,6 @@ private struct LayoutTestPage: View {
     }
 }
 
-@MainActor
-private final class LayoutTestToolbar: NSObject, NSToolbarDelegate {
-    let toolbar = NSToolbar(identifier: "layout-test.toolbar")
-    private let item = NSToolbarItem(itemIdentifier: NSToolbarItem.Identifier("navigation"))
-
-    override init() {
-        let content = HStack(spacing: 8) {
-            Text("深大随连").fixedSize()
-            Spacer(minLength: 8)
-            ForEach(["连接", "记录", "设置"], id: \.self) { title in
-                Button(title) {}.frame(minWidth: 74, minHeight: 32)
-            }
-            Spacer(minLength: 8)
-            Button("?") {}.frame(width: 36, height: 36)
-        }.frame(minWidth: DashboardLayout.toolbarMinimumWidth, maxWidth: .infinity)
-            .frame(height: DashboardLayout.toolbarHeight)
-        let hostingView = NSHostingView(rootView: content)
-        hostingView.sizingOptions = []
-        hostingView.translatesAutoresizingMaskIntoConstraints = false
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: DashboardLayout.toolbarMinimumWidth,
-                                            height: DashboardLayout.toolbarHeight))
-        container.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(hostingView)
-        NSLayoutConstraint.activate([
-            container.widthAnchor.constraint(greaterThanOrEqualToConstant: DashboardLayout.toolbarMinimumWidth),
-            container.widthAnchor.constraint(lessThanOrEqualToConstant: 100_000),
-            container.heightAnchor.constraint(equalToConstant: DashboardLayout.toolbarHeight),
-            hostingView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            hostingView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            hostingView.topAnchor.constraint(equalTo: container.topAnchor),
-            hostingView.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-        ])
-        container.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        item.view = container
-        item.isBordered = false
-        item.visibilityPriority = .high
-        toolbar.allowsUserCustomization = false
-        toolbar.autosavesConfiguration = false
-        toolbar.displayMode = .iconOnly
-        super.init()
-        toolbar.delegate = self
-    }
-
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [item.itemIdentifier] }
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [item.itemIdentifier] }
-    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
-                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? { item }
-}
-
 @main
 @MainActor
 struct DashboardWindowLayoutTests {
@@ -101,87 +52,118 @@ struct DashboardWindowLayoutTests {
                               backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.titleVisibility = .hidden
-        window.toolbarStyle = .unified
         window.tabbingMode = .disallowed
-        let host = DashboardLayout.makeHostingView(LayoutTestPage(state: state))
-        window.contentView = host
-        let toolbar = LayoutTestToolbar()
-        window.toolbar = toolbar.toolbar
+        window.minSize = NSSize(width: DashboardLayout.minimumWindowSize.width, height: 132)
+        // Detached panels let the controller size the window, independent of SwiftUI's ideal size.
+        func install<Content: View>(_ view: Content) -> NSHostingView<Content> {
+            let host = NSHostingView(rootView: view)
+            host.sizingOptions = []
+            host.frame = NSRect(origin: .zero, size: window.frame.size)
+            host.autoresizingMask = [.width, .height]
+            let background = NSVisualEffectView(frame: host.frame)
+            background.material = .windowBackground
+            background.blendingMode = .behindWindow
+            background.state = .active
+            background.addSubview(host)
+            window.contentView = background
+            return host
+        }
+        _ = install(LayoutTestPage(state: state))
         settle(window)
         evidence("initial", window)
-        expect(window.minSize.width >= 500 && window.minSize.height >= 520, "Native minimum survives initial SwiftUI layout")
-
-        // This reproduces a drag/programmatic resize below the limit after initial layout.
-        window.setFrame(NSRect(x: 200, y: 200, width: 320, height: 400), display: false)
+        expect(window.minSize.width == 300 && window.minSize.height == 132, "Native minimum survives initial SwiftUI layout")
+        expect(window.toolbar == nil, "Floating panel never depends on toolbar overflow")
+        let narrow = DashboardLayout.fit(width: 210, height: 310, top: NSPoint(x: 200, y: 510),
+                                         visible: NSRect(x: 0, y: 0, width: 1024, height: 768))
+        window.setFrame(narrow, display: false)
         settle(window)
-        evidence("small-request", window)
-        expect(window.frame.width >= 500 && window.frame.height >= 520, "Undersized requests cannot leave a narrow native window")
-        expect(window.toolbar?.visibleItems?.count == 1, "The navigation group stays visible at minimum width")
-
-        let usableScreen = window.screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let narrowSavedFrame = NSRect(x: usableScreen.minX + 60, y: usableScreen.maxY - 460, width: 320, height: 400)
-        DashboardLayout.restoreFrame(narrowSavedFrame, in: window)
-        settle(window)
-        evidence("restored-small", window)
-        expect(window.frame.width >= 500 && window.frame.height >= 520, "An old narrow saved frame is repaired")
-        expect(abs(window.frame.maxY - narrowSavedFrame.maxY) < 1, "Growing a restored frame preserves its top edge")
-
-        window.setFrame(NSRect(x: usableScreen.minX + 60, y: usableScreen.maxY - 760, width: 720, height: 700), display: false)
-        settle(window)
-        let userFrame = window.frame
-        DashboardLayout.restoreFrame(userFrame, in: window)
-        settle(window)
-        expect(window.frame == userFrame, "Restoring a valid user frame keeps its size and position")
+        expect(window.frame.width == 300, "A narrow panel request retains the 300 point content width")
+        let usable = window.screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1024, height: 768)
+        let userFrame = DashboardLayout.fit(width: 420, height: 450,
+            top: NSPoint(x: usable.minX + 30, y: usable.maxY - 60), visible: usable)
+        window.setFrame(userFrame, display: false)
         state.expanded = true
         settle(window)
-        evidence("long-page", window)
-        expect(window.frame == userFrame, "Changing to long content and a larger ideal size does not resize the window")
-        state.expanded = false
-        settle(window)
-        expect(window.frame == userFrame, "Returning to short content does not resize the window")
-
-        window.contentView = DashboardLayout.makeHostingView(LayoutTestPage(state: state))
-        settle(window)
-        expect(window.frame == userFrame, "Recreating the content host preserves the user frame")
-        window.toolbar = nil
-        settle(window)
-        window.toolbar = toolbar.toolbar
-        settle(window)
-        DashboardLayout.restoreFrame(narrowSavedFrame, in: window)
-        settle(window)
-        evidence("reattached", window)
-        expect(window.frame.width >= 500 && window.toolbar?.visibleItems?.count == 1, "Replacing content and toolbar preserves the minimum and navigation")
-
-        guard let fallbackScreen = window.screen ?? NSScreen.main else {
-            preconditionFailure("Native window layout tests require an available display")
+        expect(window.frame == userFrame, "Expanding content leaves the detached window at its requested size")
+        let other = NSRect(x: -1920, y: -220, width: 1920, height: 1010)
+        for width: CGFloat in [180, 300, 559, 560, 680, 2400] {
+            for height: CGFloat in [141, 310, 581, 1500] {
+                for origin in [NSPoint(x: -2500, y: 60), NSPoint(x: -200, y: 900), NSPoint(x: -1020, y: -110)] {
+                    let frame = DashboardLayout.fit(width: width, height: height, top: origin, visible: other)
+                    expect(other.contains(frame) && frame.width == min(other.width, max(300, width)) &&
+                           frame.height == min(other.height, height), "Expansion stays reachable on a negative-coordinate display")
+                }
+            }
         }
-        let fallbackVisibleFrame = fallbackScreen.visibleFrame
-        let removedDisplayX = (NSScreen.screens.map { $0.visibleFrame.maxX }.max() ?? fallbackVisibleFrame.maxX) + 2000
-        let removedDisplayFrame = NSRect(x: removedDisplayX, y: fallbackVisibleFrame.maxY - 660, width: 720, height: 600)
-        DashboardLayout.restoreFrame(removedDisplayFrame, in: window)
+        let preferred = DashboardLayout.fit(width: 300, height: 430, top: NSPoint(x: 10, y: 660), visible: NSRect(x: 0, y: 0, width: 1024, height: 760))
+        expect(preferred.minX == 10 && preferred.maxY == 660, "The status item stays aligned while content expands")
+        expect(DashboardLayout.splitWidth == 560 && DashboardLayout.expandedWidth == 680 && DashboardLayout.detachDistance == 18,
+               "The split, zoom and drag thresholds are independent")
+        let removedDisplay = NSPoint(x: usable.maxX + 2000, y: usable.maxY - 60)
+        for width in [userFrame.width, usable.width + 200] {
+            let frame = DashboardLayout.fit(width: width, height: 420, top: removedDisplay, visible: usable)
+            window.setFrame(frame, display: false)
+            settle(window)
+            evidence("removed-display", window)
+            expect(usable.contains(window.frame), "A removed display cannot leave the panel off screen")
+            expect(window.frame.width == min(width, usable.width), "Only oversized panels shrink to fit")
+            expect(window.toolbar == nil, "Resizing does not recreate navigation")
+        }
+        window.setFrame(userFrame, display: false)
         settle(window)
-        evidence("removed-display", window)
-        expect(window.frame.minX >= fallbackVisibleFrame.minX && window.frame.maxX <= fallbackVisibleFrame.maxX,
-               "A frame from a removed display returns horizontally inside the current display")
-        expect(window.frame.maxY <= fallbackVisibleFrame.maxY && window.frame.maxY > fallbackVisibleFrame.minY,
-               "A restored off-screen window has an accessible titlebar")
-        expect(window.frame.size == removedDisplayFrame.size, "Recovering an off-screen frame preserves its valid size")
-        expect(window.toolbar?.visibleItems?.count == 1, "Navigation stays visible after recovering a removed display")
-
-        let oversizedFrame = NSRect(x: removedDisplayX, y: fallbackVisibleFrame.maxY - 660,
-                                    width: fallbackVisibleFrame.width + 200, height: 600)
-        DashboardLayout.restoreFrame(oversizedFrame, in: window)
+        expect(window.frame == userFrame, "The original size and position remain usable")
+        // A new tab or window may replace the scroll view entirely.
+        let marker = NSView()
+        let position = DashboardScrollPosition(followsEnd: true)
+        position.attach(marker)
+        position.record(520, limit: 500, from: marker)
+        expect(position.atEnd && position.offset == 500, "A bounce past the last item preserves the bottom anchor")
+        position.record(450, limit: 500, from: marker)
+        expect(!position.atEnd && position.offset == 450, "Scrolling away cancels the bottom anchor")
+        position.record(0, limit: 0, from: marker)
+        expect(!position.atEnd, "An unscrollable pane does not pin the end")
+        position.record(500, limit: 500, from: marker)
+        position.reset()
+        expect(!position.atEnd && position.offset == 0, "Reset clears both parts of the bookmark")
+        let first = DashboardScrollPosition()
+        let second = DashboardScrollPosition()
+        func mount(_ bookmark: DashboardScrollPosition, height: CGFloat = 1900) -> NSScrollView {
+            let page = ScrollView {
+                Rectangle().frame(height: height)
+                    .background { DashboardScrollMarker(position: bookmark) }
+            }
+            let host = install(page)
+            settle(window)
+            func find(_ view: NSView) -> NSScrollView? {
+                if let scroll = view as? NSScrollView { return scroll }
+                for child in view.subviews { if let match = find(child) { return match } }
+                return nil
+            }
+            guard let scroll = find(host) else { preconditionFailure("Expected a native scroll view") }
+            return scroll
+        }
+        func offset(_ scroll: NSScrollView) -> CGFloat {
+            scroll.contentView.bounds.minY + scroll.contentInsets.top
+        }
+        let left = mount(first)
+        left.contentView.scroll(to: NSPoint(x: 0, y: 245))
         settle(window)
-        evidence("oversized-display", window)
-        expect(window.frame.minX == fallbackVisibleFrame.minX, "An oversized restored window aligns its left edge with the display")
-        expect(window.frame.width == oversizedFrame.width, "An oversized restored window keeps the user's width")
-        DashboardLayout.restoreFrame(userFrame, in: window)
+        expect(abs(first.offset - 245 - left.contentInsets.top) <= 1, "Record scroll movement without redrawing SwiftUI")
+        let right = mount(second)
+        expect(abs(offset(right)) <= 1, "New pages start at the beginning")
+        right.contentView.scroll(to: NSPoint(x: 0, y: 602))
         settle(window)
-        expect(window.frame == userFrame, "A valid frame remains unchanged after recovering off-screen windows")
-        let beforeInvalidFrame = window.frame
-        DashboardLayout.restoreFrame(NSRect(x: CGFloat.nan, y: 0, width: 720, height: 680), in: window)
-        expect(window.frame == beforeInvalidFrame, "Invalid saved coordinates do not reach AppKit")
-        withExtendedLifetime(toolbar) {}
+        expect(abs(second.offset - 602 - right.contentInsets.top) <= 1, "Record a second page independently")
+        let returned = mount(first)
+        expect(abs(returned.contentView.bounds.minY - 245) <= 1, "Restore the original reading position")
+        left.contentView.scroll(to: NSPoint(x: 0, y: 480))
+        settle(window)
+        expect(abs(first.offset - 245 - returned.contentInsets.top) <= 1, "A retired view cannot overwrite the new position")
+        let short = mount(second, height: 800)
+        let end = max(0, (short.documentView?.bounds.height ?? 0) - short.contentView.bounds.height)
+        expect(abs(short.contentView.bounds.minY - end) <= 1, "Bound the offset to the new content height")
+        first.reset()
+        expect(abs(offset(mount(first))) <= 1, "An explicit destination supersedes a saved position")
         print("Dashboard window layout: \(count) passed")
     }
 }

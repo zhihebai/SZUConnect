@@ -81,7 +81,7 @@ struct AccountDeletionAppModelTests {
                              credentialDeletion: { try await failing.delete() })
         failed.setMonitoringMode(.recover)
         await failed.deleteSavedCredentials()
-        expect(failed.credentialsDeletionFailed && failed.hasSavedCredentials && failed.automaticRecoveryPaused,
+        expect(failed.credentialsDeletionFailed && failed.hasSavedCredentials && failed.pausedForAutomatic,
                "Failure keeps the saved snapshot, pauses automatic login and exposes a retry")
         await failed.deleteSavedCredentials()
         expect(await failing.calls == 2, "A failed deletion remains retryable")

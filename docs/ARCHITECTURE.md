@@ -8,7 +8,10 @@
 
 | 模块 | 职责 |
 | --- | --- |
-| `AppModel` | 在主线程管理应用状态 |
+| `PanelController`、`PanelSession` | 管理菜单栏、浮窗和独立窗口，将用户操作交给模型 |
+| `MenuBarPanel`、`PanelDetails`、`PanelHistory` | 显示当前连接、校园登录、互联网检测和历史记录 |
+| `PanelPreferences`、`PanelWalkthrough` | 管理设置与新手引导 |
+| `AppModel` | 维护连接状态，调度检测和认证 |
 | `ConnectionPolicy`、`RecoveryHolds` | 管理提交、暂停、冷却和取消 |
 | `PortalClient` | 发现登录页面，完成校园认证 |
 | `CampusPhysicalNetwork`、`CampusPhysicalTransport`、`CampusPhysicalCurl` | 核验物理绑定，处理关联 DNS、受限加密解析和固定目标传输 |
@@ -18,7 +21,7 @@
 
 `ConnectionHealth`、`InternetCheck` 和 `WebsiteDiagnostics` 汇总检测结果，SwiftUI 页面读取状态及共享资源。SRun 编码由 C++ 实现。
 
-记录页只按事件和采样数据更新，搜索、筛选及选中状态由页面管理；检测进度等无关状态不触发历史统计重算。导出时仍读取最新诊断结果。
+历史记录按事件和采样数据分组，搜索和筛选只改变显示范围。导出时读取最新诊断结果。
 
 网络快照在一次采集内合并同名网卡的索引查询，下一次重新读取。此优化不缓存校园身份或认证资格；请求前后的独立网络检查继续执行。
 

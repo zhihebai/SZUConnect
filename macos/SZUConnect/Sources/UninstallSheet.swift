@@ -17,66 +17,68 @@ struct AppUninstallSheet: View {
     @FocusState private var cancelFocused: Bool
 
     var body: some View {
-        AppConfirmationSheet(
-            title: SharedCopy.t("uninstall.title"),
-            height: confirmationHeight,
-            allowsClosing: !controller.running,
-            closeIdentifier: "uninstall.close",
-            close: cancel
-        ) {
+        VStack(spacing: 12) {
+            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 52, height: 52)
+                .accessibilityHidden(true)
+            Text(SharedCopy.t("workspace.panel.uninstallTitle")).panelFont(13, weight: .semibold)
             Text(SharedCopy.t("uninstall.detail"))
-                .fixedSize(horizontal: false, vertical: true)
-            Text(SharedCopy.t("uninstall.mac.location"))
-                .font(AppFont.callout)
-                .foregroundStyle(Color.token("textSecondary"))
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("uninstall.location")
-            SettingToggleRow(
-                title: SharedCopy.t("uninstall.removeData"),
-                detail: SharedCopy.t(removeData ? "uninstall.mac.cleanupWarning" : "uninstall.mac.keepDetail"),
-                isOn: $removeData
-            )
-                .toggleStyle(.checkbox)
+            if !["/Applications", FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
+                .contains(Bundle.main.bundleURL.deletingLastPathComponent().path) {
+                Text(SharedCopy.t("uninstall.mac.location"))
+                    .foregroundStyle(Color.panelMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("uninstall.location")
+            }
+            Toggle(SharedCopy.t("uninstall.removeData"), isOn: $removeData)
+                .toggleStyle(PanelToggle())
                 .disabled(controller.preparing || controller.running || model.isMaintaining)
+                .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("uninstall.removeData")
+            Text(SharedCopy.t(removeData ? "uninstall.mac.cleanupWarning" : "uninstall.mac.keepDetail"))
+                .foregroundStyle(Color.panelMuted).fixedSize(horizontal: false, vertical: true)
             if controller.preparing || controller.running {
                 ProgressView(SharedCopy.t(controller.preparing ? "uninstall.mac.preparing" : "uninstall.working"))
-                    .accessibilityIdentifier("uninstall.progress")
+                    .controlSize(.small).accessibilityIdentifier("uninstall.progress")
             }
             if let message = controller.errorMessage {
-                Banner(tone: "warning", title: SharedCopy.t(controller.report == nil ? "uninstall.mac.unavailableTitle" : "uninstall.failed"), detail: message)
-                    .accessibilityIdentifier("uninstall.error")
+                Text(message).fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("uninstall.error")
             }
             if let report = controller.report {
-                Text(SharedCopy.t("uninstall.mac.failureDetail")).font(AppFont.callout)
-                Grid(alignment: .leading, horizontalSpacing: SharedTokens.spaceL, verticalSpacing: SharedTokens.spaceS) {
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 4) {
                     ForEach(AppUninstallStep.allCases, id: \.rawValue) { step in
                         GridRow {
                             Text(SharedCopy.t("uninstall.mac.step." + step.rawValue))
-                            Text(stepStatus(report.steps[step] ?? .pending))
-                                .foregroundStyle(Color.token("textSecondary"))
+                            Text(stepStatus(report.steps[step] ?? .pending)).foregroundStyle(Color.panelMuted)
                         }
                     }
-                }
-                .accessibilityIdentifier("uninstall.results")
+                }.accessibilityIdentifier("uninstall.results")
             }
             if model.isMaintaining && !controller.running {
-                Text(SharedCopy.t("uninstall.mac.paused"))
-                    .font(AppFont.callout).foregroundStyle(Color.token("textSecondary"))
+                Text(SharedCopy.t("uninstall.mac.paused")).fixedSize(horizontal: false, vertical: true)
             }
-        } actions: {
-            Button(SharedCopy.t("action.cancel"), action: cancel)
-                .keyboardShortcut(.cancelAction)
-                .focused($cancelFocused)
-                .disabled(controller.running)
-                .accessibilityIdentifier("uninstall.cancel")
-            Button(SharedCopy.t(controller.report == nil ? "uninstall.confirm" : "action.retry"), role: .destructive) {
-                Task { await controller.confirm(model: model, removeData: removeData) }
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(controller.preparing || controller.running || !model.canUninstallApplication)
-            .accessibilityIdentifier("uninstall.confirm")
+            HStack(spacing: 9) {
+                Button(action: cancel) { Text(SharedCopy.t("action.cancel")).frame(maxWidth: .infinity) }
+                    .keyboardShortcut(.cancelAction).focused($cancelFocused)
+                    .disabled(controller.running).accessibilityIdentifier("uninstall.cancel")
+                Button(role: .destructive) {
+                    Task { await controller.confirm(model: model, removeData: removeData) }
+                } label: {
+                    Text(SharedCopy.t(controller.report == nil ? "uninstall.confirm" : "action.retry"))
+                        .frame(maxWidth: .infinity)
+                }
+                .disabled(controller.preparing || controller.running || !model.canUninstallApplication)
+                .accessibilityIdentifier("uninstall.confirm")
+            }.buttonStyle(PanelButtonStyle(large: true))
         }
+        .multilineTextAlignment(.center)
+        .panelFont()
+        .padding(20).frame(width: 330).foregroundStyle(Color.panelInk).background(Color.token("panelSolid"))
+        .overlay(alignment: .topTrailing) {
+            SmallSymbol(symbol: .close, title: SharedCopy.t("action.close"), size: 11, action: cancel)
+                .padding(8).disabled(controller.running)
+                .accessibilityIdentifier("uninstall.close")
+        }
+        .interactiveDismissDisabled(controller.running)
         .defaultFocus($cancelFocused, true)
         .onAppear {
             if model.isMaintaining { removeData = model.uninstallRemovesData }
@@ -89,11 +91,6 @@ struct AppUninstallSheet: View {
         guard !controller.running else { return }
         controller.cancelPreparation()
         close()
-    }
-
-    private var confirmationHeight: CGFloat {
-        if controller.report != nil { return 570 }
-        return controller.errorMessage == nil ? 340 : 460
     }
 
     private func stepStatus(_ status: AppUninstallStepState) -> String {

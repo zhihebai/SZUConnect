@@ -50,6 +50,17 @@ enum ConnectionSetupStep: String {
     }
 }
 
+struct ConnectionSetupProgress: Equatable {
+    let step: ConnectionSetupStep
+    let completedCount: Int
+
+    init(networkAvailable: Bool, hasNetworkMemory: Bool, accountSaved: Bool, automatic: Bool) {
+        step = .next(networkAvailable: networkAvailable, hasNetworkMemory: hasNetworkMemory,
+                     accountSaved: accountSaved, automatic: automatic)
+        completedCount = [hasNetworkMemory, accountSaved, automatic].filter { $0 }.count
+    }
+}
+
 enum TourStep: String, CaseIterable, Identifiable {
     case welcome, account, detection, login, memory, recovery, websites, network, startup, wifi, finish
     var id: String { rawValue }

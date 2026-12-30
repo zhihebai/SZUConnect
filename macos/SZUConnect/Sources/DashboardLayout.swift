@@ -3,48 +3,104 @@ import AppKit
 import SwiftUI
 
 enum DashboardLayout {
-    static let minimumWindowSize = NSSize(width: 500, height: 520)
-    static let defaultWindowSize = NSSize(width: 560, height: 680)
-    static let toolbarMinimumWidth: CGFloat = 378
-    static let toolbarHeight: CGFloat = 36
+    static let minimumWindowSize = NSSize(width: 300, height: 144)
+    static let defaultWindowSize = NSSize(width: 300, height: 163)
+    static let splitWidth: CGFloat = 560
+    static let expandedWidth: CGFloat = 680
+    static let detachDistance: CGFloat = 18
+    static let titlebarInset: CGFloat = 22
+    static let listLimit: CGFloat = 264
 
-    @MainActor
-    static func makeHostingView<Content: View>(_ content: Content) -> NSHostingView<some View> {
-        let hostingView = NSHostingView(rootView: content.frame(
-            minWidth: minimumWindowSize.width, minHeight: minimumWindowSize.height))
-        // Export the minimum to AppKit without letting changing ideal content resize the window.
-        hostingView.sizingOptions = [.minSize]
-        return hostingView
+    static func fit(width: CGFloat, height: CGFloat, top: NSPoint, visible: NSRect) -> NSRect {
+        let w = min(max(width, minimumWindowSize.width), visible.width)
+        let h = min(max(1, height), visible.height)
+        return NSRect(x: min(max(top.x, visible.minX), visible.maxX - w).rounded(),
+                      y: max(min(top.y, visible.maxY) - h, visible.minY).rounded(), width: w, height: h)
     }
+}
 
-    @MainActor
-    static func restoreFrame(_ frame: NSRect, in window: NSWindow) {
-        guard frame.origin.x.isFinite, frame.origin.y.isFinite,
-              frame.width.isFinite, frame.height.isFinite else { return }
-        window.contentView?.layoutSubtreeIfNeeded()
-        let convertedMinimum = window.frameRect(forContentRect: NSRect(origin: .zero, size: minimumWindowSize)).size
-        // Full-size content includes the titlebar; SwiftUI's published minimum also accounts for its safe area.
-        let minimum = NSSize(width: max(convertedMinimum.width, window.minSize.width),
-                             height: max(convertedMinimum.height, window.minSize.height))
-        let size = NSSize(width: max(frame.width, minimum.width), height: max(frame.height, minimum.height))
-        var restored = NSRect(x: frame.minX, y: frame.maxY - size.height, width: size.width, height: size.height)
-        func visibleIntersection(_ screen: NSScreen) -> CGFloat {
-            let intersection = frame.intersection(screen.visibleFrame)
-            return intersection.isNull ? 0 : intersection.width * intersection.height
+/// Only the current scroll view can update a page's bookmark.
+@MainActor
+final class DashboardScrollPosition {
+    let followsEnd: Bool
+    init(followsEnd: Bool = false) { self.followsEnd = followsEnd }
+    private(set) var offset: CGFloat = 0
+    private(set) var atEnd = false
+    private weak var owner: NSView?
+
+    func reset() { offset = 0; atEnd = false }
+    func attach(_ view: NSView) { owner = view }
+    func record(_ y: CGFloat, limit: CGFloat, from view: NSView) {
+        guard owner === view, y.isFinite, limit.isFinite else { return }
+        offset = max(0, min(y, limit))
+        atEnd = followsEnd && offset > 0 && offset >= limit - 1
+    }
+}
+
+struct DashboardScrollMarker: NSViewRepresentable {
+    let position: DashboardScrollPosition
+    func makeNSView(context: Context) -> Marker { Marker() }
+    func updateNSView(_ view: Marker, context: Context) { view.bind(position) }
+    static func dismantleNSView(_ view: Marker, coordinator: ()) { view.detach() }
+
+    final class Marker: NSView {
+        private weak var position: DashboardScrollPosition?
+        private weak var clip: NSClipView?
+        private var restoring = false
+
+        func bind(_ value: DashboardScrollPosition) {
+            guard position !== value else { return }
+            detach()
+            position = value
+            connect()
         }
-        let intersectingScreen = NSScreen.screens.max { visibleIntersection($0) < visibleIntersection($1) }
-        let targetScreen = intersectingScreen.flatMap { visibleIntersection($0) > 0 ? $0 : nil }
-            ?? window.screen ?? NSScreen.main
-        if let visibleFrame = targetScreen?.visibleFrame {
-            // AppKit constrains the top edge but can leave a restored window beyond a removed display.
-            restored.origin.x = restored.width >= visibleFrame.width ? visibleFrame.minX
-                : min(max(restored.minX, visibleFrame.minX), visibleFrame.maxX - restored.width)
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil { detach() } else { connect() }
         }
-        var constrained = window.constrainFrameRect(restored, to: targetScreen)
-        // Keep the user's width even when AppKit would shrink it to the display width.
-        constrained.origin.x = restored.origin.x
-        constrained.size.width = restored.width
-        window.setFrame(constrained, display: false)
+        func detach() {
+            NotificationCenter.default.removeObserver(self)
+            clip = nil
+        }
+        private func connect() {
+            guard window != nil, let position, let viewport = enclosingScrollView?.contentView,
+                  viewport !== clip else { return }
+            position.attach(self)
+            clip = viewport
+            restoring = position.offset > 0
+            viewport.postsBoundsChangedNotifications = true
+            NotificationCenter.default.addObserver(self, selector: #selector(scrolled),
+                name: NSView.boundsDidChangeNotification, object: viewport)
+            guard restoring else { return }
+            DispatchQueue.main.async { [weak self, weak viewport, weak position] in
+                guard let self, let viewport, let position, self.position === position,
+                      self.clip === viewport else { return }
+                defer { self.restoring = false }
+                guard position.offset > 0, let document = viewport.documentView else { return }
+                document.layoutSubtreeIfNeeded()
+                let start = -viewport.contentInsets.top
+                let end = max(start, document.bounds.height - viewport.bounds.height + viewport.contentInsets.bottom)
+                let target = position.atEnd ? end : min(start + position.offset, end)
+                viewport.scroll(to: NSPoint(x: viewport.bounds.minX, y: target))
+                viewport.enclosingScrollView?.reflectScrolledClipView(viewport)
+                // The last row's final height is available only after it scrolls into view.
+                guard position.atEnd else { return }
+                DispatchQueue.main.async { [weak self, weak viewport, weak position] in
+                    guard let self, let viewport, let position, self.position === position, position.atEnd,
+                          self.clip === viewport, let document = viewport.documentView else { return }
+                    document.layoutSubtreeIfNeeded()
+                    let limit = document.bounds.height - viewport.bounds.height + viewport.contentInsets.bottom
+                    guard abs(viewport.bounds.minY - target) < 1, limit > target else { return }
+                    viewport.scroll(to: NSPoint(x: viewport.bounds.minX, y: limit))
+                    viewport.enclosingScrollView?.reflectScrolledClipView(viewport)
+                }
+            }
+        }
+        @objc private func scrolled() {
+            guard !restoring, let clip, let document = clip.documentView, clip.bounds.height > 0 else { return }
+            let limit = document.bounds.height - clip.bounds.height + clip.contentInsets.bottom
+            position?.record(clip.bounds.minY + clip.contentInsets.top, limit: limit + clip.contentInsets.top, from: self)
+        }
     }
 }
 #endif

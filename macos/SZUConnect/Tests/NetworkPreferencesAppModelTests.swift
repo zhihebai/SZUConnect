@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import Network
 
 /// A name or Wi-Fi preference is local metadata. Any unexpected campus operation is counted;
 /// all replies are in RAM and contain no real credentials or network addresses.
@@ -159,8 +160,127 @@ struct NetworkPreferencesAppModelTests {
         expect(!app.busy, "Offline memory verification completes within its bounded fixture deadline")
     }
 
+    private static func verifyWiFiAfterRepair() async throws {
+        let disconnected = PathObservation(usable: false, interfaces: "fixture-disconnected", constrained: false,
+            continuity: NetworkContinuitySnapshot(identity: nil, linkActive: false), capturedAt: date, wifiRadioPowered: true)
+        do {
+            let stores = try Stores(); defer { stores.remove() }
+            try seed(stores); _ = try seedLabels(stores)
+            try Data("incomplete".utf8).write(to: stores.recovery)
+            let service = PreferencesConnectionService()
+            let app = model(stores, service: service, recovery: true)
+            app.setMonitoringMode(.recover)
+            app.wifiRecovery.requestWiFiNamePermission()
+            app.wifiRecovery.setAutoJoinEnabled(true)
+            app.applyEnvironmentObservation(disconnected)
+            await app.wifiRecovery.refreshOnce()
+            expect(app.canRepairRecoveryJournal && app.wifiRecovery.diagnosticSummary.contains("attempts=0"),
+                   "An unreadable journal keeps the radio search paused until explicit repair")
+            app.resumeAutomaticRecovery(confirmation: app.recoveryConfirmation)
+            await app.wifiRecovery.refreshOnce()
+            expect(app.holds == [.afterRepair] && app.cooldownRemaining == 90 && app.pausedForAutomatic,
+                   "The repaired checkpoint retains the full login deadline and manual confirmation")
+            expect(app.wifiRecovery.selectedNetworkIDs == [firstID]
+                   && app.wifiRecovery.diagnosticSummary.contains("attempts=1")
+                   && app.wifiRecovery.diagnosticSummary.contains("notFound"),
+                   "Repair immediately permits a simulated search for the selected Wi-Fi while disconnected")
+            let calls = await service.snapshot()
+            expect(calls.probes == 0 && calls.discoveries == 0 && calls.logins == 0,
+                   "Radio recovery during the repair deadline starts no campus operations")
+        }
+
+        do {
+            let stores = try Stores(); defer { stores.remove() }
+            try seed(stores); _ = try seedLabels(stores)
+            let gate = AsyncStream<Void>.makeStream()
+            let started = AsyncStream<Void>.makeStream()
+            let app = AppModel(client: PreferencesConnectionService(), isolated: true, now: { date },
+                isolatedCredentials: Credentials(account: "fixture", password: "fixture"),
+                memoryStore: stores.memory, labelsStore: stores.labels, credentialDeletion: {
+                    started.continuation.finish()
+                    for await _ in gate.stream { break }
+                    throw CancellationError()
+                })
+            app.setMonitoringMode(.recover)
+            app.wifiRecovery.requestWiFiNamePermission()
+            app.wifiRecovery.setAutoJoinEnabled(true)
+            attach(app)
+            let task = Task { await app.deleteSavedCredentials() }
+            for await _ in started.stream {}
+            app.applyEnvironmentObservation(disconnected)
+            await app.wifiRecovery.refreshOnce()
+            expect(app.credentialsDeletionInProgress && app.wifiRecovery.diagnosticSummary.contains("attempts=0"),
+                   "A disconnect during credential deletion never starts a Wi-Fi search")
+            gate.continuation.finish()
+            await task.value
+            expect(app.credentialsDeletionFailed && app.hasSavedCredentials && app.pausedForAutomatic,
+                   "Cancelled deletion keeps credentials and pauses automatic login")
+        }
+
+        // Relaunch with the deadline elapsed. The saved radio preference must still respect all other gates.
+        let cases: [(name: String, holds: [AuthenticationHold], enabled: Bool, readOnly: Bool, searches: Bool)] = [
+            ("repair only", [.afterRepair], true, false, true),
+            ("user pause", [.afterRepair, .init(reason: .userPaused, origin: .user)], true, false, false),
+            ("uncertain submission", [.afterRepair, .init(reason: .uncertain, origin: .global)], true, false, false),
+            ("security stop", [.init(reason: .security, origin: .global)], true, false, false),
+            ("disabled", [.afterRepair], false, false, false),
+            ("read only", [.afterRepair], true, true, false)
+        ]
+        for entry in cases {
+            let stores = try Stores(); defer { stores.remove() }
+            try seed(stores); _ = try seedLabels(stores)
+            try RecoveryJournal(generation: 1, holds: entry.holds, notBefore: nil, pendingSubmission: false).write(stores.recovery)
+            let wifiURL = stores.directory.appendingPathComponent("wifi-recovery.json")
+            var preferences = WiFiRecoveryPreferences()
+            preferences.autoJoinEnabled = entry.enabled
+            try preferences.write(wifiURL)
+            let service = PreferencesConnectionService()
+            let app = AppModel(client: service, isolated: true, readOnly: entry.readOnly, now: { date },
+                recoveryStore: stores.recovery, isolatedCredentials: Credentials(account: "fixture-account-24", password: "fixture-password-24"),
+                memoryStore: stores.memory, labelsStore: stores.labels, isolatedWiFiRecoveryStore: wifiURL)
+            app.setMonitoringMode(.recover)
+            app.wifiRecovery.applyPermissionStatus(.authorized)
+            app.applyEnvironmentObservation(disconnected)
+            await app.wifiRecovery.refreshOnce()
+            expect(app.wifiRecovery.selectedNetworkIDs == [firstID] && app.wifiRecovery.autoJoinEnabled == entry.enabled
+                   && app.wifiRecovery.diagnosticSummary.contains("attempts=\(entry.searches ? 1 : 0)"),
+                   "Repaired journal respects the radio gate for \(entry.name)")
+            if entry.searches {
+                attach(app)
+                await service.queueReports(Array(repeating: ConnectivityReport(apple: false, microsoft: false), count: 2))
+                await app.runAutomaticCycle()
+                await app.runAutomaticCycle()
+                let calls = await service.snapshot()
+                expect(app.networkAvailable && calls.probes >= 2 && calls.logins == 0 && app.needsLoginAfterRepair
+                       && app.pausedForAutomatic && app.cooldownRemaining == nil,
+                       "Rejoining a remembered network permits monitoring but never clears manual confirmation")
+            }
+        }
+    }
+
     static func main() async throws {
         setbuf(stdout, nil)
+        try await verifyWiFiAfterRepair()
+
+        for kind in [NetworkLabelKind.ethernet, .other] {
+            let stores = try Stores(); defer { stores.remove() }
+            let memory = try seed(stores)
+            var labels = NetworkLabels()
+            labels.updateAutomatic(id: firstID, displayName: ssid, kind: .wifi, ssid: ssid)
+            labels.rename(id: firstID, to: personalName)
+            labels.updateAutomatic(id: firstID, displayName: "Fixture wired", kind: .ethernet)
+            labels.updateAutomatic(id: secondID, displayName: "Fixture other", kind: kind, ssid: "Fixture stray SSID")
+            let bytes = labels.encoded()
+            try bytes.write(to: stores.labels)
+            let app = model(stores)
+            expect(app.wifiRecovery.allowedNetworks.map(\.id) == [firstID]
+                   && app.wifiRecovery.allowedNetworks.first?.ssid == ssid
+                   && app.wifiRecovery.allowedNetworks.first?.displayName == personalName,
+                   "Only confirmed Wi-Fi labels become candidates, including renamed Wi-Fi after a wired observation")
+            expect(try app.networkLabels == labels && Data(contentsOf: stores.labels) == bytes
+                   && Data(contentsOf: stores.memory) == memory,
+                   "Ignoring a stray SSID on a non-Wi-Fi label leaves both original stores intact")
+        }
 
         // A labels sidecar is optional. Loading an older memory file must not rewrite its contents.
         do {
@@ -673,6 +793,77 @@ struct NetworkPreferencesAppModelTests {
             let reloaded = model(stores)
             expect(reloaded.wifiRecovery.allowedNetworks.map(\.ssid) == [ssid],
                    "Successful \(failedStore) retry preserves its sole Wi-Fi candidate after restart")
+        }
+
+        // A satisfied physical NWPath can predate IPv4 metadata or carry only
+        // IPv6. Only the typed path evidence may suppress an otherwise valid search.
+        do {
+            let stores = try Stores(); defer { stores.remove() }
+            try seed(stores); _ = try seedLabels(stores)
+            let service = PreferencesConnectionService()
+            let app = model(stores, service: service)
+            app.setMonitoringMode(.recover)
+            app.wifiRecovery.requestWiFiNamePermission()
+            app.wifiRecovery.setAutoJoinEnabled(true)
+            func observation(_ types: [NWInterface.InterfaceType], status: NWPath.Status = .satisfied,
+                             expensive: Bool = false, ipv4: Bool = false) -> PathObservation {
+                var continuity = NetworkContinuitySnapshot(identity: nil, linkActive: false)
+                continuity.requiresPhysicalBinding = true
+                continuity.tunnel = types.contains(.other)
+                continuity.hasUsablePhysicalLink = ipv4
+                let physical = PathObservation.usesPhysicalPath(status, uses: types.contains)
+                // Keep the display name identical even for a fully virtual route.
+                // A usable system tunnel without physical evidence must not prevent a search.
+                return PathObservation(usable: status == .satisfied, interfaces: "Wi-Fi en0", constrained: expensive,
+                    continuity: continuity, capturedAt: date, wifiRadioPowered: true, hasSatisfiedPhysicalPath: physical)
+            }
+            let attached: [(String, [NWInterface.InterfaceType], Bool)] = [
+                ("Wi-Fi without IPv4", [.wifi], false), ("Ethernet without IPv4", [.wiredEthernet], false),
+                ("hotspot", [.wifi], true), ("VPN over Wi-Fi", [.other, .wifi], false),
+                ("VPN over Ethernet", [.other, .wiredEthernet], false)
+            ]
+            for (name, types, expensive) in attached {
+                let sample = observation(types, expensive: expensive)
+                app.applyEnvironmentObservation(sample)
+                app.applyEnvironmentObservation(sample)
+                await app.wifiRecovery.refreshOnce()
+                expect(sample.hasSatisfiedPhysicalPath && app.wifiRecovery.status == .connected
+                       && app.wifiRecovery.diagnosticSummary.contains("attempts=0"),
+                       "\(name) prevents a Wi-Fi search even without an IPv4 route or identity")
+                expect(!app.physicalNetworkIdentified && !app.currentNetworkAuthorized && !app.networkRemembered,
+                       "\(name) alone cannot grant identity, authorization or memory")
+            }
+            let ipv6Only = NetworkServiceSnapshot(values: [
+                "State:/Network/Service/fixture/IPv6": ["InterfaceName": "en0", "Addresses": ["2001:db8::24"], "Router": "2001:db8::1"],
+                "State:/Network/Interface/en0/Link": ["Active": true]
+            ])
+            app.applyEnvironmentObservation(observation([.other, .wifi], ipv4: !ipv6Only.entries.isEmpty))
+            await app.wifiRecovery.refreshOnce()
+            expect(ipv6Only.entries.isEmpty && app.wifiRecovery.hasExistingConnection
+                   && app.wifiRecovery.diagnosticSummary.contains("attempts=0"),
+                   "A VPN over IPv6-only Wi-Fi has no IPv4 service but still prevents association")
+            // Only the typed path bit changes. The previous poll must not become sticky.
+            app.applyEnvironmentObservation(observation([.other]))
+            await app.wifiRecovery.refreshOnce()
+            expect(app.systemPathAvailable && !app.wifiRecovery.hasExistingConnection && app.wifiRecovery.status == .waiting,
+                   "A usable pure TUN with the same displayed name re-enables Wi-Fi search")
+            expect(app.wifiRecovery.diagnosticSummary.contains("attempts=1") && app.wifiRecovery.diagnosticSummary.contains("notFound"),
+                   "A usable pure TUN actually runs the simulated Wi-Fi search")
+            app.applyEnvironmentObservation(observation([.other], ipv4: true))
+            expect(app.wifiRecovery.status == .connected,
+                   "Independent live IPv4 evidence still blocks a search when the VPN hides its physical interface")
+            app.applyEnvironmentObservation(observation([.other, .wifi]))
+            expect(app.wifiRecovery.status == .connected, "A live Wi-Fi path remains protected when IPv4 metadata disappears")
+            for status in [NWPath.Status.requiresConnection, .unsatisfied] {
+                app.applyEnvironmentObservation(observation([.wifi], status: status))
+                expect(!app.wifiRecovery.hasExistingConnection && app.wifiRecovery.status == .waiting,
+                       "A remembered Wi-Fi interface on a \(status) path cannot suppress recovery")
+            }
+            await app.wifiRecovery.refreshOnce()
+            expect(app.wifiRecovery.diagnosticSummary.contains("attempts=2") && app.wifiRecovery.diagnosticSummary.contains("notFound"),
+                   "A subsequent disconnection makes the isolated Wi-Fi search runnable again")
+            let calls = await service.snapshot()
+            expect(calls == PreferencesConnectionService.Calls(), "Observing the physical path never requests campus authentication")
         }
 
         do {

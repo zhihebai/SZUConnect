@@ -87,6 +87,9 @@ def main():
     problems = []
     files = sorted(list(SOURCES.rglob("*.swift")) + list(TESTS.glob("*.swift")))
     declared = set()
+    # Include the synthesized publisher only while AppModel conforms.
+    if re.search(r"\bclass\s+AppModel\s*:\s*ObservableObject\b", lex((SOURCES / "AppModel.swift").read_text("utf-8"))):
+        declared.add("objectWillChange")
     for path in SOURCES.rglob("*.swift"):
         text = lex(path.read_text("utf-8"))
         declared |= set(re.findall(r"\b(?:var|let|func|case)\s+([A-Za-z_]\w*)", text))

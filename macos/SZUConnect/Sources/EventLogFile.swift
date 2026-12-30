@@ -4,6 +4,7 @@ struct ConnectionEvent: Identifiable, Codable, Equatable, Sendable {
     var id = UUID()
     let date: Date
     let message: String
+    var displayMessage: String { message.replacingOccurrences(of: " · ", with: "，") }
     let context: DiagnosticFailureContext?
     let authentication: DiagnosticAuthentication?
     var kind: String? { context == nil ? nil : "failure" }
@@ -42,6 +43,7 @@ enum RecordMessageClassifier {
     }
     static func isFailure(_ message: String, legacyMarkers: [String]) -> Bool {
         let uncertainMessages = [SharedCopy.t("portalError.authenticationUncertain"),
+            "登录请求可能已到达服务器，暂时无法确认结果。请先做一次完整检测。",
             "暂时无法确认登录结果，请先做一次完整检测。",
             "登录请求已发出，但暂未收到结果。请先做一次完整检测。",
             "登录已经提交，结果还没确认。先做一次完整检测。"]
@@ -79,6 +81,17 @@ enum RecordMessageClassifier {
 
 /// Bounded local storage, independent of AppModel and testable with disposable files.
 enum EventLogFile {
+    struct FileEncoder {
+        private var rows = DiagnosticRowsEncoder<ConnectionEvent>()
+
+        mutating func encode(_ events: [ConnectionEvent]) throws -> Data {
+            var data = Data()
+            try rows.appendArray(events, to: &data)
+            return data
+        }
+    }
+
+    static let maximumCount = 300
     static let maximumBytes = 1_048_576
     static func read(from url: URL) throws -> [ConnectionEvent] {
         let file = try FileHandle(forReadingFrom: url)
@@ -92,7 +105,7 @@ enum EventLogFile {
                 && abs($0.date.timeIntervalSinceReferenceDate) < 3_155_760_000
                 && $0.message.utf8.count <= 8_192
         }) else { throw CocoaError(.fileReadCorruptFile) }
-        return Array(events.prefix(300))
+        return Array(events.prefix(maximumCount))
     }
     @discardableResult static func quarantine(_ url: URL, date: Date = Date()) throws -> URL {
         let backup = url.deletingLastPathComponent().appendingPathComponent(

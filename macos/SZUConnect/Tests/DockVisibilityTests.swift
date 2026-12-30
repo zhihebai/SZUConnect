@@ -28,6 +28,23 @@ struct DockVisibilityTests {
         expect(policy([closed], always: true), .regular, "Always-show survives the final window closing")
         expect(policy([open], always: false), .regular, "Disabling always-show retains an open window")
         expect(policy([closed], always: false), .accessory, "Disabling always-show with no window restores background mode")
+        var sheet = DockWindowState(isOpen: true, isVisible: false, isMiniaturized: false, appIsHidden: false)
+        expect(policy([sheet]), .accessory, "A window ordered out is not visible")
+        sheet.hasSheet = true
+        expect(policy([sheet]), .regular, "An attached sheet retains the Dock while its parent is transitioning")
+        sheet.isOpen = false
+        expect(policy([sheet]), .accessory, "A stale sheet never revives a closed window")
+        // All fields that affect visibility must invalidate the update comparison.
+        for bits in 0..<32 {
+            let state = DockWindowState(isOpen: bits & 1 != 0, isVisible: bits & 2 != 0,
+                isMiniaturized: bits & 4 != 0, appIsHidden: bits & 8 != 0, hasSheet: bits & 16 != 0)
+            for other in 0..<32 {
+                let next = DockWindowState(isOpen: other & 1 != 0, isVisible: other & 2 != 0,
+                    isMiniaturized: other & 4 != 0, appIsHidden: other & 8 != 0, hasSheet: other & 16 != 0)
+                precondition((state == next) == (bits == other))
+            }
+        }
+        print("All 1,024 Dock window state pairs compared")
         print("Dock visibility contracts: \(count) passed")
     }
 }

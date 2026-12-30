@@ -370,6 +370,7 @@ struct WiredSessionRecoveryAppModelTests {
                 await service.simulateSession(hint, expired: true)
                 await model.runAutomaticCycle()
                 let first = await service.snapshot()
+                check(model.recommendedCheckDelay == 1, "A bound login prompt schedules prompt confirmation")
                 check(first.probeModes.last == .complete && first.submissions.count == episode - 1,
                       "\(rememberedArea.rawValue) episode \(episode): a due base audit reveals the skipped campus redirect without submitting")
                 await model.runAutomaticCycle()
@@ -380,6 +381,12 @@ struct WiredSessionRecoveryAppModelTests {
                 check(model.probeMode == .quick && model.customWebsiteTargets == [website]
                       && model.lastInternetCheck?.websitesDeferred == true && model.lastInternetCheck?.includedCount == 0,
                       "Base audits preserve quick mode and configured websites without requesting optional targets")
+                let report = try JSONSerialization.jsonObject(with: model.diagnosticExportData) as? [String: Any]
+                let skipped = SharedCopy.t("diagnostic.field.websites") + SharedCopy.t("env.internet.notChecked")
+                check(model.lastInternetCheck?.selectedCount == 1 && model.lastInternetCheck?.verdict == .basicPassed
+                      && model.diagnosticSummary.components(separatedBy: "\n").contains(skipped)
+                      && (report?["summary"] as? String)?.components(separatedBy: "\n").contains(skipped) == true,
+                      "Copied and exported diagnostics label deferred websites as untested after recovery")
                 check(model.recommendedCheckDelay == 2,
                       "A verified recovery promptly schedules the second read-only base confirmation")
                 await model.runAutomaticCycle()
@@ -420,7 +427,9 @@ struct WiredSessionRecoveryAppModelTests {
             if condition == "paused" { model.pauseAutomaticRecovery() }
             clock.advance(100)
             await service.simulateSession(.dormitory, expired: true, quickExposesPortal: true)
-            await recover(model)
+            await model.runAutomaticCycle()
+            check(!model.promptConfirmationPending, "Automatic recheck respects \(condition)")
+            await model.runAutomaticCycle()
             check((await service.snapshot()).attempts.isEmpty,
                   "Periodic session checks and portal hints cannot bypass \(condition)")
         }
@@ -432,7 +441,9 @@ struct WiredSessionRecoveryAppModelTests {
             await service.simulateSession(hint, expired: true, quickExposesPortal: true, authenticationRequired: false)
             let model = fixture(root, service: service, clock: clock)
             model.setProbeMode(.quick)
-            await recover(model)
+            await model.runAutomaticCycle()
+            check(!model.promptConfirmationPending, "A success page does not accelerate login checks")
+            await model.runAutomaticCycle()
             clock.advance(100); await recover(model)
             check((await service.snapshot()).attempts.isEmpty,
                   "A \(hint.rawValue) status-page hint with a passing public endpoint cannot request automatic login")
@@ -480,6 +491,212 @@ struct WiredSessionRecoveryAppModelTests {
             await service.release(.discovery); await task.value
             check((await service.snapshot()).attempts.isEmpty,
                   "A delayed session-audit proof cannot authenticate after \(boundary)")
+        }
+
+        // A verified session expires on the same attachment before its normal deadline.
+        for hint in [CampusPortalHint.teaching, .dormitory] {
+            for quick in [true, false] {
+                let root = try folder(); defer { try? FileManager.default.removeItem(at: root) }
+                _ = try seed(root.appendingPathComponent("network-memory.json"), area: hint.rawValue)
+                let service = WiredSessionService(), clock = WiredSessionClock()
+                let model = fixture(root, service: service, clock: clock)
+                if quick { model.setProbeMode(.quick) }
+                let blocked = ConnectivityReport(appleResult: .init(state: .tls, elapsed: 1),
+                    microsoftResult: .init(state: .unexpectedResponse, elapsed: 1), mode: .complete)
+                let loss = quick ? blocked : hinted(hint)
+                await service.configure(reports: [loss, loss, online, online], replies: [accepted])
+                await recover(model)
+                clock.advance(2)
+                await model.runAutomaticCycle()
+                let initial = await service.snapshot()
+                check(model.isOnline && initial.submissions.count == 1, "The first login has a verified session")
+                clock.advance(19)
+                await service.configure(reports: [loss, loss, online, online], replies: [accepted])
+                await model.runAutomaticCycle()
+                check((await service.snapshot()).submissions.count == 1, "One new failure cannot resubmit")
+                check(model.recommendedCheckDelay == 1, "A verified session loss at 21s needs a one-second check, got \(model.recommendedCheckDelay)")
+                clock.advance(1)
+                await model.runAutomaticCycle()
+                let second = await service.snapshot()
+                check(model.isOnline && second.submissions.map(\.area.rawValue) == [hint.rawValue, hint.rawValue]
+                      && second.discoveries.count == initial.discoveries.count + 1,
+                      "Two fresh failures trigger one newly verified \(hint.rawValue) login at 22s")
+                clock.advance(2)
+                await model.runAutomaticCycle()
+                clock.advance(19)
+                await service.configure(reports: [loss, loss, loss, loss])
+                await recover(model)
+                check((await service.snapshot()).submissions.count == 2 && model.cooldownRemaining == 69,
+                      "A second rapid eviction cannot create a repeating login loop")
+                clock.advance(69)
+                await service.configure(reports: [loss, loss, online, online], replies: [accepted])
+                await recover(model)
+                check((await service.snapshot()).submissions.count == 3 && model.isOnline,
+                      "Ordinary recovery remains available when the new deadline expires")
+            }
+        }
+
+        for boundary in ["minimum", "ordinary", "opposite", "conflict", "interrupted", "expired", "partial",
+                         "restart", "draft", "revoke", "cancel", "forget", "pause", "sleep", "change", "observe", "uncertain", "rejected"] {
+            let root = try folder(); defer { try? FileManager.default.removeItem(at: root) }
+            _ = try seed(root.appendingPathComponent("network-memory.json"), area: "teaching")
+            let service = WiredSessionService(), clock = WiredSessionClock()
+            let model = fixture(root, service: service, clock: clock)
+            let loss = hinted(.teaching)
+            let single = ConnectivityReport(apple: true, microsoft: false)
+            let proof = boundary == "partial" ? [single, single, single] : [online, online]
+            await service.configure(reports: [loss, loss] + proof, replies: [accepted])
+            await recover(model)
+            clock.advance(2)
+            await model.runAutomaticCycle()
+            clock.advance(boundary == "minimum" ? 1 : 19)
+            let candidate: ConnectivityReport
+            switch boundary {
+            case "ordinary": candidate = offline
+            case "opposite": candidate = hinted(.dormitory)
+            case "conflict": candidate = hinted(.teaching, other: .dormitory)
+            default: candidate = loss
+            }
+            await service.configure(reports: [candidate, candidate, candidate, online], replies: [accepted])
+            await model.runAutomaticCycle()
+            if boundary == "minimum" {
+                check(model.recommendedCheckDelay == 7, "A loss at 3s waits for the ten-second minimum")
+                clock.advance(6)
+                await model.runAutomaticCycle()
+                check((await service.snapshot()).submissions.count == 1, "No second submission at 9s")
+                clock.advance(1)
+                await model.runAutomaticCycle()
+                check((await service.snapshot()).submissions.count == 2, "Confirmed loss can recover at 10s")
+                continue
+            }
+            clock.advance(boundary == "expired" ? 21 : 1)
+            switch boundary {
+            case "restart":
+                let reopened = fixture(root, service: service, clock: clock)
+                await recover(reopened)
+                check(reopened.cooldownRemaining != nil, "Restart keeps the persisted deadline")
+            case "ordinary", "opposite", "conflict", "partial", "expired":
+                await model.runAutomaticCycle()
+            case "interrupted":
+                await service.configure(reports: [online, loss])
+                await recover(model)
+            case "revoke":
+                model.revokeCurrentNetworkAuthorization()
+                await recover(model)
+            case "draft":
+                model.password = "fixture-uncommitted"
+                await recover(model)
+            case "uncertain", "rejected":
+                let result = boundary == "uncertain" ? LoginAttempt(outcome: .uncertain)
+                    : LoginAttempt(outcome: .rejected, rejection: .password, error: .rejected)
+                await service.configure(reports: [loss, loss, loss], replies: [.init(result: result, submitted: true)])
+                await model.runAutomaticCycle()
+                clock.advance(100)
+                await recover(model)
+                check((await service.snapshot()).submissions.count == 2 && !model.holds.isEmpty,
+                      "The early retry retains its hold after the deadline: \(boundary)")
+                continue
+            default:
+                await service.pauseNext(.discovery)
+                let pending = Task { await model.runAutomaticCycle() }
+                try await waitUntil("early discovery") { await service.isWaiting(.discovery) }
+                switch boundary {
+                case "cancel": model.cancelCurrentOperation()
+                case "forget": model.forgetCurrentNetwork()
+                case "observe": model.setMonitoringMode(.observe)
+                case "pause": model.pauseAutomaticRecovery()
+                case "sleep": model.setSleeping(true)
+                default: attach(model, descriptor: otherDescriptor, lease: "new-session")
+                }
+                await service.release(.discovery)
+                await pending.value
+            }
+            check((await service.snapshot()).submissions.count == 1, "No early retry after \(boundary)")
+        }
+
+        // Drive the scheduler through a second loss without invoking a cycle by hand.
+        for partial in [false, true] {
+            let root = try folder(); defer { try? FileManager.default.removeItem(at: root) }
+            _ = try seed(root.appendingPathComponent("network-memory.json"), area: "teaching")
+            let service = WiredSessionService(), clock = WiredSessionClock(), waiter = WiredSessionWaiter()
+            let intercepted = ConnectivityReport(appleResult: .init(state: .tls, elapsed: 1),
+                microsoftResult: .init(state: .unexpectedResponse, elapsed: 1), mode: .complete)
+            let prompt = ConnectivityReport(appleResult: .init(state: .success, elapsed: 1),
+                microsoftResult: .init(state: .redirect, elapsed: 1, campusAreaHint: .teaching,
+                                       authenticationRequired: true), mode: .complete)
+            let loss = partial ? prompt : intercepted
+            await service.configure(reports: [intercepted, intercepted, online, online, loss, loss, online],
+                                    replies: [accepted, accepted])
+            let model = fixture(root, service: service, clock: clock, waiter: waiter)
+            model.setProbeMode(.quick)
+            var previous = 0
+            for step in 1...5 {
+                try await waitUntil("monitored repeat loss") {
+                    let next = await waiter.next()
+                    return !model.busy && (next.map { $0.id > previous } ?? false)
+                }
+                guard let next = await waiter.next() else { fatalError("Missing monitoring delay") }
+                if step == 5 {
+                    check(next.delay == 1 && model.promptConfirmationPending,
+                          "A monitored repeat loss schedules one second, partial=\(partial), got \(next.delay)")
+                    check((await service.snapshot()).submissions.count == 1, "Confirmation precedes the second login")
+                }
+                previous = next.id
+                clock.advance(TimeInterval(next.delay))
+                await waiter.release(next.id)
+            }
+            try await waitUntil("repeat login complete") {
+                let next = await waiter.next()
+                return !model.busy && (next.map { $0.id > previous } ?? false)
+            }
+            check((await service.snapshot()).submissions.count == 2 && model.isOnline,
+                  "The loop restores a verified session, partial=\(partial)")
+            check(await model.prepareForAppMaintenance(), "Repeat login loop drains")
+        }
+
+        // A manual check can wake the loop but cannot replace an automatic observation.
+        for explicitCancel in [false, true] {
+            let root = try folder(); defer { try? FileManager.default.removeItem(at: root) }
+            _ = try seed(root.appendingPathComponent("network-memory.json"), area: "teaching")
+            let service = WiredSessionService(), clock = WiredSessionClock(), waiter = WiredSessionWaiter()
+            let blocked = ConnectivityReport(appleResult: .init(state: .tls, elapsed: 1),
+                microsoftResult: .init(state: .unexpectedResponse, elapsed: 1), mode: .complete)
+            await service.configure(reports: [online, blocked, online, blocked, blocked, blocked, online], replies: [accepted])
+            let model = fixture(root, service: service, clock: clock, waiter: waiter)
+            model.setProbeMode(.quick)
+            var previous = 0
+            @MainActor func advance(_ label: String, prompt: Bool = false) async throws {
+                try await waitUntil(label) {
+                    let next = await waiter.next()
+                    return !model.busy && (next.map { $0.id > previous } ?? false)
+                }
+                guard let next = await waiter.next() else { fatalError("No scheduled check") }
+                if prompt { check(next.delay == 1, "\(label) waits one second, got \(next.delay)") }
+                previous = next.id
+                clock.advance(TimeInterval(next.delay)); await waiter.release(next.id)
+            }
+            try await advance("Initial online check")
+            try await advance("Session loss")
+            try await waitUntil("First failure") { !model.busy && model.engineStatus == "confirming" }
+            await service.pauseNext(.probe)
+            try await advance("Interrupted confirmation")
+            try await waitUntil("Suspended probe") { await service.isWaiting(.probe) }
+            if explicitCancel {
+                model.cancelCurrentOperation()
+                try await waitUntil("Cancelled automatic round") { !model.busy }
+            }
+            model.checkConnection()
+            await service.release(.probe)
+            try await waitUntil("Manual offline result") { !model.busy && model.engineStatus == "offline" }
+            try await advance("Automatic check after manual failure", prompt: true)
+            try await waitUntil("First fresh failure") { !model.busy && model.engineStatus == "confirming" }
+            check((await service.snapshot()).attempts.isEmpty, "Cancelled and manual checks cannot authorize login")
+            try await advance("Confirmation after fresh failure", prompt: true)
+            try await waitUntil("Verified login") { !model.busy && model.isOnline }
+            let result = await service.snapshot()
+            check(result.submissions.map(\.area) == [.teaching] && result.discoveryRoutes.last == "en12",
+                  "Two fresh failures and fresh campus proof recover exactly once")
+            check(await model.prepareForAppMaintenance(), "Interrupted session recovery drains")
         }
 
         // Drive the actual monitoring loop with a virtual waiter. Session loss is

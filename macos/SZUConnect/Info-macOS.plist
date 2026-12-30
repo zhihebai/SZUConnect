@@ -49,8 +49,8 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>检测或登录校园网时，用于访问校园网登录服务。</string>
 	<key>NSLocationUsageDescription</key>
-	<string>用于读取校园 Wi-Fi 名称，在断连时寻找已记住的网络，不采集位置坐标。</string>
+	<string>用于读取 Wi-Fi 名称，断线后找回已选的校园 Wi-Fi。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>用于读取校园 Wi-Fi 名称，在断连时寻找已记住的网络，不采集位置坐标。</string>
+	<string>用于读取 Wi-Fi 名称，断线后找回已选的校园 Wi-Fi。</string>
 </dict>
 </plist>

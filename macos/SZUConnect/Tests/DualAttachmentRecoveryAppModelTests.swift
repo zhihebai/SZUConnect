@@ -202,6 +202,7 @@ struct DualAttachmentRecoveryAppModelTests {
     private static func fixture(_ root: URL, service: DualAttachmentService, clock: DualAttachmentClock,
                                 readOnly: Bool = false) -> AppModel {
         let model = AppModel(client: service, isolated: true, readOnly: readOnly, now: { clock.date },
+            monotonicNow: { clock.date.timeIntervalSince1970 },
             recoveryStore: root.appendingPathComponent("recovery.json"),
             isolatedCredentials: Credentials(account: "dual-attachment-fixture-account", password: "dual-attachment-fixture-password"),
             memoryStore: root.appendingPathComponent("network-memory.json"))
@@ -222,8 +223,44 @@ struct DualAttachmentRecoveryAppModelTests {
         fatalError("Timed out waiting for \(description)")
     }
 
+    private struct ExportedRecovery: Decodable { let recovery: DiagnosticRecovery }
+
+    private static func exportedRecovery(_ model: AppModel) throws -> DiagnosticRecovery {
+        try JSONDecoder().decode(ExportedRecovery.self, from: model.diagnosticExportData).recovery
+    }
+
     static func main() async throws {
         setbuf(stdout, nil)
+        for tunnel in [false, true] {
+            let root = try folder(); defer { try? FileManager.default.removeItem(at: root) }
+            try seed(root)
+            let service = DualAttachmentService(), clock = DualAttachmentClock()
+            let model = fixture(root, service: service, clock: clock)
+            observe(model, ethernetAttached: false, tunnel: tunnel)
+            model.setProbeMode(.quick)
+            let blocked = ConnectivityReport(appleResult: .init(state: .tls, elapsed: 1),
+                microsoftResult: .init(state: .unexpectedResponse, elapsed: 1), mode: .quick)
+            await service.configure("en0", reports: [blocked, blocked], replies: [.accepted])
+            await model.runAutomaticCycle()
+            check(model.promptConfirmationPending && model.recommendedCheckDelay == 1,
+                  "Wi-Fi rechecks mismatched public content promptly with tunnel=\(tunnel)")
+            check((await service.snapshot()).attempts.isEmpty, "Unexpected content alone does not select or submit a login")
+            await model.runAutomaticCycle()
+            let snapshot = await service.snapshot()
+            check(snapshot.submissions.map(\.interface) == ["en0"] && model.isOnline && !model.promptConfirmationPending,
+                  "Wi-Fi recovery checks the current service and submits once")
+            clock.advance(2)
+            await model.runAutomaticCycle()
+            clock.advance(19)
+            await service.configure("en0", reports: [blocked, blocked], replies: [.accepted])
+            await model.runAutomaticCycle()
+            check(model.recommendedCheckDelay == 1, "Wi-Fi confirms a second outage with tunnel=\(tunnel)")
+            clock.advance(1)
+            await model.runAutomaticCycle()
+            check((await service.snapshot()).submissions.map(\.interface) == ["en0", "en0"] && model.isOnline,
+                  "An early retry keeps the Wi-Fi binding with tunnel=\(tunnel)")
+        }
+
         // The already-online Wi-Fi attachment remains connected throughout. Only
         // its newly preferred, independently remembered Ethernet peer is offline.
         for reverse in [false, true] {
@@ -546,6 +583,10 @@ struct DualAttachmentRecoveryAppModelTests {
             check(model.networkRemembered && !model.currentNetworkAuthorized
                   && snapshot.attempts.isEmpty && snapshot.submissions.isEmpty && preservedBytes == original,
                   "\(variant): service-only verification preserves the old record without granting trust or submitting credentials")
+            let recovery = try exportedRecovery(model)
+            check(recovery.state.rawValue == model.autoLoginKey && recovery.networkRemembered && !recovery.sessionTrusted,
+                  "The current report distinguishes remembered eligibility from one-session authorization")
+            check(model.memoryInstructionKey == "guide.memory.saved", "A completed setup never asks the user to save the same network")
             check(!model.requiresNetworkConfirmation && !model.needsNetworkMemoryUpdate && !model.shouldOfferRememberNetwork,
                   "\(variant): record and candidate facts do not invent a missing-eligibility update action")
             if variant == "teachingConfig" || variant == "dormitoryMemoryTeachingConfig" {
@@ -596,6 +637,8 @@ struct DualAttachmentRecoveryAppModelTests {
                   && model.needsNetworkMemoryUpdate && model.shouldOfferRememberNetwork
                   && model.canVerifyAndRememberNetwork && !model.recoverySetupHasNetwork && model.autoLoginKey == expectedAuto,
                   "\(variant): insufficient remembered scope exposes an enabled update action instead of only verify and forget")
+            check(try exportedRecovery(model).state.rawValue == expectedAuto,
+                  "A remembered entry with incomplete scope reports the actual action or pause")
             check(afterVerification.attempts.isEmpty && afterVerification.submissions.isEmpty && verifiedBytes == original,
                   "\(variant): fresh service evidence alone does not upgrade the stored permission or submit credentials")
             if variant == "pausedDormitoryHint" {
@@ -603,6 +646,8 @@ struct DualAttachmentRecoveryAppModelTests {
                       "A missing memory scope cannot hide or release an explicit user pause")
             }
             model.authorizeCurrentNetwork()
+            check(model.memoryInstructionKey == "setup.memory.body",
+                  "One-time trust still offers the permanent upgrade action when its proof is missing")
             check(model.currentNetworkAuthorized && !model.requiresNetworkConfirmation
                   && model.needsNetworkMemoryUpdate && model.shouldOfferRememberNetwork && !model.recoverySetupHasNetwork,
                   "\(variant): session trust leaves the permanent memory-update action reachable")
@@ -700,6 +745,8 @@ struct DualAttachmentRecoveryAppModelTests {
             let model = fixture(root, service: service, clock: clock, readOnly: true)
             model.area = .dormitory
             observe(model, ethernetAttached: true)
+            check(model.memoryInstructionKey == "memory.hint.readOnly",
+                  "The tour never invites a read-only session to change trust")
             check(!model.shouldOfferRememberNetwork && !model.canVerifyAndRememberNetwork && !model.canVerifyCurrentCampusService,
                   "A read-only launch hides all memory-writing and service-verification actions")
             model.verifyAndRememberCurrentNetwork(); model.authorizeCurrentNetwork()

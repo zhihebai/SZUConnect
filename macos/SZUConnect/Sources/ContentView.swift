@@ -1,78 +1,65 @@
+#if os(iOS)
 import SwiftUI
 
-enum AppPage: String, CaseIterable, Identifiable {
-    case connection, records, settings
-    var id: String { rawValue }
-    var title: String { SharedCopy.t("nav.\(rawValue)") }
-    var icon: String { self == .connection ? "signal" : self == .records ? "records" : "settings" }
-}
 enum AppSheet: String, Identifiable {
     case help, about
     var id: String { rawValue }
 }
-enum DashboardDestination: String {
-    case account, network, wifiRecovery, tutorial, help, about
+enum DashboardDestination: Equatable {
+    case account, recovery, network, websites, wifiRecovery, memories, settings
+    case tutorial, quickStart, help, about
+    case records, sample(UUID), home, back
 }
-struct DashboardFocusRequest: Equatable {
-    let section: String
-    let id = UUID()
+/// Navigation and drafts survive page changes. Password visibility stays local to the editor.
+@MainActor
+final class DashboardSession: ObservableObject {
+    @Published var navigation = DashboardNavigation()
+    @Published var tour: TourProgress?
+    private var beforeTour: DashboardNavigation?
+    func visit(_ destination: AppPage) {
+        guard destination != navigation.page else { return }
+        navigation.visit(destination)
+    }
+    func back() { navigation.back() }
+    func beginTutorial() {
+        if tour == nil { beforeTour = navigation }
+        tour = TourProgress()
+        navigation.showStep("status")
+    }
+    func leaveTutorial() {
+        tour = nil
+        if let beforeTour { navigation = beforeTour }
+        beforeTour = nil
+    }
+    let connection = ConnectionPageState()
+    let records = RecordsPageState()
+    let help = HelpDisclosureState()
 }
 
-/// Routine controls and the guided tour share the real dashboard. Help/about use sheets.
 struct ContentView: View {
     @EnvironmentObject private var model: AppModel
-    @Environment(\.colorScheme) private var colorScheme
     @AppStorage("appearanceMode") private var appearance = AppearancePreference.system.rawValue
     @State private var previewAppearance = AppearancePreference.system.rawValue
-    @State private var page: AppPage = .connection
-    @StateObject private var helpDisclosure = HelpDisclosureState()
-    @StateObject private var networkDetails = NetworkDetailsPresentationState()
+    @StateObject private var session = DashboardSession()
+    private var page: AppPage { session.navigation.page }
     @State private var sheet: AppSheet?
-    @State private var focusRequest: DashboardFocusRequest?
+    @State private var inspection: HistoryInspection?
     @State private var showWhatsNew = false
-    @State private var tour: TourProgress?
-
-    #if os(macOS)
-    // Match the help button to the navigation height, including its outer padding.
-    private let navigationItemHeight: CGFloat = 32
-    private let navigationItemWidth: CGFloat = 74
-    private let navigationIconSize: CGFloat = 18
-    private let navigationFont: Font = .system(size: 14)
-    private let helpItemSize: CGFloat = 36
-    private let helpIconSize: CGFloat = 18
-    #else
-    private let navigationItemHeight: CGFloat = 32
-    private let navigationItemWidth: CGFloat = 68
-    private let navigationIconSize: CGFloat = 16
-    private let navigationFont: Font = AppFont.callout
-    private let helpItemSize: CGFloat = 32
-    private let helpIconSize: CGFloat = 18
-    #endif
+    private var tour: TourProgress? {
+        get { session.tour }
+        nonmutating set { session.tour = newValue }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            #if !os(macOS)
-            HStack(spacing: 12) {
-                HStack(spacing: 8) {
-                    Image("AppIconDisplay").resizable().frame(width: 28, height: 28).accessibilityHidden(true)
-                    Text(SharedCopy.t("app.name")).font(AppFont.headline)
-                }
-                Spacer(minLength: 8)
-                navigation
-                Spacer(minLength: 8)
-                helpButton
-            }
-            .padding(.horizontal, 20)
-            .frame(height: SharedTokens.sizeTopBarHeight)
-            .background(.bar)
+            dashboardToolbar.padding(.horizontal, 12).background(.bar)
             Divider()
-            #endif
             if let progress = tour {
                 OnboardingView(progress: progress, back: { advanceTour(-1) }, next: { advanceTour(1) },
                                refocus: focusTour, close: { finishTour(.skipped) })
             }
             if model.isPreview {
-                Text("离线预览 · 不联网，不读取账号")
+                Text("离线预览，不联网、不读取账号")
                     .font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 24).padding(.top, 8)
             }
@@ -92,11 +79,29 @@ struct ContentView: View {
             }
             VStack(spacing: 0) {
                 switch page {
-                case .connection: ConnectionPage(open: route, focusRequest: $focusRequest, networkDetails: networkDetails).disabled(model.isMaintaining)
-                case .records: RecordsPage().disabled(model.isMaintaining)
-                case .settings: SettingsPage(open: route, focusRequest: $focusRequest, appearance: appearanceSelection)
+                case .connection:
+                    GeometryReader { geo in
+                        let wide = geo.size.width >= 760 && tour == nil
+                        HStack(spacing: 0) {
+                            ConnectionPage(open: route, page: .connection, state: session.connection,
+                                           tourInProgress: tour != nil, wide: wide)
+                                .frame(width: wide ? 372 : geo.size.width)
+                            if wide {
+                                Divider()
+                                inspector
+                            }
+                        }
+                    }.disabled(model.isMaintaining)
+                case .account, .recovery, .network, .websites:
+                    ConnectionPage(open: route, page: page, state: session.connection, tourInProgress: tour != nil)
+                        .disabled(model.isMaintaining)
+                case .records:
+                    RecordsPage(state: session.records).disabled(model.isMaintaining)
+                case .settings, .memories, .wifiRecovery:
+                    SettingsPage(page: page, open: route, appearance: appearanceSelection)
                 }
             }
+            .id(page)
             .overlayPreferenceValue(TourAnchorPreference.self) { anchors in
                 if let tour {
                     TourSpotlight(target: tour.step.target.flatMap { anchors[$0] })
@@ -104,9 +109,10 @@ struct ContentView: View {
             }
         }
         .foregroundStyle(Color.token("textPrimary"))
-        .background(Color.token("background"))
+        .background(Color.token("surface"))
+        .sheet(item: $inspection) { HistorySheet(item: $0) }
         .sheet(item: $sheet) { item in
-            SheetHost(sheet: item, helpDisclosure: helpDisclosure, close: { sheet = nil })
+            SheetHost(sheet: item, helpDisclosure: session.help, close: { sheet = nil })
                 .environmentObject(model)
                 .appAppearance(AppearancePreference(rawValue: appearanceSelection.wrappedValue) ?? .system)
         }
@@ -117,89 +123,116 @@ struct ContentView: View {
         } message: { Text(model.errorMessage ?? "") }
         .task {
             if model.sessionReadOnly { previewAppearance = appearance }
-            if TutorialState.shouldPresentAutomatically(defaults: .standard, legacy: model.legacyUserAtLaunch) && !model.isPreview && !model.sessionReadOnly { startTour() }
+            guard tour == nil else { return }
+            if canSaveTourState && TutorialState.shouldPresentAutomatically(defaults: .standard, legacy: model.legacyUserAtLaunch) { startTour() }
             showWhatsNew = !model.isPreview && !model.sessionReadOnly && TutorialState.shouldShowWhatsNew(defaults: .standard, legacy: model.legacyUserAtLaunch)
         }
-        #if os(macOS)
-        .background(DashboardToolbarBridge(toolbarContent: AnyView(
-            dashboardToolbar.environment(\.colorScheme, colorScheme))))
-        #endif
         .background {
             HStack {
-                Button("") { page = .connection }.keyboardShortcut("1", modifiers: .command)
-                Button("") { page = .records }.keyboardShortcut("2", modifiers: .command)
-                Button("") { page = .settings }.keyboardShortcut("3", modifiers: .command)
+                Button("") { select(.connection) }.keyboardShortcut("1", modifiers: .command)
+                Button("") { select(.records) }.keyboardShortcut("2", modifiers: .command)
+                Button("") { select(.settings) }.keyboardShortcut("3", modifiers: .command)
+                Button("") { if session.navigation.previous != nil { route(.back) } }
+                    .keyboardShortcut("[", modifiers: .command)
+                Button("") { select(.settings) }.keyboardShortcut(",", modifiers: .command)
+                Button("") { route(.help) }.keyboardShortcut("?", modifiers: .command)
                 Button("") { model.checkConnection() }.keyboardShortcut("r", modifiers: .command)
             }.frame(width: 0, height: 0).opacity(0).allowsHitTesting(false).accessibilityHidden(true)
         }
     }
 
-    #if os(macOS)
-    private var dashboardToolbar: some View {
-        HStack(spacing: 8) {
-            Text(SharedCopy.t("app.name")).font(AppFont.headline).fixedSize()
-            Spacer(minLength: 8)
-            navigation
-            Spacer(minLength: 8)
-            helpButton
-        }
-        .padding(.trailing, 4)
-        .frame(minWidth: DashboardLayout.toolbarMinimumWidth, maxWidth: .infinity)
-        .frame(height: DashboardLayout.toolbarHeight)
-        .foregroundStyle(Color.token("textPrimary"))
-        .tint(Color.token("accent"))
-        .transaction { transaction in
-            transaction.animation = nil
-            transaction.disablesAnimations = true
-        }
-    }
-    #endif
-
-    private var helpButton: some View {
-        Button { route(.help) } label: {
-            AppIcon(name: "help", size: helpIconSize, color: .token("textSecondary"))
-                .frame(width: helpItemSize, height: helpItemSize).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(SharedCopy.t("action.help"))
-        .accessibilityIdentifier("navigation.help")
-    }
-
-    private var navigation: some View {
-        HStack(spacing: 2) {
-            ForEach(AppPage.allCases) { item in
-                Button { page = item } label: {
-                    HStack(spacing: 6) {
-                        AppIcon(name: item.icon, size: navigationIconSize, color: .token(page == item ? "accent" : "textSecondary"))
-                        Text(item.title).font(navigationFont.weight(page == item ? .semibold : .regular))
+    private var inspector: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let stop = session.connection.routeStop.flatMap(ConnectionRoute.Stop.init(rawValue:)) {
+                CurrentConnection { snapshot in
+                    let item = ConnectionRoute(model, snapshot).stations[stop.rawValue]
+                    PageScroll {
+                        Button { session.connection.routeStop = nil } label: {
+                            Label(SharedCopy.t("nav.records"), systemImage: "chevron.left")
+                        }.buttonStyle(.plain)
+                        Text(item.name).font(.title2.bold()).textSelection(.enabled)
+                        if !item.fact.isEmpty { Text(item.fact).foregroundStyle(.secondary) }
+                        RouteDetail(stop: stop, snapshot: snapshot, open: route)
                     }
-                    .fixedSize(horizontal: true, vertical: false)
-                    .frame(minWidth: navigationItemWidth, minHeight: navigationItemHeight)
-                    .foregroundStyle(Color.token(page == item ? "accent" : "textSecondary"))
-                    .background(page == item ? Color.token("surface") : .clear, in: RoundedRectangle(cornerRadius: 8))
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text(item.title))
-                .accessibilityIdentifier("navigation." + item.rawValue)
-                .accessibilityValue(page == item ? "已选择" : "")
+            } else {
+                Text(SharedCopy.t("nav.records")).font(.headline).padding(.horizontal, 20).padding(.top, 14)
+                RecordsPage(state: session.records)
             }
         }
-        .padding(2).background(Color.token("surfaceMuted"), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var dashboardToolbar: some View {
+        HStack(spacing: 6) {
+            if let previous = session.navigation.previous {
+                tool("chevron.left", title: SharedCopy.f("workspace.back", ["page": SharedCopy.t(previous.titleKey)]),
+                     id: "back") { route(.back) }
+            }
+            Text(SharedCopy.t(page.titleKey)).font(.headline)
+                .fixedSize().accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 4)
+            if page != .connection {
+                tool("house", title: SharedCopy.t("workspace.home"), id: "connection") { select(.connection) }
+            }
+            if page != .records {
+                tool("clock.arrow.circlepath", title: SharedCopy.t("nav.records"), id: "records", showsTitle: page == .connection) {
+                    select(.records)
+                }
+            }
+            if page != .settings {
+                tool("gearshape", title: SharedCopy.t("nav.settings"), id: "settings", showsTitle: page == .connection) {
+                    select(.settings)
+                }
+            }
+            tool("questionmark.circle", title: SharedCopy.t("action.help"), id: "help") { route(.help) }
+        }
+        .frame(minHeight: 44)
+        .foregroundStyle(.primary)
+    }
+
+    private func tool(_ symbol: String, title: String, id: String, showsTitle: Bool = false,
+                      action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: symbol).font(.system(size: 15, weight: .medium))
+                if showsTitle { Text(title).font(.body) }
+            }
+            .fixedSize().padding(.horizontal, showsTitle ? 7 : 0)
+            .frame(minWidth: 30, minHeight: 30).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).help(title)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier("navigation." + id)
+    }
+
+    private func select(_ item: AppPage) {
+        guard !model.isMaintaining else { return }
+        session.visit(item)
     }
 
     private func route(_ target: DashboardDestination) {
         guard !model.isMaintaining || target == .about else { return }
         switch target {
-        case .account, .network:
-            sheet = nil
-            page = .connection
-            focusRequest = DashboardFocusRequest(section: target.rawValue)
+        case .account: select(.account)
+        case .websites: select(.websites)
+        case .network:
+            if model.physicalIdentificationNeeded { session.connection.environmentExpanded = true }
+            select(.network)
+        case .recovery: select(.recovery)
+        case .memories: select(.memories)
+        case .records: select(.records)
+        case .sample(let id):
+            if let sample = model.currentHealth.samples.first(where: { $0.id == id }) {
+                inspection = .sample(sample)
+            }
+        case .settings: select(.settings)
+        case .home: select(.connection)
+        case .back: session.back()
         case .tutorial: startTour()
-        case .wifiRecovery:
-            sheet = nil
-            page = .settings
-            focusRequest = DashboardFocusRequest(section: "wifiRecovery")
+        case .wifiRecovery: select(.wifiRecovery)
+        case .quickStart:
+            session.help.firstUseExpanded = true
+            sheet = .help
         case .help: sheet = .help
         case .about: sheet = .about
         }
@@ -217,7 +250,7 @@ struct ContentView: View {
         guard !model.isMaintaining else { return }
         sheet = nil
         showWhatsNew = false
-        tour = TourProgress()
+        session.beginTutorial()
         focusTour()
     }
     private func advanceTour(_ direction: Int) {
@@ -229,8 +262,7 @@ struct ContentView: View {
     }
     private func focusTour() {
         guard let step = tour?.step else { return }
-        page = step.usesSettings ? .settings : .connection
-        focusRequest = DashboardFocusRequest(section: step.section)
+        session.navigation.showStep(step.section)
     }
     private func finishTour(_ status: TutorialState.Status) {
         if canSaveTourState {
@@ -239,7 +271,7 @@ struct ContentView: View {
             }
             TutorialState.dismissWhatsNew(.standard)
         }
-        tour = nil
+        session.leaveTutorial()
     }
 }
 
@@ -248,45 +280,15 @@ struct SheetHost: View {
     @ObservedObject var helpDisclosure: HelpDisclosureState
     let close: () -> Void
     var body: some View {
-            #if os(macOS)
-            VStack(spacing: 0) {
-                HStack(spacing: SharedTokens.spaceM) {
-                    AppIcon(name: sheet == .help ? "help" : "info", size: 20, color: .token("accent"))
-                        .frame(width: 32, height: 32)
-                        .background(Color.token("accentSurface"), in: RoundedRectangle(cornerRadius: SharedTokens.radiusMedium))
-                    Text(title).font(AppFont.title).accessibilityAddTraits(.isHeader)
-                    Spacer(minLength: SharedTokens.spaceS)
-                    Button(action: close) {
-                        AppIcon(name: "x", size: 16, color: .token("textSecondary"))
-                            .frame(width: SharedTokens.sizeMinTarget, height: SharedTokens.sizeMinTarget)
-                            .contentShape(Rectangle())
+        NavigationStack {
+            sheetContent
+                .navigationTitle(title)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(SharedCopy.t("action.close"), action: close).keyboardShortcut(.cancelAction)
                     }
-                    .buttonStyle(.plain)
-                    .keyboardShortcut(.cancelAction)
-                    .accessibilityLabel(SharedCopy.t("action.close"))
-                    .accessibilityIdentifier("sheet.close")
-                    .help(SharedCopy.t("action.close"))
                 }
-                .padding(.horizontal, SharedTokens.spaceXl)
-                .padding(.vertical, SharedTokens.spaceS)
-                .background(Color.token("surface"))
-                Divider()
-                sheetContent
-            }
-            .foregroundStyle(Color.token("textPrimary"))
-            .background(Color.token("background"))
-            .frame(minWidth: 480, idealWidth: 520, minHeight: 440, idealHeight: 620)
-            #else
-            NavigationStack {
-                sheetContent
-                    .navigationTitle(title)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button(SharedCopy.t("action.close"), action: close).keyboardShortcut(.cancelAction)
-                        }
-                    }
-            }
-            #endif
+        }
     }
 
     private var title: String { SharedCopy.t(sheet == .help ? "help.title" : "about.title") }
@@ -298,3 +300,4 @@ struct SheetHost: View {
         }
     }
 }
+#endif

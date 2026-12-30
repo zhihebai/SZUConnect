@@ -131,6 +131,8 @@ struct LoginAttempt: Sendable {
 }
 
 struct AuthenticationHold: Equatable, Identifiable, Codable, Sendable {
+    // Keep a global security stop readable by prior versions on rollback.
+    static let afterRepair = AuthenticationHold(reason: .security, origin: .global, rejection: "journalRepair")
     var reason: HoldReason
     var area: CampusArea?          // nil: every area
     var generation: UInt64?        // nil: any credentials
@@ -140,6 +142,12 @@ struct AuthenticationHold: Equatable, Identifiable, Codable, Sendable {
 
     var id: String { "\(reason.key)|\(area?.rawValue ?? "all")|\(generation.map(String.init) ?? "-")|\(epoch.map(String.init) ?? "-")" }
     var sticky: Bool { epoch == nil }
+
+    /// Only an identified non-password refusal can be retried with the same saved account.
+    var needsCredentialChange: Bool {
+        reason == .credentials && rejection != RejectionKind.unspecified.rawValue
+            && rejection != RejectionKind.areaMismatch.rawValue
+    }
 
     func applies(to target: CampusArea, generation current: UInt64?, epoch currentEpoch: UInt64) -> Bool {
         if let area, area != target { return false }
@@ -225,11 +233,20 @@ struct HoldBook: Sendable {
         return holds.count != before
     }
 
+    mutating func release(_ hold: AuthenticationHold) {
+        guard let index = holds.firstIndex(of: hold) else { return }
+        holds.remove(at: index)
+        if let area = hold.area, let generation = hold.generation {
+            candidateCounts[Self.countKey(area, generation)] = nil
+        }
+    }
+
     mutating func resume() {
         holds.removeAll()
         candidateCounts.removeAll()
     }
 
+    mutating func removeUserPause() { holds.removeAll { $0.reason == .userPaused } }
     mutating func pauseByUser() { add(AuthenticationHold(reason: .userPaused, origin: .user)) }
 
     mutating func credentialsChanged(to generation: UInt64) {
@@ -245,6 +262,16 @@ struct HoldBook: Sendable {
 
     func blocking(_ area: CampusArea, generation: UInt64?, epoch: UInt64) -> AuthenticationHold? {
         Self.strongest(holds.filter { $0.applies(to: area, generation: generation, epoch: epoch) })
+    }
+
+    /// A manual choice is paused only for that entry. Automatic selection
+    /// pauses when neither candidate is available; report the applicable cause.
+    func pause(for choice: CampusArea, generation: UInt64?, epoch: UInt64) -> AuthenticationHold? {
+        guard !holds.isEmpty else { return nil }
+        if choice != .automatic { return blocking(choice, generation: generation, epoch: epoch) }
+        guard let teaching = blocking(.teaching, generation: generation, epoch: epoch),
+              let dormitory = blocking(.dormitory, generation: generation, epoch: epoch) else { return nil }
+        return teaching.reason <= dormitory.reason ? teaching : dormitory
     }
 
     func globalHold(generation: UInt64?, epoch: UInt64) -> AuthenticationHold? {
@@ -442,6 +469,7 @@ extension PortalWire {
 /// Local safety state only. No credentials, network identity, URL, or server text is persisted.
 /// Network-scoped candidate holds and network trust deliberately expire at process boundaries.
 struct RecoveryJournal: Codable, Equatable {
+    private static let maximumBytes = 65_536
     var schema = 1
     var generation: UInt64
     var holds: [AuthenticationHold]
@@ -460,7 +488,7 @@ struct RecoveryJournal: Codable, Equatable {
         return try encoder.encode(self)
     }
     static func decode(_ data: Data, now: Date) throws -> RecoveryJournal {
-        guard data.count <= 65_536 else { throw CocoaError(.fileReadTooLarge) }
+        guard data.count <= maximumBytes else { throw CocoaError(.fileReadTooLarge) }
         var value = try JSONDecoder().decode(Self.self, from: data)
         guard value.schema == 1, value.generation > 0, value.holds.count <= 32,
               value.holds.allSatisfy({ $0.epoch == nil && $0.area != .automatic }) else { throw CocoaError(.coderReadCorrupt) }
@@ -471,13 +499,81 @@ struct RecoveryJournal: Codable, Equatable {
         }
         return value
     }
-    static func read(_ url: URL, now: Date) throws -> RecoveryJournal? {
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        let handle = try FileHandle(forReadingFrom: url); defer { try? handle.close() }
-        return try decode(handle.read(upToCount: 65_537) ?? Data(), now: now)
+    // A record written by another schema may encode protections we do not understand.
+    static func canRebuild(_ data: Data) -> Bool {
+        guard data.count <= maximumBytes else { return false }
+        // Foundation can reject valid documents (depth or number limits). A
+        // parse failure alone does not establish the absence of a version.
+        guard let value = try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed) else {
+            return !data.contains(0x22) && !data.contains(0) && String(data: data, encoding: .utf8) != nil
+        }
+        guard let record = value as? [String: Any] else { return false }
+        guard let schema = record["schema"] else { return true }
+        guard let version = schema as? NSNumber, CFGetTypeID(version) != CFBooleanGetTypeID() else { return false }
+        return version == 1
     }
-    func write(_ url: URL) throws {
-        try encoded().write(to: url, options: [.atomic, .completeFileProtection])
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    private static func hasRegularFile(_ url: URL) throws -> Bool {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            if errno == ENOENT { return false }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == geteuid() else { throw POSIXError(.EPERM) }
+        return true
+    }
+    static func readContents(_ url: URL) throws -> Data? {
+        guard try hasRegularFile(url) else { return nil }
+        let handle = try FileHandle(forReadingFrom: url); defer { try? handle.close() }
+        let contents = try handle.read(upToCount: maximumBytes + 1) ?? Data()
+        // A partial read must never authorize replacing an unexamined suffix.
+        guard contents.count <= maximumBytes else { throw CocoaError(.fileReadTooLarge) }
+        guard try handle.seekToEnd() == UInt64(contents.count) else { throw CocoaError(.fileReadCorruptFile) }
+        return contents
+    }
+    static func read(_ url: URL, now: Date) throws -> RecoveryJournal? {
+        try readContents(url).map { try decode($0, now: now) }
+    }
+    func write(_ url: URL, backingUp damaged: Data? = nil) throws {
+        let data = try encoded()
+        guard schema == 1, generation > 0, holds.count <= 32, data.count <= Self.maximumBytes,
+              holds.allSatisfy({ $0.epoch == nil && $0.area != .automatic }) else { throw CocoaError(.coderInvalidValue) }
+        _ = try Self.hasRegularFile(url)
+        // Keep the original open and exclude concurrent repairs through the final rename.
+        var original: Int32 = -1
+        defer { if original >= 0 { close(original) } }
+        if damaged != nil {
+            original = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard original >= 0, flock(original, LOCK_EX | LOCK_NB) == 0 else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+        }
+        // Finish all fallible setup before replacing the last safe checkpoint.
+        let staged = url.deletingLastPathComponent().appendingPathComponent(".recovery-\(UUID().uuidString).tmp")
+        try data.write(to: staged, options: [.withoutOverwriting, .completeFileProtection])
+        defer { try? FileManager.default.removeItem(at: staged) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: staged.path)
+        let handle = try FileHandle(forWritingTo: staged)
+        try handle.synchronize()
+        try handle.close()
+        if let damaged {
+            // Never move the live checkpoint out of the way. A failed repair must
+            // still block a later launch, and must not replace a newer journal.
+            guard Self.canRebuild(damaged), try Self.readContents(url) == damaged else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            let backup = url.deletingLastPathComponent().appendingPathComponent("recovery-unreadable-\(UUID().uuidString).json")
+            try damaged.write(to: backup, options: [.withoutOverwriting, .completeFileProtection])
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backup.path)
+            let copy = try FileHandle(forWritingTo: backup)
+            try copy.synchronize()
+            try copy.close()
+            var locked = stat(), live = stat()
+            guard try Self.readContents(backup) == damaged, try Self.readContents(url) == damaged,
+                  fstat(original, &locked) == 0, lstat(url.path, &live) == 0,
+                  locked.st_ino == live.st_ino, locked.st_dev == live.st_dev else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+        }
+        guard rename(staged.path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 }

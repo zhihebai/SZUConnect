@@ -261,5 +261,163 @@
     "fastMs": 120,
     "normalMs": 200,
     "reducedMs": 0
+  },
+  "appleColor": {
+    "surface": {
+      "light": "#FCFDFE",
+      "dark": "#1C1F25"
+    },
+    "surfaceMuted": {
+      "light": "#F2F4F8",
+      "dark": "#24282F"
+    },
+    "textPrimary": {
+      "light": "#14171D",
+      "dark": "#F0F2F6"
+    },
+    "textSecondary": {
+      "light": "#525A68",
+      "dark": "#ABB3C0"
+    },
+    "route": {
+      "light": "#18397A",
+      "dark": "#8DB4FF"
+    },
+    "routeOld": {
+      "light": "#9BAACA",
+      "dark": "#4C5F86"
+    },
+    "routeDots": {
+      "light": "#A2ADBE",
+      "dark": "#59616F"
+    },
+    "routeOther": {
+      "light": "#5C8DE6",
+      "dark": "#5F86CF"
+    },
+    "routeInk": {
+      "light": "#18397A",
+      "dark": "#3C69D6"
+    },
+    "routeAmber": {
+      "light": "#C46C00",
+      "dark": "#EFA035"
+    },
+    "routeRed": {
+      "light": "#C4352B",
+      "dark": "#F0685D"
+    },
+    "routeWarnText": {
+      "light": "#8C4900",
+      "dark": "#F7BC67"
+    },
+    "routeRedText": {
+      "light": "#A62920",
+      "dark": "#FF9A91"
+    },
+    "routeMark": {
+      "light": "#FFFFFF",
+      "dark": "#1B1509"
+    },
+    "accent": {
+      "light": "#1F4A9E",
+      "dark": "#9DBEFF"
+    },
+    "panelInk": {
+      "light": "#1D1D1F",
+      "dark": "#F5F5F7"
+    },
+    "panelSecondary": {
+      "light": "#00000099",
+      "dark": "#FFFFFF9E"
+    },
+    "panelTertiary": {
+      "light": "#00000057",
+      "dark": "#FFFFFF5C"
+    },
+    "panelHair": {
+      "light": "#0000001A",
+      "dark": "#FFFFFF1F"
+    },
+    "panelGlass": {
+      "light": "#F8F8F8CC",
+      "dark": "#262628C7"
+    },
+    "panelSolid": {
+      "light": "#F6F6F6",
+      "dark": "#2A2A2C"
+    },
+    "panelField": {
+      "light": "#FFFFFF",
+      "dark": "#FFFFFF13"
+    },
+    "panelFieldEdge": {
+      "light": "#00000033",
+      "dark": "#FFFFFF30"
+    },
+    "panelFill": {
+      "light": "#0000000E",
+      "dark": "#FFFFFF13"
+    },
+    "panelFillStrong": {
+      "light": "#0000001A",
+      "dark": "#FFFFFF21"
+    },
+    "panelGreen": {
+      "light": "#28A745",
+      "dark": "#30D158"
+    },
+    "panelOrange": {
+      "light": "#EE8500",
+      "dark": "#FF9F0A"
+    },
+    "panelWarningText": {
+      "light": "#A85A00",
+      "dark": "#FFB340"
+    },
+    "panelRed": {
+      "light": "#D9342B",
+      "dark": "#FF5A50"
+    },
+    "panelErrorText": {
+      "light": "#B3241C",
+      "dark": "#FF8A82"
+    },
+    "panelButton": {
+      "light": "#FFFFFF",
+      "dark": "#FFFFFF2E"
+    },
+    "panelTrack": {
+      "light": "#00000033",
+      "dark": "#FFFFFF38"
+    },
+    "panelBlue": {
+      "light": "#0A6CFF",
+      "dark": "#1369E4"
+    },
+    "panelBlueDown": {
+      "light": "#0058DB",
+      "dark": "#0C59C8"
+    },
+    "panelBlueText": {
+      "light": "#0A6CFF",
+      "dark": "#6FB0FF"
+    },
+    "panelDanger": {
+      "light": "#D9342B",
+      "dark": "#D7382F"
+    },
+    "panelHighSecondary": {
+      "light": "#000000D1",
+      "dark": "#FFFFFFE0"
+    },
+    "panelHighTertiary": {
+      "light": "#0000009E",
+      "dark": "#FFFFFFAD"
+    },
+    "panelHighHair": {
+      "light": "#00000066",
+      "dark": "#FFFFFF6B"
+    }
   }
 }

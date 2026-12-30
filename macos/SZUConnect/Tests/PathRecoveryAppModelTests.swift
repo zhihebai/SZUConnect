@@ -83,7 +83,8 @@ private actor PathRecoverySleeper {
 
 @MainActor private final class PathRecoveryClock {
     var date = Date(timeIntervalSince1970: 1_800_000_000)
-    func advance(_ seconds: TimeInterval) { date.addTimeInterval(seconds) }
+    var elapsed: TimeInterval = 0
+    func advance(_ seconds: TimeInterval) { date.addTimeInterval(seconds); elapsed += seconds }
 }
 
 @main @MainActor
@@ -138,7 +139,7 @@ struct PathRecoveryAppModelTests {
                                 recoveryStore: URL? = nil) -> (AppModel, PathRecoveryService, PathRecoveryClock) {
         let service = PathRecoveryService()
         let clock = PathRecoveryClock()
-        let model = AppModel(client: service, isolated: true, now: { clock.date }, recoveryStore: recoveryStore,
+        let model = AppModel(client: service, isolated: true, now: { clock.date }, monotonicNow: { clock.elapsed }, recoveryStore: recoveryStore,
                              isolatedCredentials: Credentials(account: "fixture-account", password: "fixture-password"),
                              memoryStore: memoryStore)
         model.area = area
@@ -221,6 +222,25 @@ struct PathRecoveryAppModelTests {
             await stale.value
             check(await service.snapshot().attempts.isEmpty, "Late discovery after \(changed) change cannot submit credentials")
             check(!model.isOnline && model.lastAttemptOutcome == nil, "Late discovery after \(changed) change cannot publish old connection state")
+        }
+
+        for interval: TimeInterval in [14, 15, 16] {
+            let identity = NetworkIdentity(fingerprint: "clock-adjusted-link", permitsBriefInterruption: true)
+            let (model, service, clock) = fixture(identity: identity)
+            model.authorizeCurrentNetwork()
+            model.receivePath(usable: false, interfaces: "Wi-Fi en0", identity: identity, linkActive: true,
+                              now: clock.date, descriptors: [wifi])
+            clock.advance(5)
+            clock.date.addTimeInterval(-3_600)
+            model.receivePath(usable: false, interfaces: "Wi-Fi en0", identity: identity, linkActive: true,
+                              now: clock.date, descriptors: [wifi])
+            clock.advance(interval - 5)
+            model.receivePath(usable: true, interfaces: "Wi-Fi en0", identity: identity, linkActive: true,
+                              now: clock.date, descriptors: [wifi])
+            check(model.currentNetworkAuthorized == (interval <= 15),
+                  "Clock rollback and repeated disconnects preserve the original trust deadline at \(interval)s")
+            let actions = await service.snapshot()
+            check(actions.attempts.isEmpty && actions.probes == 0, "Clock adjustments never trigger authentication")
         }
 
         // The 15-second interruption grace belongs to one unchanged attachment. A changed
@@ -454,7 +474,7 @@ struct PathRecoveryAppModelTests {
             attachWired(model); detach(model); attachWifi(model)
             await service.configure(reports: [offline, offline])
             await model.runAutomaticCycle(); await model.runAutomaticCycle()
-            check(model.holds == [hold] && model.automaticRecoveryPaused && model.cooldownRemaining == 42,
+            check(model.holds == [hold] && model.pausedForAutomatic && model.cooldownRemaining == 42,
                   "Path recovery preserves \(reason.key) hold and existing submission cooldown")
             check(await service.snapshot().attempts.isEmpty, "Path recovery cannot submit through \(reason.key) hold")
             let resetCount = await service.snapshot().resets

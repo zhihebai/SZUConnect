@@ -19,6 +19,22 @@ struct ConnectionPolicyTests {
               "Resuming recovery never erases an active credential-submission cooldown")
 
         do {
+            var changed = ConnectionPolicy(foreground: true)
+            changed.authenticationAttemptStarted(now: cooldownStart)
+            changed.suspendAuthentication(.security)
+            changed.suspendAuthentication(.uncertain)
+            changed.pauseByUser()
+            let protected = changed.holds.holds
+            changed.observeProbe(online: false)
+            changed.failed()
+            changed.credentialsChanged(to: 2)
+            check(changed.consecutiveProbeFailures == 0 && changed.failures == 1,
+                  "New credentials require fresh offline evidence and preserve retry backoff")
+            check(changed.holds.holds == protected && changed.cooldownRemaining(now: cooldownStart) == 90,
+                  "A new credential generation preserves global protections, user pause and cooldown")
+        }
+
+        do {
             let wired = PhysicalAuthenticationScope(kind: "ethernet", interface: "en12")
             let wifi = PhysicalAuthenticationScope(kind: "wifi", interface: "en0")
             let later = cooldownStart.addingTimeInterval(10)

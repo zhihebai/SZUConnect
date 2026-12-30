@@ -140,6 +140,7 @@ struct AppMaintenanceModelTests {
             let model = fixture.model()
             let before = try fixture.files()
             expect(model.isPreview && !model.canUninstallApplication, "Offline preview cannot uninstall the formal application")
+            expect(!model.maySaveWindowFrame, "Preview window changes cannot overwrite the real dashboard frame")
             expect(await model.prepareForAppMaintenance() == false && !model.isMaintaining,
                 "Offline preview refuses the maintenance transition")
             expect(try fixture.files() == before && fixture.preferences.writes == 0,
@@ -275,7 +276,7 @@ struct AppMaintenanceModelTests {
             let url = fixture.support.appendingPathComponent("wifi-fixture.json")
             let wifi = WiFiRecoveryController(preferencesURL: url, service: radio,
                 startAutomatically: false, requestsSystemPermission: false)
-            let network = WiFiRecoveryNetwork(id: "fixture", ssid: "Fixture Campus", displayName: "Fixture Campus")
+            let network = WiFiRecoveryNetwork(id: "fixture", ssid: "Fixture Campus", displayName: "Fixture Campus", validThrough: Date.distantFuture.timeIntervalSince1970)
             wifi.requestWiFiNamePermission(); wifi.setAutoJoinEnabled(true)
             wifi.updateContext(allowRecovery: true, hasPhysicalConnection: false, sleeping: false, allowedNetworks: [network])
             let scan = Task { await wifi.refreshOnce() }

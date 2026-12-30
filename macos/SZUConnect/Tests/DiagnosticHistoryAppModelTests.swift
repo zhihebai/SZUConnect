@@ -151,8 +151,8 @@ struct DiagnosticHistoryAppModelTests {
                                 reader: DiagnosticObservationGate? = nil, delivery: DiagnosticDeliveryGate? = nil) -> AppModel {
         let model = AppModel(client: service, isolated: true, now: { clock.date },
             isolatedCredentials: credentials, recordStoreDirectory: folder,
-            networkInformationReader: reader.map { gate in { try await gate.read() } },
-            internetCheckDelivery: delivery.map { gate in { await gate.consume($0) } })
+            networkInformationReader: reader.map { gate in { @Sendable in try await gate.read() } },
+            internetCheckDelivery: delivery.map { gate in { @Sendable value in await gate.consume(value) } })
         model.area = .teaching; model.setMonitoringMode(.observe); model.setProbeMode(.complete)
         attach(model)
         return model
@@ -197,6 +197,10 @@ struct DiagnosticHistoryAppModelTests {
             check(model.currentHealth.samples.first(where: { $0.id == failure.id }) == failure,
                   "Later mode and area edits never rewrite a historical sample")
             let exported = try object(model)
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "-"
+            let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-"
+            check(exported["appVersion"] as? String == version && exported["build"] as? String == build,
+                  "Reports use the running bundle or an unknown value, never an older release")
             let exportedSamples = exported["samples"] as! [[String: Any]]
             check(exportedSamples.count == 2 && exportedSamples.allSatisfy { ($0["interface"] as? String) == "有线" },
                   "Export keeps both original observations while removing raw adapter identifiers")
@@ -376,6 +380,8 @@ struct DiagnosticHistoryAppModelTests {
                 .write(root.appendingPathComponent("recovery.json"))
             let model = fixture(root, service, clock, reader: reader)
             model.setMonitoringMode(.recover)
+            check(model.automaticPause?.reason == .credentials,
+                  "A stronger hold from another entry or generation cannot replace the applicable reason")
             var projection = try object(model)
             var recovery = projection["recovery"] as! [String: Any]
             check(recovery["holdReasons"] as? [String] == ["credentials"] && recovery["paused"] as? Bool == true,

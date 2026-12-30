@@ -141,6 +141,14 @@ private struct TourStateTests {
     }
 
     static func connectionSetupProgress() throws {
+        for bits in 0..<16 {
+            let value = ConnectionSetupProgress(networkAvailable: bits & 8 != 0,
+                hasNetworkMemory: bits & 4 != 0, accountSaved: bits & 2 != 0, automatic: bits & 1 != 0)
+            try check(value.completedCount == (bits & 7).nonzeroBitCount,
+                      "Progress counts memory, saved account and mode exactly once")
+            try check((value.step == .ready) == (value.completedCount == 3),
+                      "Only a complete setup hides its next step")
+        }
         try check(ConnectionSetupStep.next(networkAvailable: false, hasNetworkMemory: false,
                                            accountSaved: false, automatic: false) == .network,
                   "Fresh offline install first explains how to join the campus link")

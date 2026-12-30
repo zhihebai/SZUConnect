@@ -7,11 +7,12 @@ import Carbon
 
 @main struct SZUConnectApp: App {
     @StateObject private var model: AppModel
-    @Environment(\.scenePhase) private var phase
     #if os(macOS)
     @NSApplicationDelegateAdaptor(DashboardApplicationDelegate.self) private var appDelegate
     // Acquire before constructing AppModel, including --observe-only launches.
     private let instanceLock: SingleInstanceLock
+    #else
+    @Environment(\.scenePhase) private var phase
     #endif
 
     init() {
@@ -32,30 +33,45 @@ import Carbon
               let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
             startupFailure()
         }
+        let preview = AppBuildInfo.offlinePreview
         do {
-            if let lock = try SingleInstanceLock.acquire(bundleIdentifier: identifier, cacheDirectory: cache) {
+            if let lock = try SingleInstanceLock.acquire(bundleIdentifier: identifier, cacheDirectory: cache, preview: preview) {
+                if preview { return lock }
                 // Older releases do not own this lock. Reuse an already launched copy before
                 // initializing a second model; newly starting peers are coordinated by flock.
-                if let existing = runningPeer(identifier: identifier), existing.isFinishedLaunching {
+                if let existing = runningPeer(identifier: identifier, cache: cache, preview: false), existing.isFinishedLaunching {
                     activateAndExit(existing)
                 }
                 return lock
             }
         } catch { startupFailure() }
-        guard let existing = runningPeer(identifier: identifier) else {
+        guard let existing = runningPeer(identifier: identifier, cache: cache, preview: preview) else {
             startupFailure(SharedCopy.t("error.startupBusy"))
         }
         activateAndExit(existing)
     }
 
-    private static func runningPeer(identifier: String) -> NSRunningApplication? {
-        NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
+    private static func runningPeer(identifier: String, cache: URL, preview: Bool) -> NSRunningApplication? {
+        let peers = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
             .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier && !$0.isTerminated }
-            .sorted { ($0.launchDate ?? .distantFuture) < ($1.launchDate ?? .distantFuture) }.first
+        guard !peers.isEmpty else { return nil }
+        // Launch Services may list the preview and the live application under the same ID.
+        // A preview must never reopen a normal session or block a normal launch.
+        let owner = SingleInstanceLock.previewOwner(bundleIdentifier: identifier, cacheDirectory: cache)
+        return peers.filter { ($0.processIdentifier == owner) == preview }
+            .min { ($0.launchDate ?? .distantFuture) < ($1.launchDate ?? .distantFuture) }
     }
+
+    static let previewReopen = Notification.Name("local.SZUConnect.offlinePreview.reopen")
 
     private static func activateAndExit(_ existing: NSRunningApplication) -> Never {
         existing.activate(options: [.activateAllWindows])
+        if AppBuildInfo.offlinePreview {
+            // Opening the URL again without the preview flag can launch the real app.
+            DistributedNotificationCenter.default().postNotificationName(previewReopen,
+                object: String(existing.processIdentifier), userInfo: nil, deliverImmediately: true)
+            exit(0)
+        }
         if let url = existing.bundleURL {
             let configuration = NSWorkspace.OpenConfiguration()
             configuration.activates = true
@@ -83,19 +99,8 @@ import Carbon
 
     var body: some Scene {
         #if os(macOS)
-        // Window style shows the same status, actions and guard mode as the main window.
-        // Its "打开主窗口" reuses the single dashboard through DashboardApplicationDelegate.
-        MenuBarExtra {
-            MenuBarPanel().environmentObject(model)
-        } label: {
-            // Template images (Assets.xcassets/MenuBar-*) follow the menu bar's light/dark rendering.
-            Image(model.menuBarImageName).accessibilityLabel(SharedCopy.t("app.name"))
-        }
-        .menuBarExtraStyle(.window)
-        .commands {
-            CommandGroup(replacing: .newItem) {}
-            DashboardCommands()
-        }
+        Settings { EmptyView() }
+            .commands { PanelCommands() }
         #else
         WindowGroup(SharedCopy.t("app.name"), id: "dashboard") {
             ContentView().environmentObject(model)
@@ -108,17 +113,12 @@ import Carbon
 #if os(macOS)
 @MainActor
 final class DashboardApplicationDelegate: NSObject, NSApplicationDelegate {
-    static let windowIdentifier = NSUserInterfaceItemIdentifier("SZUConnect.dashboard")
-    private static let frameAutosaveName = "SZUConnect.dashboard"
     private static weak var current: DashboardApplicationDelegate?
-    private static weak var preparedModel: AppModel?
-    private let dockVisibility = DockVisibilityController()
+    private static var preparedModel: AppModel?
     private let uninstallLifecycle = AppUninstallLifecycle()
-    private weak var model: AppModel?
-    private var preferenceObservation: AnyCancellable?
-    private var dashboardWindow: NSWindow?
-    private var lastDashboardFrame: NSRect?
-    private var windowCloseObserver: NSObjectProtocol?
+    private var controller: PanelController?
+    static var panel: PanelController? { current?.controller }
+    private var model: AppModel? { controller?.session.model }
     private var finishedLaunching = false
     private var startupHandled = false
     private var backgroundLaunch = false
@@ -132,100 +132,29 @@ final class DashboardApplicationDelegate: NSObject, NSApplicationDelegate {
 
     private func configure() {
         guard let value = Self.preparedModel, model !== value else { return }
-        model = value
-        dockVisibility.onFailure = { [weak value] in value?.reportDockVisibilityFailure() }
-        dockVisibility.start(alwaysShow: value.alwaysShowDockIcon)
-        preferenceObservation = value.$alwaysShowDockIcon.removeDuplicates().sink { [weak self] enabled in
-            self?.dockVisibility.setAlwaysShow(enabled)
-        }
+        controller = PanelController(model: value)
+        Self.preparedModel = nil
     }
 
     private func completeStartup() {
-        guard finishedLaunching, !startupHandled else { return }
+        guard finishedLaunching, !startupHandled, let controller else { return }
         startupHandled = true
-        if !backgroundLaunch { Self.showDashboard() }
-        dockVisibility.finishStartup()
+        controller.start(background: backgroundLaunch)
     }
 
-    static func showExistingWindow() -> Bool {
-        guard let current, current.model?.isMaintaining != true,
-              let window = current.dashboardWindow else { return false }
-        current.dockVisibility.prepareToPresent(window)
-        if window.isMiniaturized { window.deminiaturize(nil) }
-        NSApp.unhide(nil)
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        current.model?.setForeground(true)
-        return true
-    }
-
-    static func showDashboard() {
-        guard let current else { return }
-        current.configure()
-        guard let model = current.model, !model.isMaintaining else { return }
-        if showExistingWindow() { return }
-        current.dockVisibility.prepareToPresent()
-        // Own one native window explicitly, including on macOS 14. Menu-bar-only starts
-        // never create or momentarily expose a default SwiftUI Window scene.
-        let width = max(DashboardLayout.minimumWindowSize.width,
-            (Bundle.main.object(forInfoDictionaryKey: "SZUPreviewWidth") as? NSNumber)?.doubleValue
-                ?? DashboardLayout.defaultWindowSize.width)
-        let height = max(DashboardLayout.minimumWindowSize.height,
-            (Bundle.main.object(forInfoDictionaryKey: "SZUPreviewHeight") as? NSNumber)?.doubleValue
-                ?? DashboardLayout.defaultWindowSize.height)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-            backing: .buffered, defer: false)
-        window.identifier = windowIdentifier
-        window.title = SharedCopy.t("app.name")
-        window.titleVisibility = .hidden
-        window.toolbarStyle = .unified
-        window.tabbingMode = .disallowed
-        window.isReleasedWhenClosed = false
-        window.contentView = DashboardLayout.makeHostingView(ContentView().environmentObject(model))
-        current.dashboardWindow = window
-        current.dockVisibility.track(window)
-        // Restore the frame, not a content size, so the toolbar cannot add height on each reopen.
-        let restored = window.setFrameUsingName(Self.frameAutosaveName)
-        if let frame = current.lastDashboardFrame {
-            DashboardLayout.restoreFrame(frame, in: window)
-        } else if restored {
-            DashboardLayout.restoreFrame(window.frame, in: window)
-        } else { window.center() }
-        if !model.sessionReadOnly { _ = window.setFrameAutosaveName(Self.frameAutosaveName) }
-        if let observer = current.windowCloseObserver { NotificationCenter.default.removeObserver(observer) }
-        current.windowCloseObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak current, weak window] _ in
-                MainActor.assumeIsolated {
-                    if let current, let window {
-                        current.model?.cancelPendingManualNetworkRead()
-                        current.rememberDashboardFrame(window)
-                        // A replacement window may reuse the name even before this one deallocates.
-                        _ = window.setFrameAutosaveName("")
-                    }
-                    if current?.dashboardWindow === window { current?.dashboardWindow = nil }
-                    if let token = current?.windowCloseObserver {
-                        NotificationCenter.default.removeObserver(token)
-                        current?.windowCloseObserver = nil
-                    }
-                }
-            }
-        window.makeKeyAndOrderFront(nil)
-        NSApp.unhide(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        model.setForeground(true)
-    }
-
+    static func showDashboard() { panel?.present() }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    private func rememberDashboardFrame(_ window: NSWindow) {
-        guard model?.isMaintaining != true else { return }
-        lastDashboardFrame = window.frame
-        if model?.sessionReadOnly == false { window.saveFrame(usingName: Self.frameAutosaveName) }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if uninstallLifecycle.isFinishing {
+            return uninstallLifecycle.terminationRequested ? .terminateNow : .terminateCancel
+        }
+        return controller?.terminationReply(sender) ?? .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if let dashboardWindow { rememberDashboardFrame(dashboardWindow) }
+        if AppBuildInfo.offlinePreview { DistributedNotificationCenter.default().removeObserver(self) }
+        controller?.shutdown()
     }
 
     static func finishAppUninstall() {
@@ -233,26 +162,30 @@ final class DashboardApplicationDelegate: NSObject, NSApplicationDelegate {
         current.uninstallLifecycle.finish()
     }
 
-    static func prepareForAppMaintenance() {
-        // NSWindow's own autosave runs independently of AppModel. Remove it before
-        // clearing preferences; termination must not recreate the deleted domain.
-        if let window = current?.dashboardWindow { _ = window.setFrameAutosaveName("") }
-    }
+    static func prepareForAppMaintenance() { panel?.prepareForMaintenance() }
 
     func applicationWillFinishLaunching(_ notification: Notification) { configure() }
     func applicationDidBecomeActive(_ notification: Notification) { model?.setForeground(true) }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSWindow.allowsAutomaticWindowTabbing = false
+        if AppBuildInfo.offlinePreview {
+            DistributedNotificationCenter.default().addObserver(self, selector: #selector(reopenPreview),
+                name: SZUConnectApp.previewReopen, object: String(ProcessInfo.processInfo.processIdentifier))
+        }
         let event = NSAppleEventManager.shared().currentAppleEvent
         let loginEvent = event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
             || event?.paramDescriptor(forKeyword: keyAELaunchedAsLogInItem) != nil
-        let isolatedBackground = Self.preparedModel?.isPreview == true
+        let isolatedBackground = model?.isPreview == true
             && Bundle.main.object(forInfoDictionaryKey: "SZUPreviewBackgroundLaunch") as? Bool == true
         backgroundLaunch = loginEvent || isolatedBackground
         finishedLaunching = true
         configure()
         completeStartup()
+    }
+
+    @objc private func reopenPreview(_ notification: Notification) {
+        if model?.isPreview == true { Self.showDashboard() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -261,113 +194,37 @@ final class DashboardApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-/// Bridges the dashboard's stateful navigation into its native toolbar.
-struct DashboardToolbarBridge: NSViewRepresentable {
-    let toolbarContent: AnyView
 
-    func makeCoordinator() -> Coordinator { Coordinator(content: toolbarContent) }
-
-    func makeNSView(context: Context) -> NSView {
-        let view = ToolbarAnchorView()
-        view.coordinator = context.coordinator
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        context.coordinator.update(content: toolbarContent)
-        if let window = nsView.window { context.coordinator.install(in: window) }
-    }
-
-    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
-        coordinator.detach()
-    }
-
-    private final class ToolbarAnchorView: NSView {
-        weak var coordinator: Coordinator?
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            if let window { coordinator?.install(in: window) }
-        }
-    }
-
-    @MainActor
-    final class Coordinator: NSObject, NSToolbarDelegate {
-        private static let itemIdentifier = NSToolbarItem.Identifier("dashboard")
-        private let hostingView: NSHostingView<AnyView>
-        private let item: NSToolbarItem
-        private let toolbar: NSToolbar
-        private weak var window: NSWindow?
-
-        init(content: AnyView) {
-            hostingView = NSHostingView(rootView: content)
-            hostingView.sizingOptions = []
-            hostingView.translatesAutoresizingMaskIntoConstraints = false
-            let container = NSView(frame: NSRect(x: 0, y: 0,
-                width: DashboardLayout.toolbarMinimumWidth, height: DashboardLayout.toolbarHeight))
-            container.translatesAutoresizingMaskIntoConstraints = false
-            container.addSubview(hostingView)
-            NSLayoutConstraint.activate([
-                container.widthAnchor.constraint(greaterThanOrEqualToConstant: DashboardLayout.toolbarMinimumWidth),
-                // AppKit chooses the width within this range from the available toolbar space.
-                container.widthAnchor.constraint(lessThanOrEqualToConstant: 100_000),
-                container.heightAnchor.constraint(equalToConstant: DashboardLayout.toolbarHeight),
-                hostingView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                hostingView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                hostingView.topAnchor.constraint(equalTo: container.topAnchor),
-                hostingView.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-            ])
-            container.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            item = NSToolbarItem(itemIdentifier: Self.itemIdentifier)
-            item.view = container
-            item.label = SharedCopy.t("app.name")
-            item.isBordered = false
-            item.visibilityPriority = .high
-            toolbar = NSToolbar(identifier: "SZUConnect.dashboard.toolbar")
-            toolbar.allowsUserCustomization = false
-            toolbar.autosavesConfiguration = false
-            toolbar.displayMode = .iconOnly
-            super.init()
-            toolbar.delegate = self
-        }
-
-        func update(content: AnyView) {
-            hostingView.rootView = content
-        }
-
-        func install(in window: NSWindow) {
-            if self.window !== window { detach(); self.window = window }
-            if window.toolbar !== toolbar { window.toolbar = toolbar }
-        }
-
-        func detach() {
-            if window?.toolbar === toolbar { window?.toolbar = nil }
-            window = nil
-        }
-
-        func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-            [Self.itemIdentifier]
-        }
-
-        func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-            [Self.itemIdentifier]
-        }
-
-        func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
-                     willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
-            itemIdentifier == Self.itemIdentifier ? item : nil
-        }
-    }
-}
-
-struct DashboardCommands: Commands {
+struct PanelCommands: Commands {
+    @MainActor private func run(_ item: PanelCommand) { DashboardApplicationDelegate.panel?.perform(item) }
 
     var body: some Commands {
+        CommandGroup(replacing: .newItem) {}
+        CommandGroup(replacing: .appSettings) {
+            Button(SharedCopy.t("workspace.routeSetting")) { run(.preferences) }.keyboardShortcut(",")
+        }
+        CommandGroup(replacing: .appInfo) {
+            Button(SharedCopy.t("about.title")) { run(.about) }
+            Button(SharedCopy.t("workspace.updates.menu")) { run(.updates) }
+                .disabled(DashboardApplicationDelegate.panel?.session.updates.permitted == false)
+        }
+        CommandGroup(replacing: .appTermination) {
+            Button(SharedCopy.t("action.quit")) { run(.quit) }.keyboardShortcut("q")
+        }
+        CommandMenu(SharedCopy.t("workspace.panel.network")) {
+            Button(SharedCopy.t("workspace.panel.check")) { run(.check) }.keyboardShortcut("r")
+            Button(SharedCopy.t("probe.complete.title")) { run(.full) }.keyboardShortcut("r", modifiers: [.option, .command])
+            Button(SharedCopy.t("action.login")) { run(.login) }.keyboardShortcut("l")
+            Divider()
+            Button(SharedCopy.t("workspace.panel.history")) { run(.history) }.keyboardShortcut("y")
+            Button(SharedCopy.t("connection.tile.network")) { run(.details) }.keyboardShortcut("i")
+            Button(SharedCopy.t("workspace.panel.search")) { run(.search) }.keyboardShortcut("f")
+        }
         CommandGroup(before: .windowArrangement) {
-            Button(SharedCopy.t("action.showWindow")) {
-                DashboardApplicationDelegate.showDashboard()
-            }
-            .keyboardShortcut("0", modifiers: .command)
+            Button(SharedCopy.t("workspace.panel.show")) { run(.show) }.keyboardShortcut("0")
+        }
+        CommandGroup(replacing: .help) {
+            Button(SharedCopy.t("action.help")) { run(.help) }.keyboardShortcut("?", modifiers: .command)
         }
     }
 }

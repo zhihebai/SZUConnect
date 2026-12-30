@@ -72,6 +72,22 @@ struct NetworkInformationAppModelTests {
                 try await Task.sleep(for: .milliseconds(2))
             }
         }
+        for key in ["HTTPEnable", "HTTPSEnable", "SOCKSEnable", "ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"] {
+            expect(ProxySnapshot.parse([key: 1]).enabled == true, "Proxy detector includes " + key)
+        }
+        expect(ProxySnapshot.parse(nil).enabled == nil && ProxySnapshot.parse([:]).enabled == false,
+            "Unreadable system settings are distinct from a disabled proxy")
+        let freshness = DiagnosticFreshness()
+        let obsolete = freshness.beginPoll()!
+        let path1 = freshness.beginPathChange()
+        let path2 = freshness.beginPathChange()
+        expect(!freshness.isLatest(obsolete) && freshness.beginPoll() == nil && !freshness.takePathChange(path1),
+            "A path notification supersedes polling and any older pending callback")
+        expect(freshness.takePathChange(path2) && freshness.isLatest(path2), "Latest monitor callback can apply")
+        let beforeSleep = freshness.beginPathChange()
+        _ = freshness.invalidate(discardPendingPath: true)
+        expect(!freshness.takePathChange(beforeSleep) && freshness.beginPoll() != nil,
+            "Sleep discards an in-flight observation without blocking the post-wake read")
         let service = InformationConnection()
         let reader = InformationReader()
         let model = AppModel(client: service, isolated: true, readOnly: true,
@@ -109,6 +125,28 @@ struct NetworkInformationAppModelTests {
         expect(staticReport.candidates.count == 1 && staticReport.candidates[0].descriptor?.kind == "ethernet"
             && staticReport.candidates[0].descriptor?.raw["dhcp"] == nil,
             "Production physical capture admits a stable static teaching Ethernet fixture without DHCP or SSID")
+        let route = staticReport.candidates[0]
+        var continuity = NetworkContinuitySnapshot(identity: nil, linkActive: true)
+        let label = NetworkObservedLabel.make(kind: .ethernet, serviceName: "Fixture Adapter")
+        continuity.serviceLabels[route.serviceID] = .init(interface: route.interfaceName,
+            descriptor: route.descriptor!, label: label)
+        expect(continuity.label(for: route) == label, "Reuse the matching service label within the same capture")
+        var moved = route
+        moved.serviceID = "fixture-replaced"
+        expect(continuity.label(for: moved) == nil, "Never carry an adapter name across services")
+        moved = route; moved.descriptor = NetworkDescriptor(kind: "wifi")
+        expect(continuity.label(for: moved) == nil, "Changed features discard a stale adapter name")
+        let proxyModel = AppModel(client: InformationConnection(), isolated: true)
+        var proxyPath = observation(staticReport)
+        proxyPath.systemProxy = nil
+        proxyModel.applyEnvironmentObservation(proxyPath)
+        expect(proxyModel.systemProxyKey == "unknown" && !proxyModel.systemProxyActive, "Unreadable proxy stays unknown")
+        proxyPath.systemProxy = true
+        proxyModel.applyEnvironmentObservation(proxyPath)
+        expect(proxyModel.systemProxyKey == "on" && proxyModel.systemProxyActive, "Proxy change updates all presentations")
+        proxyPath.systemProxy = false
+        proxyModel.applyEnvironmentObservation(proxyPath)
+        expect(proxyModel.systemProxyKey == "off" && !proxyModel.systemProxyActive, "Proxy off differs from unreadable")
         let teachingService = InformationConnection()
         let teachingMemory = folder.appendingPathComponent("teaching-memory.json")
         let teaching = AppModel(client: teachingService, isolated: true, memoryStore: teachingMemory)

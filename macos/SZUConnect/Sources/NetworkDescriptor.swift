@@ -36,6 +36,21 @@ struct NetworkDescriptor: Equatable, Sendable {
     }
 }
 
+/// The route identity, memory file and Wi-Fi selections all use lowercase, zero-padded bytes.
+enum NetworkHex {
+    private static let digits = Array("0123456789abcdef".utf8)
+
+    static func string(_ bytes: some Sequence<UInt8>) -> String {
+        var result: [UInt8] = []
+        result.reserveCapacity(bytes.underestimatedCount * 2)
+        for byte in bytes {
+            result.append(digits[Int(byte >> 4)])
+            result.append(digits[Int(byte & 15)])
+        }
+        return String(decoding: result, as: UTF8.self)
+    }
+}
+
 /// Credential-free redirect classification only; never grants campus identity or login authority.
 enum CampusPortalHint: String, Sendable {
     case teaching, dormitory
@@ -95,5 +110,23 @@ enum CampusRedirectTarget {
         }
         return !text.contains("%") && !text.contains("\\")
             && !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+    }
+}
+
+/// Local proxy settings are presentation and diagnostic facts only.
+struct ProxySnapshot: Equatable, Sendable {
+    var readable = false
+    var http = false, https = false, socks = false, pac = false, autoDiscovery = false
+    var exceptions: [String] = []
+
+    var enabled: Bool? { readable ? http || https || socks || pac || autoDiscovery : nil }
+
+    static func parse(_ settings: [String: Any]?) -> Self {
+        guard let settings else { return Self() }
+        func enabled(_ key: String) -> Bool { (settings[key] as? NSNumber)?.boolValue ?? false }
+        return Self(readable: true, http: enabled("HTTPEnable"), https: enabled("HTTPSEnable"),
+                    socks: enabled("SOCKSEnable"), pac: enabled("ProxyAutoConfigEnable"),
+                    autoDiscovery: enabled("ProxyAutoDiscoveryEnable"),
+                    exceptions: settings["ExceptionsList"] as? [String] ?? [])
     }
 }

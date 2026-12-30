@@ -19,14 +19,7 @@ enum MonitoringMode: String, CaseIterable, Identifiable, Codable, Sendable {
         case .recover: "arrow.triangle.2.circlepath"
         }
     }
-    /// One line for a choice card; `detail` is the longer explanation.
-    var caption: String {
-        switch self {
-        case .manual: SharedCopy.t("mode.manual.detail")
-        case .observe: SharedCopy.t("mode.observe.detail")
-        case .recover: SharedCopy.t("mode.recover.detail")
-        }
-    }
+    var caption: String { detail }
     var detail: String {
         switch self {
         case .manual: SharedCopy.t("mode.manual.detail")
@@ -131,13 +124,33 @@ struct ConnectionSample: Identifiable, Codable, Sendable, Equatable {
               state != .cancelled, state != .notCompleted else { return nil }
         return value
     }
+    var displayLatency: Int? { latencyMilliseconds.flatMap(ConnectivityEndpointResult.displayMilliseconds) }
+
+    func matchesSearch(_ query: String, failuresOnly: Bool) -> Bool {
+        if failuresOnly && !isHistoricalFailure { return false }
+        guard !query.isEmpty else { return true }
+        let fields = [resultTitle, diagnosis.title, interface, NetworkNaming.human(interface).title,
+                      ConnectivityEndpointState(rawValue: appleState)?.title,
+                      ConnectivityEndpointState(rawValue: microsoftState)?.title,
+                      probeMode.flatMap(ConnectivityProbeMode.init(rawValue:))?.title]
+        return fields.compactMap { $0 }.joined(separator: " ").localizedCaseInsensitiveContains(query)
+    }
+
+    // A recovery confirmation can run both base probes while deferring the sites.
+    // A normal complete check with no selected sites also stores 0/0, but has a different verdict.
+    var isBaseOnlyConfirmation: Bool {
+        probeMode == ConnectivityProbeMode.complete.rawValue && completeResult == "basicPassed"
+            && appleState == "success" && microsoftState == "success" && (websiteTotal ?? 0) == 0
+    }
+
     var allSelectedPassed: Bool {
-        appleState == "success" && microsoftState == "success"
+        !isBaseOnlyConfirmation && appleState == "success" && microsoftState == "success"
             && (websiteTotal == nil || websitePassed == websiteTotal)
     }
     var hasAnySelectedPass: Bool { online || (websitePassed ?? 0) > 0 }
 
     var resultTitle: String {
+        if isBaseOnlyConfirmation { return SharedCopy.t("records.sampleResult.quick") }
         if probeMode == ConnectivityProbeMode.complete.rawValue {
             if allSelectedPassed { return SharedCopy.t("records.sampleResult.all") }
             return hasAnySelectedPass ? SharedCopy.t("records.sampleResult.partial") : SharedCopy.t("records.sampleResult.failed")
@@ -146,7 +159,7 @@ struct ConnectionSample: Identifiable, Codable, Sendable, Equatable {
     }
 
     var isPartialCompleteResult: Bool {
-        probeMode == ConnectivityProbeMode.complete.rawValue && hasAnySelectedPass && !allSelectedPassed
+        probeMode == ConnectivityProbeMode.complete.rawValue && !isBaseOnlyConfirmation && hasAnySelectedPass && !allSelectedPassed
     }
 
     /// A partial complete check is useful failure evidence even if one base endpoint passed.
@@ -173,14 +186,14 @@ struct ConnectionSample: Identifiable, Codable, Sendable, Equatable {
             context: context, completeResult: completeResult)
     }
     static func anonymousInterfaceLabel(_ raw: String) -> String {
-        let labels = interfaceLabel(raw).components(separatedBy: " · ").map { String($0.split(separator: " ").first ?? "") }
+        let labels = NetworkNaming.display(interfaceLabel(raw)).components(separatedBy: "、").map { String($0.split(separator: " ").first ?? "") }
         var unique: [String] = []
         for label in labels where ["Wi-Fi", "有线"].contains(label) && !unique.contains(label) { unique.append(label) }
-        return unique.isEmpty ? "未知接口" : unique.joined(separator: " · ")
+        return unique.isEmpty ? "未知接口" : unique.joined(separator: "、")
     }
 
     static func interfaceLabel(_ raw: String) -> String {
-        let labels = raw.components(separatedBy: "·").compactMap { component -> String? in
+        let labels = NetworkNaming.display(raw).components(separatedBy: "、").compactMap { component -> String? in
             let label = component.trimmingCharacters(in: .whitespacesAndNewlines)
             let pattern = #"^(Wi-Fi|有线)( (en|bridge|eth)[0-9]{1,3})?$"#
             return label.range(of: pattern, options: .regularExpression) != nil ? label : nil
@@ -212,16 +225,21 @@ struct ConnectionHealth: Codable, Sendable {
         let newest = now.addingTimeInterval(Self.futureTolerance)
         // Existing samples entered through restore and are already normalized and ordered.
         // Only the new observation needs the full untrusted-input validation again.
-        var incoming = ConnectionHealth()
-        incoming.restore([sample], now: now)
-        samples.removeAll { $0.date < oldest || $0.date > newest }
-        guard let normalized = incoming.samples.first else { return }
+        if let first = samples.first, let last = samples.last,
+           first.date < oldest || last.date > newest {
+            samples.removeAll { $0.date < oldest || $0.date > newest }
+        }
+        guard let normalized = Self.normalize(sample, oldest: oldest, newest: newest) else { return }
         if let duplicate = samples.firstIndex(where: { $0.id == normalized.id }) {
             guard samples[duplicate].date <= normalized.date else { return }
             samples.remove(at: duplicate)
         }
-        let insertion = samples.firstIndex { Self.precedes(normalized, $0) } ?? samples.endIndex
-        samples.insert(normalized, at: insertion)
+        if let last = samples.last, Self.precedes(normalized, last) {
+            let insertion = samples.firstIndex { Self.precedes(normalized, $0) } ?? samples.endIndex
+            samples.insert(normalized, at: insertion)
+        } else {
+            samples.append(normalized)
+        }
         if samples.count > Self.maximumSamples { samples.removeFirst(samples.count - Self.maximumSamples) }
     }
 
@@ -230,30 +248,45 @@ struct ConnectionHealth: Codable, Sendable {
         return lhs.date < rhs.date
     }
 
+    private static func normalize(_ sample: ConnectionSample, oldest: Date, newest: Date) -> ConnectionSample? {
+        guard sample.date.timeIntervalSinceReferenceDate.isFinite,
+              sample.date >= oldest, sample.date <= newest,
+              let apple = ConnectivityEndpointState(rawValue: sample.appleState),
+              let microsoft = ConnectivityEndpointState(rawValue: sample.microsoftState) else { return nil }
+        if let latency = sample.latencyMilliseconds, !latency.isFinite || latency < 0 { return nil }
+        let online = apple == .success || microsoft == .success
+        return ConnectionSample(id: sample.id, date: sample.date, online: online,
+            latencyMilliseconds: online ? sample.latencyMilliseconds : nil,
+            appleState: apple.rawValue, microsoftState: microsoft.rawValue,
+            interface: ConnectionSample.interfaceLabel(sample.interface),
+            probeMode: sample.probeMode.flatMap(ConnectivityProbeMode.init(rawValue:))?.rawValue,
+            websiteTotal: sample.websiteTotal, websitePassed: sample.websitePassed,
+            appleMilliseconds: sample.appleMilliseconds, microsoftMilliseconds: sample.microsoftMilliseconds,
+            context: sample.context, completeResult: sample.completeResult)
+    }
+
     mutating func restore(_ restoredSamples: [ConnectionSample], now: Date = Date()) {
         guard now.timeIntervalSinceReferenceDate.isFinite else { samples = []; return }
         let oldest = now.addingTimeInterval(-Self.retention)
         let newest = now.addingTimeInterval(Self.futureTolerance)
         var unique: [UUID: ConnectionSample] = [:]
         for sample in restoredSamples {
-            guard sample.date.timeIntervalSinceReferenceDate.isFinite,
-                  sample.date >= oldest, sample.date <= newest,
-                  let apple = ConnectivityEndpointState(rawValue: sample.appleState),
-                  let microsoft = ConnectivityEndpointState(rawValue: sample.microsoftState) else { continue }
-            if let latency = sample.latencyMilliseconds, !latency.isFinite || latency < 0 { continue }
-            let online = apple == .success || microsoft == .success
-            let normalized = ConnectionSample(id: sample.id, date: sample.date, online: online,
-                latencyMilliseconds: online ? sample.latencyMilliseconds : nil,
-                appleState: apple.rawValue, microsoftState: microsoft.rawValue,
-                interface: ConnectionSample.interfaceLabel(sample.interface),
-                probeMode: sample.probeMode.flatMap(ConnectivityProbeMode.init(rawValue:))?.rawValue,
-                websiteTotal: sample.websiteTotal, websitePassed: sample.websitePassed,
-                appleMilliseconds: sample.appleMilliseconds, microsoftMilliseconds: sample.microsoftMilliseconds,
-                context: sample.context, completeResult: sample.completeResult)
+            guard let normalized = Self.normalize(sample, oldest: oldest, newest: newest) else { continue }
             if let existing = unique[sample.id], existing.date > normalized.date { continue }
             unique[sample.id] = normalized
         }
         samples = Array(unique.values.sorted(by: Self.precedes).suffix(Self.maximumSamples))
+    }
+
+    struct FileEncoder {
+        private var rows = DiagnosticRowsEncoder<ConnectionSample>()
+
+        mutating func encode(_ health: ConnectionHealth) throws -> Data {
+            var data = Data("{\"\(CodingKeys.samples.rawValue)\":".utf8)
+            try rows.appendArray(health.samples, to: &data)
+            data.append(0x7D)
+            return data
+        }
     }
 
     func snapshot(now: Date = Date()) -> ConnectionHealth {
@@ -276,7 +309,9 @@ struct ConnectionHealth: Codable, Sendable {
         samples.isEmpty ? nil : Double(successfulCount) / Double(samples.count)
     }
 
-    var medianLatencyMilliseconds: Double? {
+    var medianLatencyMilliseconds: Double? { Self.medianLatency(of: samples) }
+
+    static func medianLatency(of samples: [ConnectionSample]) -> Double? {
         let values = samples.compactMap { $0.online ? $0.latencyMilliseconds : nil }.sorted()
         guard !values.isEmpty else { return nil }
         let middle = values.count / 2
@@ -285,4 +320,26 @@ struct ConnectionHealth: Codable, Sendable {
     }
 
     var successSummary: String { SharedCopy.f("records.passedCount", ["passed": String(successfulCount), "total": String(samples.count)]) }
+}
+
+/// Human names for interfaces; technical identifiers (en0, en5) only appear in the detail view.
+enum NetworkNaming {
+    // Older samples and live path observations use a middle dot between interfaces.
+    static func display(_ raw: String) -> String {
+        raw.replacingOccurrences(of: " · ", with: "、").replacingOccurrences(of: "·", with: "、")
+    }
+
+    static func human(_ raw: String) -> (title: String, technical: String) {
+        let parts = display(raw).components(separatedBy: "、").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard !parts.isEmpty else { return (SharedCopy.t("env.access.unknown"), "") }
+        var names: [String] = []
+        var identifiers: [String] = []
+        for part in parts {
+            let words = part.split(separator: " ").map(String.init)
+            let name = part.hasPrefix("Wi-Fi") ? "Wi-Fi" : part.hasPrefix("有线") ? SharedCopy.t("env.access.ethernet") : (words.first ?? part)
+            if !names.contains(name) { names.append(name) }
+            if words.count > 1, let identifier = words.last { identifiers.append(identifier) }
+        }
+        return (names.joined(separator: "、"), identifiers.joined(separator: ", "))
+    }
 }

@@ -27,7 +27,7 @@ import Darwin
             alarm(15)
             do {
                 guard let lock = try SingleInstanceLock.acquire(bundleIdentifier: args[3],
-                        cacheDirectory: URL(fileURLWithPath: args[2])) else { exit(2) }
+                        cacheDirectory: URL(fileURLWithPath: args[2]), preview: args.contains("--offline-preview")) else { exit(2) }
                 if args.contains("--exec-held") {
                     var replacement = [strdup(args[0]), strdup("--after-exec"), nil]
                     withExtendedLifetime(lock) { _ = execv(args[0], &replacement) }
@@ -90,6 +90,13 @@ import Darwin
         expect(try result(key) == 2, "second process cannot acquire same bundle ID")
         expect(try result(key, ["--observe-only"]) == 2, "observe-only cannot bypass the formal lock")
         expect(try result("local.test.preview") == 0, "independent preview bundle ID stays isolated")
+        expect(SingleInstanceLock.previewOwner(bundleIdentifier: key, cacheDirectory: directory) == nil,
+               "A normal launch does not own a preview lock")
+        let (preview, previewInput) = try owner(key, ["--offline-preview"])
+        expect(try result(key, ["--offline-preview"]) == 2, "Duplicate preview is excluded even for the production identifier")
+        expect(try result(key) == 2, "Starting a preview cannot release the normal lock")
+        expect(SingleInstanceLock.previewOwner(bundleIdentifier: key, cacheDirectory: directory) == preview.processIdentifier,
+               "The preview peer is distinguished from the normal peer with the same ID")
         let lockFile = directory.appendingPathComponent(key + ".instance.lock")
         let attrs = try FileManager.default.attributesOfItem(atPath: lockFile.path)
         expect((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600, "lock file is private 0600")
@@ -98,6 +105,12 @@ import Darwin
         expect(first.terminationStatus == 0, "owner exits normally")
         expect(FileManager.default.fileExists(atPath: lockFile.path), "normal exit does not unlink lock")
         expect(try result(key) == 0, "lock reacquired after owner exit without removing file")
+        expect(try result(key, ["--offline-preview"]) == 2, "A preview remains locked after the regular instance exits")
+        previewInput.fileHandleForWriting.write(Data([1]))
+        preview.waitUntilExit()
+        expect(SingleInstanceLock.previewOwner(bundleIdentifier: key, cacheDirectory: directory) == nil,
+               "Exiting does not leave an apparent preview owner")
+        expect(try result(key, ["--offline-preview"]) == 0, "A new preview acquires the released process lock")
         let (observer, observerInput) = try owner(key, ["--observe-only"])
         expect(try result(key) == 2, "an observe-only owner also excludes normal launch")
         observer.terminate()

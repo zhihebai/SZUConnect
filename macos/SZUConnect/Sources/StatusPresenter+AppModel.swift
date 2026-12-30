@@ -29,6 +29,22 @@ extension WebsiteProbeResult {
 
 // AppModel → shared status vocabulary (kept apart so contract tests need no AppModel).
 extension AppModel {
+    /// Both the checklist and the guided tour must refer to an action that is
+    /// available now. A temporary authorization never completes permanent setup.
+    var memoryInstructionKey: String? {
+        if sessionReadOnly { return "memory.hint.readOnly" }
+        if recoverySetupHasNetwork { return "guide.memory.saved" }
+        if physicalIdentificationNeeded { return "env.identification.unavailable" }
+        if isVerifyingMemory { return "memory.verification.checking" }
+        if memoryUnreadable { return "memory.unreadable" }
+        if sessionOnlyTrust {
+            if currentNetworkAuthorized { return "memory.sessionTrusted" }
+            return canTrustCurrentNetwork ? "memory.hint.sessionOnly" : nil
+        }
+        if shouldOfferRememberNetwork && canVerifyAndRememberNetwork { return "setup.memory.body" }
+        return nil
+    }
+
     var connectionKindTitle: String {
         guard networkAvailable else { return SharedCopy.t("env.access.none") }
         let labels = interfaceSummary.components(separatedBy: " · ")
@@ -38,34 +54,7 @@ extension AppModel {
         return SharedCopy.t("env.access." + key)
     }
 
-    /// shared vocabulary: off | needsAccount | paused | needsTrust | coolingDown | limited | ready | awaitingProof
-    var autoLoginKey: String {
-        guard monitoringMode == .recover else { return "off" }
-        guard hasSavedCredentials else { return "needsAccount" }
-        if pausedForAutomatic { return "paused" }
-        if requiresNetworkConfirmation { return "needsTrust" }
-        if let routing = currentCampusRouting {
-            switch routing {
-            case .needsSelection, .conflictingHints, .unconfirmed:
-                if !isOnline || lastInternetCheck?.base.allPassed != true { return "awaitingProof" }
-            case .selected: break
-            }
-        }
-        if !currentNetworkAuthorized && needsDormitoryRecoveryEligibility {
-            switch memoryVerdictNow {
-            case .authorized: break
-            case .awaitingProof:
-                // An online remembered network needs no user action. Fresh proof is still
-                // required by CampusPlan if a later outage actually needs a login.
-                if isOnline && lastDiscovery == nil { break }
-                return "awaitingProof"
-            case .notRemembered, .conflict: return "needsTrust"
-            }
-        }
-        if !isOnline && cooldownRemaining != nil { return "coolingDown" }
-        if area == .automatic && holds.contains(where: { $0.area != nil }) { return "limited" }
-        return "ready"
-    }
+    var autoLoginKey: String { automaticRecoveryState.rawValue }
 
     var readinessInput: ReadinessInput {
         ReadinessInput(mode: String(describing: monitoringMode), readOnly: sessionReadOnly, hasSaved: hasSavedCredentials,
@@ -75,30 +64,31 @@ extension AppModel {
                        campusVerification: requiredCampusVerificationState)
     }
     var readiness: Readiness {
-        var value = ReadinessPresenter.make(readinessInput)
+        let input = readinessInput
+        var value = ReadinessPresenter.make(input)
         #if os(macOS)
         // A remembered online network needs no login now. This is presentation only:
         // recovery still requires fresh campus proof before using credentials.
         let protected = value.items.contains { $0.kind != "network" && ["warning", "danger"].contains($0.tone) }
-        if monitoringMode == .recover, !sessionReadOnly, networkRemembered, !needsNetworkMemoryUpdate,
-           physicalNetworkIdentified, !protected, !pausedForAutomatic,
-           cooldownRemaining == nil, ["ready", "awaitingProof"].contains(autoLoginKey),
-           !(autoLoginKey == "awaitingProof" && requiredCampusVerificationState == "confirmed" && !campusVerificationInProgress) {
+        if monitoringMode == .recover, !sessionReadOnly, input.remembered,
+           input.networkIdentified, !protected,
+           cooldownRemaining == nil, ["ready", "awaitingProof"].contains(input.autoLogin),
+           !(input.autoLogin == "awaitingProof" && input.campusVerification == "confirmed" && !campusVerificationInProgress) {
             if campusVerificationInProgress {
                 value.title = "ready.title.checking"
                 value.tone = "busy"
-            } else if requiredCampusVerificationState == "unconfirmed"
+            } else if input.campusVerification == "unconfirmed"
                         || campusVerificationFailed {
                 value.title = "ready.title.verificationFailed"
                 value.tone = "warning"
-            } else if isOnline, requiredCampusVerificationState == "notChecked" {
+            } else if isOnline, input.campusVerification == "notChecked" {
                 value.title = "ready.title.monitoring"
                 value.tone = "info"
             }
             value.items = value.items.map { item in
                 guard item.kind == "network" else { return item }
                 let key = campusVerificationInProgress ? "ready.network.knownChecking" : "ready.network.remembered"
-                return ReadinessItem(kind: item.kind, key: key, tone: requiredCampusVerificationState == "confirmed" ? "success" : "info")
+                return ReadinessItem(kind: item.kind, key: key, tone: input.campusVerification == "confirmed" ? "success" : "info")
             }
         }
         #endif
@@ -131,10 +121,7 @@ extension AppModel {
         }
     }
 
-    var pauseReasonKey: String? {
-        guard pausedForAutomatic else { return nil }
-        return holds.min { $0.reason < $1.reason }?.reason.key
-    }
+    var pauseReasonKey: String? { automaticPause?.reason.key }
 
     var presentationStatus: String {
         if busy && !isForegroundBusy && isOnline { return "online" }
@@ -177,20 +164,21 @@ extension AppModel {
     }
 
     var presentation: StatusPresentation {
-        var value = StatusPresenter.present(statusInput)
-        if autoLoginKey == "awaitingProof" && networkRemembered {
+        let input = statusInput
+        var value = StatusPresenter.present(input)
+        if input.autoLogin == "awaitingProof" && networkRemembered {
             if campusVerificationInProgress { value.chip = "ready.title.checking" }
             else if !busy { value.chip = "auto.campusUnconfirmed.chip" }
             value.chipTone = "info"
         }
-        if presentationStatus == "confirming" && prioritizingCampusRecovery {
+        if input.status == "confirming" && prioritizingCampusRecovery {
             value.detail = "status.confirming.rapidDetail"
         }
         #if os(macOS)
-        if presentationStatus == "unconfirmed" && tunnelActive {
+        if input.status == "unconfirmed" && tunnelActive {
             value.detail = "status.unconfirmed.physicalDetail"
         }
-        if presentationStatus == "unconfirmed", entrySelectionNeeded {
+        if input.status == "unconfirmed", entrySelectionNeeded {
             value.detail = "campus.entry.bothDetected"
             value.primary = "area"
             value.secondary = "check"
@@ -201,7 +189,7 @@ extension AppModel {
         if !canTrustCurrentNetwork {
             if value.primary == "trust" { value.primary = "check"; value.secondary = "network" }
             if value.secondary == "trust" { value.secondary = nil }
-            if presentationStatus == "needsTrust" {
+            if input.status == "needsTrust" {
                 value.headline = "banner.networkUnidentified.title"
                 value.detail = "banner.networkUnidentified.detail"
                 value.tone = "warning"
@@ -214,7 +202,7 @@ extension AppModel {
                 value.banner = StatusBanner(key: "banner.sessionTrustOnly", tone: "warning", action: "trust")
             }
         }
-        if engineStatus == "rejected", presentationStatus == "online", value.banner == nil {
+        if engineStatus == "rejected", input.status == "online", value.banner == nil {
             value.banner = StatusBanner(key: "banner.loginRejected", tone: "warning", action: "account")
         }
         if systemPathIsLeading || systemPathIsChecking {
@@ -225,15 +213,19 @@ extension AppModel {
             value.secondary = "network"
             return value
         }
-        guard !isForegroundBusy, ["online", "offline", "idle"].contains(presentationStatus) else { return value }
+        guard !isForegroundBusy, ["online", "offline", "idle"].contains(input.status) else { return value }
         if websiteConfigurationChanged {
             value.headline = "internet.pending.title"; value.detail = "internet.pending.detail"; value.tone = "info"
             return value
         }
         guard let report = lastInternetCheck else {
             if networkAvailable && !busy && !pausedForAutomatic && holds.isEmpty && cooldownRemaining == nil {
-                value.headline = "internet.pending.title"; value.detail = "internet.pending.detail"; value.tone = "info"
-                value.primary = "check"; value.secondary = "network"
+                let initial = networkRevision == 1 && !legacyUserAtLaunch && lastCheckedAt == nil
+                value.headline = initial ? "status.idle.headline" : "internet.pending.title"
+                value.detail = initial ? "status.idle.detail" : "internet.pending.detail"
+                value.tone = "info"
+                value.primary = "check"
+                value.secondary = initial ? nil : "network"
             }
             return value
         }

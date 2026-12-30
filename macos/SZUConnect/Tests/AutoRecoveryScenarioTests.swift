@@ -13,6 +13,22 @@ import Foundation
     static let areaRefusal = LoginAttempt(outcome: .rejected, rejection: .areaMismatch, error: .rejected)
 
     static func main() {
+        // A hold from a different generation, area or path cannot supply the
+        // explanation for an active pause. Exhaust all combinations of live scopes.
+        for mask in 0..<8 {
+            var status = HoldBook()
+            status.add(.init(reason: .userPaused, generation: 6, origin: .user))
+            status.add(.init(reason: .security, epoch: 20, origin: .global))
+            if mask & 1 != 0 { status.add(.init(reason: .uncertain, area: .teaching, generation: 7, epoch: 21, origin: .candidate)) }
+            if mask & 2 != 0 { status.add(.init(reason: .credentials, area: .dormitory, generation: 7, origin: .explicitArea)) }
+            if mask & 4 != 0 { status.add(.init(reason: .security, origin: .global)) }
+            let teaching: HoldReason? = mask & 4 != 0 ? .security : (mask & 1 != 0 ? .uncertain : nil)
+            let dormitory: HoldReason? = mask & 4 != 0 ? .security : (mask & 2 != 0 ? .credentials : nil)
+            let automatic: HoldReason? = mask & 4 != 0 ? .security : (mask & 3 == 3 ? .uncertain : nil)
+            check(status.pause(for: .teaching, generation: 7, epoch: 21)?.reason == teaching, "Applicable teaching hold")
+            check(status.pause(for: .dormitory, generation: 7, epoch: 21)?.reason == dormitory, "Applicable dormitory hold")
+            check(status.pause(for: .automatic, generation: 7, epoch: 21)?.reason == automatic, "Both candidates held")
+        }
         // A teaching-area refusal must not block a separately confirmed dormitory portal.
         var book = HoldBook()
         book.recordFailure(automaticChoice: true, area: .teaching, generation: 1, epoch: 1, attempt: areaRefusal)

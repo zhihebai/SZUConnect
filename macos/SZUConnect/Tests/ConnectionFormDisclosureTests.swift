@@ -9,28 +9,29 @@ struct ConnectionFormDisclosureTests {
             passed += 1
             print("PASS: \(name)")
         }
-        var state = ConnectionFormDisclosureState()
-        check(!state.accountExpanded(saved: true, hasDraft: false), "saved account starts collapsed")
-        check(state.accountExpanded(saved: false, hasDraft: false), "first account remains reachable")
-        check(state.accountExpanded(saved: true, hasDraft: true), "unsaved draft is visible")
-        check(!state.websitesExpanded, "websites start collapsed")
-        state.setAccountExpanded(false, saved: true, hasDraft: true)
-        check(state.accountExpanded(saved: true, hasDraft: true), "collapse cannot hide an unsaved save/discard path")
-        state.credentialStateChanged(saved: true, hasDraft: false)
-        check(!state.accountExpanded(saved: true, hasDraft: false), "saving or discarding returns clean account to summary")
-        state.reveal("account")
-        check(state.accountExpanded(saved: true, hasDraft: false), "account navigation opens editor before focus")
-        check(!state.websitesExpanded, "account navigation does not open websites")
-        state.reveal("websites")
-        check(state.websitesExpanded && state.accountExpanded(saved: true, hasDraft: false), "website navigation is independent of account editor")
-        state.setWebsitesExpanded(false)
-        check(!state.websitesExpanded && state.accountExpanded(saved: true, hasDraft: false), "website collapse preserves account disclosure")
-        state.setAccountExpanded(false, saved: true, hasDraft: false)
-        check(!state.accountExpanded(saved: true, hasDraft: false), "user can collapse a clean saved account")
-        state.setAccountExpanded(false, saved: false, hasDraft: false)
-        check(state.accountExpanded(saved: false, hasDraft: false), "unsaved first account cannot be hidden")
-        state.reveal("network")
-        check(!state.websitesExpanded, "unrelated navigation leaves optional websites collapsed")
+        let dashboard = ConnectionPageState()
+        var nav = DashboardNavigation()
+        check(dashboard.newWebsite.isEmpty && dashboard.setupExpanded, "A new dashboard can start setup")
+        check(!dashboard.environmentExpanded && !dashboard.passwordFocused, "Advanced settings and password focus start inactive")
+        nav.visit(.account)
+        check(nav.page == .account && nav.previous == .connection, "Account has its own editor")
+        nav.visit(.websites)
+        dashboard.newWebsite = "https://draft.example.test"
+        dashboard.setupExpanded = false
+        nav.visit(.network)
+        dashboard.environmentExpanded = true
+        nav.back()
+        check(nav.page == .websites && nav.previous == .account, "Return to the original editor")
+        let returned = dashboard
+        check(returned.environmentExpanded && !returned.setupExpanded, "Disclosure choices survive navigation")
+        nav.back()
+        check(nav.page == .account, "The account editor is reachable on return")
+        for page in AppPage.allCases {
+            nav.visit(page)
+            check(dashboard.newWebsite == "https://draft.example.test", "Navigation keeps unsubmitted text")
+        }
+        check(returned.newWebsite == "https://draft.example.test", "A draft survives a page change without being saved")
+        check(ConnectionPageState().newWebsite.isEmpty, "A fresh dashboard does not inherit a website draft")
         var licenses = LicenseDisclosureState()
         check(!licenses.groupExpanded && licenses.expandedIDs.isEmpty, "new About license group starts collapsed")
         licenses.groupExpanded = true

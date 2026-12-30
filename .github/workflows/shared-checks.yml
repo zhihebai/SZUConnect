@@ -91,6 +91,7 @@ jobs:
           sh macos/SZUConnect/Tests/run-network-memory-model.sh
           sh macos/SZUConnect/Tests/run-network-preferences-model.sh
           sh macos/SZUConnect/Tests/run-wired-session-recovery.sh
+          sh macos/SZUConnect/Tests/run-recovery-latency-model.sh
           sh macos/SZUConnect/Tests/run-known-network-automation-model.sh
           sh macos/SZUConnect/Tests/run-automatic-campus-verification.sh
           sh macos/SZUConnect/Tests/run-dual-attachment-recovery.sh

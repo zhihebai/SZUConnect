@@ -51,6 +51,7 @@ struct ConnectionPolicy {
     private(set) var failures = 0
     private(set) var consecutiveProbeFailures = 0
     private(set) var currentNetworkAuthorized = false
+    private(set) var authorizationGeneration: UInt64 = 0
     private(set) var stableRounds = 0
     private(set) var holds = HoldBook()
     private(set) var authenticationNotBefore: Date?
@@ -65,6 +66,7 @@ struct ConnectionPolicy {
 
     mutating func authorizeCurrentNetwork() {
         guard available, foreground else { return }
+        authorizationGeneration &+= 1
         currentNetworkAuthorized = true
     }
     mutating func authorizeAfterManualSuccess(_ operation: Operation) {
@@ -96,6 +98,7 @@ struct ConnectionPolicy {
     mutating func suspendAuthentication(_ reason: AuthenticationBlock) {
         holds.add(AuthenticationHold(reason: reason.holdReason, origin: reason == .paused ? .user : .global))
     }
+    mutating func removeUserPause() { holds.removeUserPause() }
     mutating func pauseByUser() { holds.pauseByUser() }
     @discardableResult
     mutating func recordFailure(automaticChoice: Bool, area: CampusArea, generation: UInt64?, epoch: UInt64,
@@ -106,10 +109,15 @@ struct ConnectionPolicy {
     mutating func recordSuccess(area: CampusArea, generation: UInt64?, epoch: UInt64) -> [AuthenticationHold] {
         holds.recordSuccess(area: area, generation: generation, epoch: epoch)
     }
-    mutating func credentialsChanged(to generation: UInt64) { holds.credentialsChanged(to: generation) }
+    mutating func credentialsChanged(to generation: UInt64) {
+        holds.credentialsChanged(to: generation)
+        // Background checks may have run between editing the draft and saving it.
+        resetProbeHistory()
+    }
     mutating func pathChanged(to epoch: UInt64) { holds.pathChanged(to: epoch) }
-    mutating func resumeAuthentication() {
-        holds.resume()
+    mutating func resumeAuthentication(releasing confirmed: AuthenticationHold? = nil) {
+        if let confirmed { holds.release(confirmed) }
+        else { holds.resume() }
         // Recovery may clear holds, but an already-sent request can still be settling.
         // Preserve its deadline so clicking resume cannot bypass duplicate-submission protection.
         resetFailures()

@@ -146,6 +146,12 @@ struct PartialConnectivityAppModelTests {
         return false
     }
     private static func finish(_ model: AppModel) async { await wait("manual completion") { !model.busy } }
+    private static func requestForcedLogin(_ f: Fixture) async {
+        // A force request refers to the just-completed worker check, not the fixture's journal epoch.
+        if let checkedAt = f.app.lastCheckedAt { f.clock.date = checkedAt }
+        f.app.connectEvenIfOnline(confirmation: f.app.forcedLoginConfirmation())
+        await finish(f.app)
+    }
     private static func fixture(base: ConnectivityReport = partial, trusted: Bool = true, readOnly: Bool = false,
                                 saved: Bool = true, mode: MonitoringMode = .recover, area: CampusArea = .dormitory,
                                 memory: URL? = nil, journal: URL? = nil, labels: URL? = nil,
@@ -201,6 +207,29 @@ struct PartialConnectivityAppModelTests {
                   "Second partial physical check can authenticate without a read-only supplement stealing the round")
         }
 
+        for probeDuringPause in [false, true] {
+            let f = fixture(tunnel: true, bound: true)
+            f.clock.advance(46)
+            await cycle(f, count: 1)
+            check(f.app.partialRecoveryAwaitingConfirmation, "First partial failure is awaiting confirmation")
+            f.app.setAutomaticLogin(false, keepChecking: true)
+            if probeDuringPause { await cycle(f, count: 1) }
+            f.app.setAutomaticLogin(true, keepChecking: true)
+            await cycle(f, count: 1)
+            let first = await f.service.snapshot()
+            check(first.attempts.isEmpty && f.app.partialRecoveryAwaitingConfirmation,
+                  "Resume requires a new pair of partial failures, even without a paused probe")
+            await cycle(f, count: 1)
+            check(await f.service.snapshot().attempts == [.dormitory],
+                  "Two new bound partial failures permit exactly one attempt")
+            f.app.setAutomaticLogin(false, keepChecking: true)
+            f.clock.advance(91)
+            f.app.setAutomaticLogin(true, keepChecking: true)
+            await cycle(f, count: 2)
+            check(await f.service.snapshot().attempts == [.dormitory] && f.app.partialRecoveryAttempted,
+                  "Pause cannot restore the spent attempt for an unresolved partial outage")
+        }
+
         // Campus connectivity can settle uncertainty even while a separate TUN website is broken.
         for other in [HoldReason.userPaused, .credentials, .security] {
             let root = try folder(); defer { try? FileManager.default.removeItem(at: root) }
@@ -233,7 +262,7 @@ struct PartialConnectivityAppModelTests {
                   "A complete successful check offers only explicit forced login")
 
             await f.service.configure(reply: LoginAttempt(outcome: .rejected, rejection: .password, error: .rejected))
-            f.app.connectEvenIfOnline(confirmation: f.app.forcedLoginConfirmation()); await finish(f.app)
+            await requestForcedLogin(f)
             let presentation = f.app.presentation
             check(await f.service.snapshot().attempts == [.dormitory],
                   "Forced login submits once after a complete successful check")
@@ -259,7 +288,7 @@ struct PartialConnectivityAppModelTests {
             await f.websites.allPass(true)
             f.app.connect(); await finish(f.app)
             await f.service.configure(reply: LoginAttempt(outcome: .rejected, rejection: .password, error: .rejected))
-            f.app.connectEvenIfOnline(confirmation: f.app.forcedLoginConfirmation()); await finish(f.app)
+            await requestForcedLogin(f)
             check(f.app.presentationStatus == "online" && f.app.presentation.banner?.key == "banner.loginRejected"
                   && f.app.presentation.banner?.tone == "warning",
                   "Manual mode retains a visible rejection warning beside the online headline")
@@ -354,7 +383,7 @@ struct PartialConnectivityAppModelTests {
             f.app.connect(); await finish(f.app)
             check(await f.service.snapshot().attempts.isEmpty && f.app.canOfferForcedLogin,
                   "A fresh HTTP \(recoveredCode) response stops normal recovery before submission")
-            f.app.connectEvenIfOnline(confirmation: f.app.forcedLoginConfirmation()); await finish(f.app)
+            await requestForcedLogin(f)
             check(await f.service.snapshot().attempts == [.dormitory],
                   "Confirmed force after HTTP \(recoveredCode) still submits exactly once")
         }
@@ -634,7 +663,7 @@ struct PartialConnectivityAppModelTests {
             check(await f.service.snapshot().attempts.isEmpty, "\(blocked) still blocks automatic partial authentication")
             if blocked == "read-only" || blocked == "observe" {
                 check(f.app.presentation.primary != "partialLogin", "\(blocked) presentation offers no partial-login action")
-                f.app.connectEvenIfOnline(confirmation: f.app.forcedLoginConfirmation()); await finish(f.app)
+                await requestForcedLogin(f)
                 check(await f.service.snapshot().attempts.isEmpty, "\(blocked) also rejects programmatic forced-login action")
             }
         }

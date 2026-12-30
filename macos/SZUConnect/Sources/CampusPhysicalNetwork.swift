@@ -150,7 +150,7 @@ enum CampusPhysicalNetwork {
             "descriptor": ["kind": service.descriptor?.kind ?? "", "raw": service.descriptor?.raw ?? [:]],
             "boundPhysicalDefaults": defaults.map { [$0.interface, $0.gateway] }]
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return nil }
-        let identity = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let identity = NetworkHex.string(SHA256.hash(data: data))
         // The descriptor's subnet comes from the associated IPv4 record's first address.
         // DNS and HTTP sockets must bind that same source, not the lexicographically first alias.
         guard let source = service.addresses.first else { return nil }
@@ -295,11 +295,10 @@ enum CampusPhysicalNetwork {
         // IPv6-only ordinary networks may publish neither IPv4 global nor service state.
         // Two coherent route reads can preserve system transport without granting any bound
         // IPv4 authority. Under TUN the missing primary/service fields still fail selection.
-        let global = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? [String: Any] ?? [:]
-        guard let raw = SCDynamicStoreCopyMultiple(store, nil,
-            ["State:/Network/Service/.*/IPv4"] as CFArray) as? [String: Any] else {
+        guard let snapshot = NetworkServiceSnapshot.read(store) else {
             failure = .serviceSnapshotUnavailable; return nil
         }
+        let global = snapshot.global
         var live: [String: [String]] = [:]
         var list: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&list) == 0 else { failure = .addressSnapshotUnavailable; return nil }
@@ -324,18 +323,13 @@ enum CampusPhysicalNetwork {
         }
         live = live.mapValues { Array(Set($0)).sorted() }
         var services: [String: Service] = [:]
-        for (key, value) in raw {
-            let parts = key.split(separator: "/")
-            guard parts.count == 5, let ipv4 = value as? [String: Any],
-                  let name = ipv4["InterfaceName"] as? String, indices[name] != nil else { continue }
-            let id = String(parts[3])
-            let link = SCDynamicStoreCopyValue(store, "State:/Network/Interface/\(name)/Link" as CFString) as? [String: Any] ?? [:]
-            let dns = SCDynamicStoreCopyValue(store, "State:/Network/Service/\(id)/DNS" as CFString) as? [String: Any] ?? [:]
+        for (id, entry) in snapshot.entries where indices[entry.interface] != nil {
+            let name = entry.interface
             let dhcp = SCDynamicStoreCopyDHCPInfo(store, id as CFString)
             let option = dhcp.flatMap { DHCPInfoGetOptionData($0, 6) as Data? }
             let serverOption = dhcp.flatMap { DHCPInfoGetOptionData($0, 54) as Data? }
-            services[id] = makeService(interface: name, kind: kinds[name] ?? "", ipv4: ipv4, link: link,
-                dns: dns, dhcpDNSOption: option, dhcpServerOption: serverOption)
+            services[id] = makeService(interface: name, kind: kinds[name] ?? "", ipv4: entry.ipv4, link: entry.link,
+                dns: entry.dns, dhcpDNSOption: option, dhcpServerOption: serverOption)
         }
         guard let globalRecord = canonicalRecord(global) else { failure = .invalidServiceRecord; return nil }
         return Evidence(primaryService: global["PrimaryService"] as? String,

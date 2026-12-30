@@ -5,8 +5,6 @@ import AppKit
 import UIKit
 #endif
 
-// Design tokens and icons are generated from shared/.
-
 enum AppearancePreference: String, CaseIterable, Identifiable {
     case system, light, dark
     var id: String { rawValue }
@@ -31,8 +29,7 @@ private struct AppAppearanceModifier: ViewModifier {
     @StateObject private var applicationAppearance = ApplicationAppearanceObserver()
 
     func body(content: Content) -> some View {
-        // Native alerts inherit the application appearance, outside SwiftUI's presentation.
-        // A concrete effective scheme also refreshes existing sheets when system mode changes.
+        // Native alerts follow NSApp. SwiftUI sheets also need the resolved color scheme.
         content.preferredColorScheme(preference.colorScheme ?? applicationAppearance.colorScheme)
             .onChange(of: preference, initial: true) { _, value in
                 applicationAppearance.apply(value)
@@ -66,7 +63,6 @@ private final class ApplicationAppearanceObserver: ObservableObject {
         }
         let application = NSApplication.shared
         if application.appearance?.name != name {
-            // Clear the app override to follow macOS again; never change system preferences.
             application.appearance = name.flatMap { NSAppearance(named: $0) }
         }
         let scheme = Self.resolve(application.effectiveAppearance)
@@ -84,8 +80,7 @@ extension Color {
         tokenColors[name] ?? .pink
     }
 
-    // Tokens are immutable. Reuse their dynamic providers across view updates;
-    // the provider still resolves against the current system/sheet appearance.
+    // Cache dynamic colors so each window can resolve its own appearance.
     private static let tokenColors: [String: Color] = SharedTokens.colors.mapValues { pair in
         #if os(macOS)
         return Color(nsColor: NSColor(name: nil) { appearance in
@@ -102,16 +97,6 @@ extension Color {
     }
     static func tone(_ tone: String) -> Color { .token(SharedTokens.tones[tone]?.foreground ?? "neutral") }
     static func toneSurface(_ tone: String) -> Color { .token(SharedTokens.tones[tone]?.surface ?? "neutralSurface") }
-}
-
-enum AppFont {
-    static var hero: Font { .system(size: SharedTokens.fontHeroSize, weight: .semibold) }
-    static var title: Font { .system(size: SharedTokens.fontTitleSize, weight: .semibold) }
-    static var headline: Font { .system(size: SharedTokens.fontHeadlineSize, weight: .semibold) }
-    static var body: Font { .system(size: SharedTokens.fontBodySize) }
-    static var bodyStrong: Font { .system(size: SharedTokens.fontBodySize, weight: .semibold) }
-    static var callout: Font { .system(size: SharedTokens.fontCalloutSize) }
-    static var caption: Font { .system(size: SharedTokens.fontCaptionSize) }
 }
 
 /// Draws a shared icon (absolute M/L/C/Z path on a 24-unit grid) as a round-capped stroke.
@@ -134,10 +119,7 @@ struct IconShape: Shape {
         return path
     }
 
-    // SharedIcons is generated, immutable input. Keep a bounded unit-grid cache so
-    // layout/redraw only transforms geometry; it never reparses SVG numbers.
-    // Keep numeric elements before SwiftUI Path's internal coordinate conversion,
-    // preserving the original precision/order when scaling at a nonzero origin.
+    // Scale the original coordinates on each draw to avoid rounding a cached Path twice.
     private static let unitElements: [String: [Path.Element]] = SharedIcons.paths.mapValues(parse)
 
     private static func parse(_ data: String) -> [Path.Element] {
@@ -185,6 +167,16 @@ struct IconShape: Shape {
     }
 }
 
+#if os(iOS)
+enum AppFont {
+    static var title: Font { .title2.weight(.semibold) }
+    static var headline: Font { .headline }
+    static var body: Font { .body }
+    static var bodyStrong: Font { .body.weight(.semibold) }
+    static var callout: Font { .callout }
+    static var caption: Font { .callout }
+}
+
 struct AppIcon: View {
     let name: String
     var size: CGFloat = SharedTokens.sizeIconMedium
@@ -198,79 +190,39 @@ struct AppIcon: View {
 }
 
 struct Card<Content: View>: View {
-    var fill: Color = .token("surface")
-    var padding: CGFloat = SharedTokens.spaceXl
+    let padding: CGFloat
     @ViewBuilder var content: Content
     var body: some View {
         VStack(alignment: .leading, spacing: SharedTokens.spaceM) { content }
             .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(fill, in: RoundedRectangle(cornerRadius: SharedTokens.radiusLarge, style: .continuous))
+            .background(Color.token("surface"), in: RoundedRectangle(cornerRadius: SharedTokens.radiusLarge, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: SharedTokens.radiusLarge, style: .continuous).strokeBorder(Color.token("border")))
     }
 }
 
-#if os(macOS)
-/// Destructive confirmations share the same appearance without sharing operation state.
-/// The caller owns cancellation, progress and whether dismissal is safe.
-struct AppConfirmationSheet<Content: View, Actions: View>: View {
+struct SheetHeading: View {
     let title: String
-    var width: CGFloat = 460
-    let height: CGFloat
-    var allowsClosing = true
-    let closeIdentifier: String
+    let identifier: String
     let close: () -> Void
-    @ViewBuilder var content: Content
-    @ViewBuilder var actions: Actions
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: SharedTokens.spaceM) {
-                Text(title).font(AppFont.title)
-                Spacer()
-                Button(action: cancel) {
-                    AppIcon(name: "x", size: 16, color: .token("textSecondary"))
-                        .frame(width: SharedTokens.sizeMinTarget, height: SharedTokens.sizeMinTarget)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!allowsClosing)
-                .accessibilityLabel(SharedCopy.t("action.close"))
-                .accessibilityIdentifier(closeIdentifier)
+        HStack(spacing: 10) {
+            Text(title).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button(action: close) {
+                Image(systemName: "xmark").font(.body.weight(.medium))
+                    .frame(width: 30, height: 30).contentShape(Rectangle())
             }
-            .padding(.horizontal, SharedTokens.spaceXl)
-            .padding(.vertical, SharedTokens.spaceS)
-            .background(Color.token("surface"))
-            Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: SharedTokens.spaceL) { content }
-                    .padding(SharedTokens.spaceXl)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            Divider()
-            HStack(spacing: SharedTokens.spaceM) {
-                Spacer()
-                actions
-            }
-            .padding(SharedTokens.spaceL)
+            .buttonStyle(.plain).keyboardShortcut(.cancelAction)
+            .accessibilityLabel(SharedCopy.t("action.close")).help(SharedCopy.t("action.close"))
+            .accessibilityIdentifier(identifier)
         }
-        .font(AppFont.body)
-        .foregroundStyle(Color.token("textPrimary"))
-        .background(Color.token("background"))
-        .frame(width: width, height: height)
-        .interactiveDismissDisabled(!allowsClosing)
-        .onExitCommand(perform: cancel)
-    }
-
-    private func cancel() {
-        guard allowsClosing else { return }
-        close()
+        .padding(.leading, 20).padding(.trailing, 12).padding(.vertical, 10)
     }
 }
-#endif
 
-/// A disclosure header is one keyboard-accessible button, including its label and whitespace.
-/// Keep trailing actions outside this button so they never compete with expansion.
 struct DisclosureHeader<Label: View>: View {
     @Binding var isExpanded: Bool
     @ViewBuilder var label: Label
@@ -278,7 +230,8 @@ struct DisclosureHeader<Label: View>: View {
     var body: some View {
         Button { isExpanded.toggle() } label: {
             HStack(spacing: SharedTokens.spaceS) {
-                AppIcon(name: isExpanded ? "chevron-down" : "chevron-right", size: 14)
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right").font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary).frame(width: 12).accessibilityHidden(true)
                 label
                 Spacer(minLength: 0)
             }
@@ -287,6 +240,7 @@ struct DisclosureHeader<Label: View>: View {
         }
         .buttonStyle(.plain)
         .accessibilityValue(SharedCopy.t(isExpanded ? "disclosure.expanded" : "disclosure.collapsed"))
+        .accessibilityAddTraits(isExpanded ? .isSelected : [])
     }
 }
 
@@ -305,65 +259,48 @@ struct FullRowDisclosureStyle: DisclosureGroupStyle {
 
 enum AppButtonKind { case primary, secondary, plain }
 
-struct AppButtonStyle: ButtonStyle {
-    var kind: AppButtonKind = .secondary
-    @Environment(\.isEnabled) private var enabled
-    func makeBody(configuration: Configuration) -> some View {
-        let pressed = configuration.isPressed
-        let background: Color = {
-            switch kind {
-            case .primary: return .token(pressed ? "accentPressed" : "accent")
-            case .secondary: return .token(pressed ? "surfacePressed" : "surface")
-            case .plain: return pressed ? .token("surfacePressed") : .clear
-            }
-        }()
-        let foreground: Color = kind == .primary ? .token("onAccent") : kind == .plain ? .token("accent") : .token("textPrimary")
-        return configuration.label
-            .font(AppFont.bodyStrong)
-            .foregroundStyle(enabled ? foreground : Color.token("textTertiary"))
-            .padding(.horizontal, SharedTokens.spaceL)
-            .frame(minHeight: SharedTokens.sizeMinTarget)
-            .background(enabled || kind != .primary ? background : Color.token("surfacePressed"),
-                        in: RoundedRectangle(cornerRadius: SharedTokens.radiusMedium, style: .continuous))
-            .overlay {
-                if kind == .secondary {
-                    RoundedRectangle(cornerRadius: SharedTokens.radiusMedium, style: .continuous).strokeBorder(Color.token("borderStrong"))
-                }
-            }
-            .contentShape(RoundedRectangle(cornerRadius: SharedTokens.radiusMedium, style: .continuous))
-    }
-}
-
 struct ActionButton: View {
     let title: String
     var icon: String? = nil
     var kind: AppButtonKind = .secondary
-    var fill = false
-    var isDefault = false
     let action: () -> Void
+
     var body: some View {
         let button = Button(action: action) {
-            HStack(spacing: SharedTokens.spaceS) {
-                if let icon { AppIcon(name: icon, size: 18, color: kind == .primary ? .token("onAccent") : kind == .plain ? .token("accent") : .token("textPrimary")) }
-                Text(title).multilineTextAlignment(.center)
+            HStack(spacing: 6) {
+                if let icon { Image(systemName: systemSymbol(icon)).accessibilityHidden(true) }
+                Text(title).fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: fill ? .infinity : nil)
+            .font(.body.weight(kind == .primary ? .semibold : .regular))
         }
-        .buttonStyle(AppButtonStyle(kind: kind))
-        if isDefault { button.keyboardShortcut(.defaultAction) } else { button }
+        .controlSize(.large)
+        switch kind {
+        case .primary: button.buttonStyle(.borderedProminent)
+        case .secondary: button.buttonStyle(.bordered)
+        case .plain: button.inlineAction()
+        }
+    }
+
+    private func systemSymbol(_ name: String) -> String {
+        switch name {
+        case "refresh": "arrow.clockwise"
+        case "x": "xmark"
+        case "user": "person"
+        case "shield-check": "checkmark.shield"
+        case "copy": "doc.on.doc"
+        case "check": "checkmark"
+        case "download": "square.and.arrow.down"
+        case "sparkles": "book"
+        case "help": "questionmark.circle"
+        case "info": "info.circle"
+        default: name
+        }
     }
 }
 
-struct Chip: View {
-    let text: String
-    let tone: String
-    var body: some View {
-        Text(text)
-            .font(AppFont.caption.weight(.medium))
-            .foregroundStyle(Color.tone(tone))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(Color.toneSurface(tone), in: Capsule())
+extension View {
+    func inlineAction() -> some View {
+        buttonStyle(.borderless).foregroundStyle(.tint)
     }
 }
 
@@ -371,17 +308,12 @@ struct Banner: View {
     let tone: String
     let title: String
     var detail: String? = nil
-    var actionTitle: String? = nil
-    var action: (() -> Void)? = nil
     var body: some View {
         HStack(alignment: .top, spacing: SharedTokens.spaceM) {
             AppIcon(name: SharedTokens.tones[tone]?.icon ?? "info", size: 20, color: .tone(tone))
             VStack(alignment: .leading, spacing: SharedTokens.spaceXs) {
                 Text(title).font(AppFont.bodyStrong).foregroundStyle(Color.token("textPrimary"))
                 if let detail { Text(detail).font(AppFont.callout).foregroundStyle(Color.token("textSecondary")) }
-                if let actionTitle, let action {
-                    ActionButton(title: actionTitle, action: action).padding(.top, SharedTokens.spaceXs)
-                }
             }
             Spacer(minLength: 0)
         }
@@ -399,47 +331,23 @@ struct SectionTitle: View {
     }
 }
 
-/// Keep sibling preferences aligned: the checkbox labels share a baseline and all
-/// descriptions begin after the checkbox, including when the text wraps.
-struct SettingToggleRow: View {
-    let title: String
-    let detail: String
-    @Binding var isOn: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: SharedTokens.spaceXs) {
-            Toggle(isOn: $isOn) { Text(title).font(AppFont.body) }
-                .frame(minHeight: 32)
-            Text(detail).font(AppFont.callout).foregroundStyle(Color.token("textSecondary"))
-                .fixedSize(horizontal: false, vertical: true)
-                .lineSpacing(SharedTokens.spaceXs / 2)
-                .padding(.leading, SharedTokens.sizeIconMedium)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
 struct PageScroll<Content: View>: View {
-    let title: String
     var maxWidth: CGFloat = SharedTokens.sizeContentMaxWidth
     @ViewBuilder var content: Content
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: SharedTokens.spaceL) {
-                if !title.isEmpty { Text(title).font(AppFont.title).foregroundStyle(Color.token("textPrimary")).accessibilityAddTraits(.isHeader) }
                 content
             }
             .frame(maxWidth: maxWidth, alignment: .leading)
-            .padding(.horizontal, SharedTokens.spaceXxl)
-            .padding(.vertical, SharedTokens.spaceXl)
+            .padding(.horizontal, SharedTokens.spaceXl)
+            .padding(.vertical, SharedTokens.spaceL)
             .frame(maxWidth: .infinity)
         }
-        .background(Color.token("background"))
+        .background(Color.token("surface"))
     }
 }
 
-/// Small "i" button with a popover: one per section, keyboard reachable, Esc closes.
-/// Critical states (errors, pauses, unsaved changes, safety reasons) are never hidden in here.
 struct InfoButton: View {
     let topic: String
     @State private var shown = false
@@ -462,21 +370,12 @@ private struct InfoPopoverContent: View {
     let close: () -> Void
     @State private var measuredBodyHeight: CGFloat = 0
 
-    private var screenBounds: CGRect {
-        #if os(macOS)
-        (NSApp.keyWindow?.screen ?? NSScreen.main)?.visibleFrame
-            ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
-        #else
-        UIScreen.main.bounds
-        #endif
-    }
-
     private var width: CGFloat {
-        min(topic == "networkComparison" ? 360 : 320, max(240, screenBounds.width - 48))
+        min(topic == "networkComparison" ? 360 : 320, max(240, UIScreen.main.bounds.width - 48))
     }
 
     private var bodyHeight: CGFloat {
-        min(max(24, measuredBodyHeight), max(120, min(300, screenBounds.height - 220)))
+        min(max(24, measuredBodyHeight), max(120, min(300, UIScreen.main.bounds.height - 220)))
     }
 
     var body: some View {
@@ -525,46 +424,59 @@ private struct InfoBodyHeightKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
-/// Wraps its children onto as many rows as needed (chips, readiness items).
+#endif
+
 struct FlowLayout: Layout {
     var spacing: CGFloat = 8
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let width = proposal.width ?? .infinity
+
+    struct Cache {
+        var ideal: [CGSize]
+    }
+
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache(ideal: subviews.map { $0.sizeThatFits(.unspecified) })
+    }
+
+    // Cache intrinsic sizes only. Window widths vary continuously during a drag.
+    private func arrange(width: CGFloat, subviews: Subviews, cache: Cache,
+                         placeIn bounds: CGRect? = nil) -> CGSize {
+        var start = 0
         var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0, widest: CGFloat = 0
-        for view in subviews {
-            let size = view.sizeThatFits(.unspecified)
-            if x > 0 && x + size.width > width { x = 0; y += rowHeight + spacing; rowHeight = 0 }
-            x += size.width + spacing
-            rowHeight = max(rowHeight, size.height)
-            widest = max(widest, x - spacing)
+        func finishRow(_ end: Int) {
+            guard let bounds else { return }
+            var left = bounds.minX
+            for index in start..<end {
+                let ideal = cache.ideal[index]
+                let proposed = min(width, ideal.width)
+                subviews[index].place(at: CGPoint(x: left, y: bounds.minY + y + rowHeight / 2),
+                                      anchor: .leading, proposal: ProposedViewSize(width: proposed, height: nil))
+                left += proposed + spacing
+            }
         }
+        for index in subviews.indices {
+            let ideal = cache.ideal[index]
+            if index > start && x + spacing + ideal.width > width {
+                finishRow(index)
+                y += rowHeight + spacing
+                start = index
+                x = 0
+                rowHeight = 0
+            }
+            let height = ideal.width > width
+                ? subviews[index].sizeThatFits(.init(width: width, height: nil)).height : ideal.height
+            x += (index > start ? spacing : 0) + min(width, ideal.width)
+            rowHeight = max(rowHeight, height)
+            widest = max(widest, x)
+        }
+        finishRow(subviews.count)
         return CGSize(width: widest, height: y + rowHeight)
     }
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var x = bounds.minX, y = bounds.minY, rowHeight: CGFloat = 0
-        for view in subviews {
-            let size = view.sizeThatFits(.unspecified)
-            if x > bounds.minX && x + size.width > bounds.maxX { x = bounds.minX; y += rowHeight + spacing; rowHeight = 0 }
-            view.place(at: CGPoint(x: x, y: y), anchor: .topLeading, proposal: ProposedViewSize(size))
-            x += size.width + spacing
-            rowHeight = max(rowHeight, size.height)
-        }
-    }
-}
 
-/// Tone icon + text: state is never carried by colour alone.
-struct ToneLabel: View {
-    let text: String
-    let tone: String
-    var body: some View {
-        HStack(spacing: 5) {
-            AppIcon(name: SharedTokens.tones[tone]?.icon ?? "info", size: 14, color: .tone(tone))
-            Text(text).font(AppFont.caption.weight(.medium)).foregroundStyle(Color.token("textPrimary")).lineLimit(1)
-        }
-        .padding(.horizontal, 10)
-        .frame(minHeight: SharedTokens.sizeChipHeight)
-        .background(Color.toneSurface(tone), in: Capsule())
-        .accessibilityElement(children: .combine)
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        arrange(width: max(0, proposal.width ?? .infinity), subviews: subviews, cache: cache)
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        _ = arrange(width: bounds.width, subviews: subviews, cache: cache, placeIn: bounds)
     }
 }
 
