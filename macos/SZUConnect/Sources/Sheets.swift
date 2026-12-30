@@ -1,76 +1,63 @@
+#if os(iOS)
 import SwiftUI
 
 struct NetworkDetailsView: View {
     @EnvironmentObject private var model: AppModel
-    let openProxyAssistant: () -> Void
-    @State private var proxy = ProxyRules.summarize(ProxyRules.readSystem())
+    @Binding var environmentExpanded: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: SharedTokens.spaceM) {
-            VStack(alignment: .leading, spacing: SharedTokens.spaceM) {
-                HStack(spacing: SharedTokens.spaceXs) {
+            connectivityComparison
+            Divider()
+            HStack(spacing: SharedTokens.spaceXs) {
+                DisclosureHeader(isExpanded: $environmentExpanded) {
                     Text(SharedCopy.t("env.connectionAndProxy"))
                         .font(AppFont.callout.weight(.semibold)).accessibilityAddTraits(.isHeader)
-                    InfoButton(topic: "proxyModes")
-                    Spacer(minLength: 0)
-                    Button {
-                        proxy = ProxyRules.summarize(ProxyRules.readSystem())
-                        model.refreshDisplayedNetwork()
-                    } label: {
-                        Label {
-                            Text(SharedCopy.t("env.refresh"))
-                        } icon: {
-                            AppIcon(name: "refresh", size: 14)
-                        }
-                        .frame(minHeight: 24)
+                }
+                .accessibilityIdentifier("network.environment.disclosure")
+                InfoButton(topic: "proxyModes")
+                Button {
+                    model.refreshDisplayedNetwork()
+                } label: {
+                    HStack(spacing: SharedTokens.spaceXs) {
+                        if model.networkInformationRefreshing { ProgressView().controlSize(.small) }
+                        else { AppIcon(name: "refresh", size: 14) }
+                        Text(SharedCopy.t("env.refresh"))
                     }
-                    .buttonStyle(.bordered)
-                    .disabled(model.busy || model.networkInformationRefreshing)
-                    .accessibilityIdentifier("network.refresh")
+                    .frame(minHeight: 24)
                 }
-                Grid(alignment: .leading, horizontalSpacing: SharedTokens.spaceL, verticalSpacing: SharedTokens.spaceS) {
-                    summaryRow("env.layer.access", value: model.connectionKindTitle, id: "access")
-                    summaryRow("env.layer.proxy", value: SharedCopy.t("env.proxy." + proxy.state), id: "proxy")
-                    summaryRow("env.layer.tunnel", value: SharedCopy.t("env.tunnel." + (model.tunnelActive ? "detected" : "notDetected")), id: "tunnel")
-                }
-                Divider()
-                Grid(alignment: .leading, horizontalSpacing: SharedTokens.spaceL, verticalSpacing: SharedTokens.spaceS) {
-                    summaryRow("env.connectionDetails.interfaces", value: model.interfaceSummary, id: "interfaces")
-                    if let target = model.authenticationTargetName {
-                        summaryRow("env.connectionDetails.authenticationTarget", value: target, id: "authenticationTarget")
-                    }
-                    if let primary = model.systemPhysicalLabel {
-                        summaryRow("env.connectionDetails.systemPrimary", value: primary, id: "systemPrimary")
-                    }
-                    summaryRow("env.connectionDetails.campusService", value: SharedCopy.t("env.connectionDetails." + model.campusVerificationDisplayState),
-                        id: "campusService", highlighted: model.campusVerificationDisplayState == "confirmed")
-                }
-                if let feedback = model.networkInformationFeedback {
-                    Text(feedback).font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
-                        .accessibilityIdentifier("network.refresh.feedback")
-                }
+                .buttonStyle(.bordered)
+                .disabled(model.busy || model.networkInformationRefreshing)
+                .help(SharedCopy.t("env.identification.localOnly"))
+                .accessibilityIdentifier("network.refresh")
             }
-            .padding(SharedTokens.spaceM)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.token("surfaceMuted"), in: RoundedRectangle(cornerRadius: SharedTokens.radiusMedium))
-
-            connectivityComparison
-            #if os(macOS)
-            ActionButton(title: SharedCopy.t("proxyAssistantMac.title"), icon: "settings", action: openProxyAssistant)
-            .accessibilityIdentifier("network.proxyAssistant")
-            #endif
+            if environmentExpanded { environmentTable }
+            if let feedback = model.networkInformationFeedback {
+                Text(feedback).font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("network.refresh.feedback")
+            }
         }
         .font(AppFont.callout)
-        .onChange(of: model.networkRevision) { _, _ in
-            proxy = ProxyRules.summarize(ProxyRules.readSystem())
-        }
-        .task {
-            while !Task.isCancelled && !model.isMaintaining {
-                let latest = ProxyRules.summarize(ProxyRules.readSystem())
-                if latest != proxy { proxy = latest }
-                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+    }
+
+    private var environmentTable: some View {
+        Grid(alignment: .leading, horizontalSpacing: SharedTokens.spaceL, verticalSpacing: SharedTokens.spaceS) {
+            summaryRow("env.layer.access", value: model.connectionKindTitle, id: "access")
+            summaryRow("env.layer.proxy", value: SharedCopy.t("env.proxy." + model.systemProxyKey), id: "proxy")
+            summaryRow("env.layer.tunnel", value: SharedCopy.t("env.tunnel." + (model.tunnelActive ? "detected" : "notDetected")), id: "tunnel")
+            Divider().gridCellUnsizedAxes(.horizontal)
+            summaryRow("env.connectionDetails.interfaces", value: NetworkNaming.display(model.interfaceSummary), id: "interfaces")
+            if let target = model.authenticationTargetName {
+                summaryRow("env.connectionDetails.authenticationTarget", value: target, id: "authenticationTarget")
             }
+            if let primary = model.systemPhysicalLabel {
+                summaryRow("env.connectionDetails.systemPrimary", value: primary, id: "systemPrimary")
+            }
+            summaryRow("env.connectionDetails.campusService", value: SharedCopy.t("env.connectionDetails." + model.campusVerificationDisplayState),
+                id: "campusService", highlighted: model.campusVerificationDisplayState == "confirmed")
         }
+        .padding(.horizontal, SharedTokens.spaceS)
     }
 
     private func summaryRow(_ key: String, value: String, id: String, highlighted: Bool = false) -> some View {
@@ -84,24 +71,23 @@ struct NetworkDetailsView: View {
     }
 
     private var comparisonAction: some View {
-        let checking = model.physicalConnectivityChecking || model.systemConnectivityChecking
+        let checking = !model.networkDecisionPending && (model.showsConnectivityProgress || model.physicalConnectivityChecking || model.systemConnectivityChecking)
         return ActionButton(title: SharedCopy.t(checking ? "action.cancel" : "action.check"), icon: checking ? "x" : "refresh") {
             if checking { model.cancelCurrentOperation() } else { model.checkConnection() }
         }
-        .disabled(model.busy && !checking)
+        .disabled(!checking && !model.canStartManualCheck)
         .accessibilityIdentifier("network.check")
     }
 
     private var connectivityComparison: some View {
         VStack(alignment: .leading, spacing: SharedTokens.spaceM) {
             comparisonHeading
-            HStack(spacing: SharedTokens.spaceS) {
+            FlowLayout(spacing: SharedTokens.spaceM) {
+                comparisonAction
                 ProbeModeSelection(
                     selection: Binding(get: { model.probeMode }, set: { model.setProbeMode($0) }),
                     accessibilityIdentifier: "network.probeMode"
                 )
-                Spacer(minLength: SharedTokens.spaceS)
-                comparisonAction
             }
             connectivityTable
             Text(SharedCopy.t("env.pathComparisonNote"))
@@ -109,9 +95,8 @@ struct NetworkDetailsView: View {
                 .foregroundStyle(Color.token("textSecondary"))
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(SharedTokens.spaceM)
+        .padding(.horizontal, SharedTokens.spaceS)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.token("surfaceMuted"), in: RoundedRectangle(cornerRadius: SharedTokens.radiusMedium))
     }
 
     private var comparisonHeading: some View {
@@ -128,7 +113,7 @@ struct NetworkDetailsView: View {
     private var connectivityTable: some View {
         Grid(alignment: .leading, horizontalSpacing: SharedTokens.spaceM, verticalSpacing: SharedTokens.spaceM) {
             GridRow(alignment: .top) {
-                Color.clear.frame(width: 70, height: 1).accessibilityHidden(true)
+                Color.clear.frame(width: 0, height: 1).accessibilityHidden(true)
                 pathHeading("env.systemProbe", checkedAt: model.systemConnectivity == nil ? nil : model.systemConnectivityCheckedAt,
                             running: model.systemConnectivityChecking)
                 pathHeading("env.physicalProbe", checkedAt: model.lastInternetCheck == nil ? nil : model.lastCheckedAt,
@@ -149,7 +134,7 @@ struct NetworkDetailsView: View {
         VStack(alignment: .leading, spacing: SharedTokens.spaceXs) {
             Text(SharedCopy.t(key)).font(AppFont.callout.weight(.semibold))
             if !running, let checkedAt {
-                Text(checkedAt.formatted(date: .omitted, time: .standard))
+                Text(checkedAt.formatted(date: .omitted, time: .standard)).monospacedDigit()
                     .font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
             }
         }
@@ -160,7 +145,7 @@ struct NetworkDetailsView: View {
     private func connectivityRow(_ key: String, system: ConnectivityEndpointResult?,
                                  physical: ConnectivityEndpointResult?) -> some View {
         GridRow(alignment: .top) {
-            Text(SharedCopy.t(key)).font(AppFont.callout.weight(.medium))
+            Text(SharedCopy.t(key)).font(AppFont.callout.weight(.medium)).fixedSize()
             endpointResult(system, running: model.systemConnectivityChecking)
                 .accessibilityLabel(SharedCopy.t(key) + "，" + SharedCopy.t("env.systemProbe") + "，"
                     + endpointText(system, running: model.systemConnectivityChecking))
@@ -258,7 +243,7 @@ struct AboutSheet: View {
     @State private var emailCopied = false
     @State private var emailExampleExpanded = false
     private var version: String {
-        SharedCopy.f("about.version", ["version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"])
+        SharedCopy.f("about.version", ["version": AppBuildInfo.version])
     }
 
     var body: some View {
@@ -330,13 +315,10 @@ struct AboutSheet: View {
     }
 }
 
-/// Network probe updates must not invalidate the static project and license cards.
+/// Keep live account status separate from the static license text.
 private struct AccountStorageSection: View {
     @EnvironmentObject private var model: AppModel
     @State private var confirmingAccountDeletion = false
-    #if os(macOS)
-    @State private var showingUninstall = false
-    #endif
 
     var body: some View {
         Card(padding: SharedTokens.spaceL) {
@@ -357,102 +339,13 @@ private struct AccountStorageSection: View {
                     .foregroundStyle(model.credentialsDeletionFailed ? Color.token("warning") : Color.token("textSecondary"))
                     .accessibilityIdentifier("account.delete.result")
             }
-            #if os(macOS)
-            Divider()
-            VStack(alignment: .leading, spacing: SharedTokens.spaceXs) {
-                Button(SharedCopy.t("uninstall.open"), role: .destructive) { showingUninstall = true }
-                    .buttonStyle(.bordered)
-                    .disabled(model.credentialsDeletionInProgress)
-                    .accessibilityIdentifier("uninstall.open")
-                Text(SharedCopy.t("uninstall.hint"))
-                    .font(AppFont.callout).foregroundStyle(Color.token("textSecondary"))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            #endif
         }
-        #if os(macOS)
-        .sheet(isPresented: $confirmingAccountDeletion) {
-            AccountDeletionSheet(model: model, close: { confirmingAccountDeletion = false })
-        }
-        .sheet(isPresented: $showingUninstall) {
-            AppUninstallSheet(model: model, close: { showingUninstall = false })
-        }
-        #else
         .alert(SharedCopy.t("account.delete"), isPresented: $confirmingAccountDeletion) {
             Button(SharedCopy.t("account.delete"), role: .destructive) { Task { await model.deleteSavedCredentials() } }
             Button(SharedCopy.t("action.cancel"), role: .cancel) {}
         } message: { Text(SharedCopy.t("account.deleteDetail")) }
-        #endif
     }
 }
-
-#if os(macOS)
-/// Account removal uses the same confirmation surface as uninstall, but never
-/// enters app maintenance or removes settings, network memories or records.
-struct AccountDeletionSheet: View {
-    @ObservedObject var model: AppModel
-    let close: () -> Void
-    @State private var startedDeletion = false
-    @State private var showsFailure = false
-    @FocusState private var cancelFocused: Bool
-
-    private var running: Bool { startedDeletion || model.credentialsDeletionInProgress }
-
-    var body: some View {
-        AppConfirmationSheet(
-            title: SharedCopy.t("account.delete"),
-            height: showsFailure ? 340 : 240,
-            allowsClosing: !running,
-            closeIdentifier: "account.delete.close",
-            close: cancel
-        ) {
-            Text(SharedCopy.t("account.deleteDetail"))
-                .fixedSize(horizontal: false, vertical: true)
-            if running {
-                ProgressView(SharedCopy.t("account.deleting"))
-                    .accessibilityIdentifier("account.delete.progress")
-            }
-            if showsFailure, let message = model.credentialsDeletionMessage {
-                Banner(tone: "warning", title: SharedCopy.t("account.deleteFailedTitle"), detail: message)
-                    .accessibilityIdentifier("account.delete.error")
-            }
-        } actions: {
-            Button(SharedCopy.t("action.cancel"), action: cancel)
-                .keyboardShortcut(.cancelAction)
-                .focused($cancelFocused)
-                .disabled(running)
-                .accessibilityIdentifier("account.delete.cancel")
-            Button(SharedCopy.t(showsFailure ? "action.retry" : "account.delete"), role: .destructive, action: confirm)
-                .buttonStyle(.borderedProminent)
-                .disabled(running || model.sessionReadOnly || model.isMaintaining)
-                .accessibilityIdentifier("account.delete.confirm")
-        }
-        .defaultFocus($cancelFocused, true)
-    }
-
-    private func cancel() {
-        guard !running else { return }
-        close()
-    }
-
-    private func confirm() {
-        guard !running, !model.sessionReadOnly, !model.isMaintaining else { return }
-        // Gate synchronously so rapid clicks cannot schedule duplicate operations.
-        startedDeletion = true
-        showsFailure = false
-        Task { @MainActor in
-            await model.deleteSavedCredentials()
-            startedDeletion = false
-            if model.credentialsDeletionFailed {
-                showsFailure = true
-                cancelFocused = true
-            } else {
-                close()
-            }
-        }
-    }
-}
-#endif
 
 private struct SheetPageScroll<Content: View>: View {
     @ViewBuilder var content: Content
@@ -533,3 +426,4 @@ private struct SheetExternalLinkRow: View {
         .accessibilityAddTraits(.isLink)
     }
 }
+#endif

@@ -38,10 +38,10 @@ def lum(rgb):
     return 0.2126 * r + 0.7152 * g + 0.0722 * b
 
 
-def ratio(theme, fg_name, bg_name):
-    bg = parse(COLORS[bg_name][theme])
+def ratio(theme, fg_name, bg_name, palette=COLORS):
+    bg = parse(palette[bg_name][theme])
     bg_rgb = bg[:3]
-    fg_rgb = blend(parse(COLORS[fg_name][theme]), bg_rgb)
+    fg_rgb = blend(parse(palette[fg_name][theme]), bg_rgb)
     a, b = lum(fg_rgb), lum(bg_rgb)
     return (max(a, b) + 0.05) / (min(a, b) + 0.05)
 
@@ -76,14 +76,22 @@ if have("borderStrong", "surface"):
     advisory.append(("borderStrong", "surface"))
 
 failures, checked, lowest = [], 0, (99, "")
-for theme in ("light", "dark"):
-    for fg, bg in text_pairs:
-        r = ratio(theme, fg, bg)
-        checked += 1
-        if r < lowest[0]:
-            lowest = (r, f"{theme}: {fg} on {bg}")
-        if r < 4.5:
-            failures.append(f"{theme}: {fg} on {bg} = {r:.2f}")
+palettes = [("shared", COLORS, text_pairs)]
+if TOK.get("appleColor"):
+    apple = {**COLORS, **TOK["appleColor"], "white": {"light": "#ffffff", "dark": "#ffffff"}}
+    route_pairs = [("white", "routeInk"), ("routeWarnText", "surfaceMuted"),
+                   ("routeWarnText", "surface"), ("routeRedText", "surface")]
+    palettes.append(("Apple", apple, text_pairs + route_pairs))
+
+for platform, palette, pairs in palettes:
+    for theme in ("light", "dark"):
+        for fg, bg in pairs:
+            r = ratio(theme, fg, bg, palette)
+            checked += 1
+            if r < lowest[0]:
+                lowest = (r, f"{platform} {theme}: {fg} on {bg}")
+            if r < 4.5:
+                failures.append(f"{platform} {theme}: {fg} on {bg} = {r:.2f}")
 print(f"text pairs checked: {checked} (both themes); below 4.5:1: {len(failures)}; lowest {lowest[0]:.2f} ({lowest[1]})")
 for line in failures:
     print("FAIL", line)

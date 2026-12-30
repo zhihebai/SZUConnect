@@ -46,6 +46,27 @@ def command(*args):
     return result.stdout
 
 
+def checkout_metadata(root):
+    # A source archive may have been unpacked under a different checkout.
+    # Accept a standalone project or the tracked Apple project in this repository layout.
+    root = root.resolve()
+    git = ['git', '-C', str(root)]
+    top = subprocess.run([*git, 'rev-parse', '--show-toplevel'], capture_output=True)
+    if top.returncode != 0:
+        return None, None
+    repository = Path(top.stdout.decode().rstrip('\n')).resolve()
+    if root not in (repository, repository / 'macos' / 'SZUConnect'):
+        return None, None
+    tracked = subprocess.run([*git, 'ls-files', '--error-unmatch', '--',
+                              'Scripts/generate_project.py', 'SZUConnect.xcodeproj/project.pbxproj'],
+                             capture_output=True)
+    if tracked.returncode != 0:
+        return None, None
+    commit = command(*git, 'rev-parse', '--verify', 'HEAD').decode().strip()
+    dirty = bool(command(*git, 'status', '--porcelain', '--untracked-files=normal'))
+    return commit, dirty
+
+
 def source(root):
     project = json.loads(command('plutil', '-convert', 'json', '-o', '-',
                                  str(root / 'SZUConnect.xcodeproj/project.pbxproj')))
@@ -58,8 +79,13 @@ def source(root):
         require(len(releases) == 1, f'missing Release settings: {target_name}')
         return releases[0]
     mac, ios = settings('SZUConnect-macOS'), settings('SZUConnect-iOS')
-    require(all(mac[key] == ios[key] for key in ('MARKETING_VERSION', 'CURRENT_PROJECT_VERSION')),
-            'platform versions differ')
+    def contract(settings, deployment_target):
+        return {
+            'bundleID': settings['PRODUCT_BUNDLE_IDENTIFIER'],
+            'minimumOS': settings[deployment_target],
+            'version': settings['MARKETING_VERSION'],
+            'build': settings['CURRENT_PROJECT_VERSION'],
+        }
     # This app's Release signing input is a fixed, root-local source file.
     require(mac.get('CODE_SIGN_ENTITLEMENTS') == MAC_ENTITLEMENTS,
             f'mac: CODE_SIGN_ENTITLEMENTS must be {MAC_ENTITLEMENTS}')
@@ -69,11 +95,7 @@ def source(root):
     entitlements = plistlib.loads(entitlements_path.read_bytes())
     require(isinstance(entitlements, dict) and entitlements.get(LOCATION_ENTITLEMENT) is True,
             f'mac: source {LOCATION_ENTITLEMENT} must be true')
-    # Exported source ZIPs have no .git; never accidentally inherit a parent repository.
-    top = subprocess.run(['git', '-C', str(root), 'rev-parse', '--show-toplevel'], capture_output=True)
-    is_checkout = top.returncode == 0 and Path(top.stdout.decode().strip()).resolve() == root.resolve()
-    commit = command('git', '-C', str(root), 'rev-parse', 'HEAD').decode().strip() if is_checkout else None
-    dirty = bool(command('git', '-C', str(root), 'status', '--porcelain', '--untracked-files=normal')) if is_checkout else None
+    commit, dirty = checkout_metadata(root)
     files = {}
     for name in ('Sources', 'Resources', 'Assets.xcassets', 'SZUConnect.xcodeproj', 'Scripts', 'Tests',
                  'Info-iOS.plist', 'Info-macOS.plist', MAC_ENTITLEMENTS):
@@ -89,8 +111,8 @@ def source(root):
         'commit': commit, 'dirty': dirty,
         'files': files,
         'version': mac['MARKETING_VERSION'], 'build': mac['CURRENT_PROJECT_VERSION'],
-        'mac': {'bundleID': mac['PRODUCT_BUNDLE_IDENTIFIER'], 'minimumOS': mac['MACOSX_DEPLOYMENT_TARGET']},
-        'ios': {'bundleID': ios['PRODUCT_BUNDLE_IDENTIFIER'], 'minimumOS': ios['IPHONEOS_DEPLOYMENT_TARGET']},
+        'mac': contract(mac, 'MACOSX_DEPLOYMENT_TARGET'),
+        'ios': contract(ios, 'IPHONEOS_DEPLOYMENT_TARGET'),
     }
 
 
@@ -154,8 +176,8 @@ def verify(directory, root):
             info = plistlib.loads((content / 'Info.plist').read_bytes())
             contract = current['mac' if kind == 'mac' else 'ios']
             for field, expected in [('CFBundleIdentifier', contract['bundleID']),
-                                    ('CFBundleShortVersionString', current['version']),
-                                    ('CFBundleVersion', current['build']),
+                                    ('CFBundleShortVersionString', contract['version']),
+                                    ('CFBundleVersion', contract['build']),
                                     ('LSMinimumSystemVersion' if kind == 'mac' else 'MinimumOSVersion', contract['minimumOS']),
                                     ('DTPlatformName', platform), ('CFBundleExecutable', 'SZUConnect')]:
                 require(info.get(field) == expected, f'{kind}: {field} mismatch')

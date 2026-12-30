@@ -42,18 +42,18 @@ class ArtifactTests(unittest.TestCase):
         self.bad_signature = False
         self.modes = {}
 
-    def fixture(self, signed=False, certificate=False, info_override=None, missing_license=False):
+    def fixture(self, signed=False, certificate=False, info_override=None, missing_license=False, override_kind='mac'):
         for kind in ('mac', 'signed-ios' if signed else 'ios', 'sim'):
             name, app, platform, _ = v.ARTIFACTS[kind]
             contract = self.source['mac' if kind == 'mac' else 'ios']
-            info = {'CFBundleIdentifier': contract['bundleID'], 'CFBundleVersion': self.source['build'],
-                    'CFBundleShortVersionString': self.source['version'], 'CFBundleExecutable': 'SZUConnect',
+            info = {'CFBundleIdentifier': contract['bundleID'], 'CFBundleVersion': contract['build'],
+                    'CFBundleShortVersionString': contract['version'], 'CFBundleExecutable': 'SZUConnect',
                     'DTPlatformName': platform,
                     'LSMinimumSystemVersion' if kind == 'mac' else 'MinimumOSVersion': contract['minimumOS']}
             if kind == 'mac':
                 info.update(NSLocationUsageDescription='用于读取所选校园 Wi-Fi 名称。',
                             NSLocationWhenInUseUsageDescription='用于读取所选校园 Wi-Fi 名称。')
-            if info_override and kind == 'mac':
+            if info_override and kind == override_kind:
                 for field, value in info_override.items():
                     if value is None:
                         info.pop(field, None)
@@ -110,6 +110,15 @@ class ArtifactTests(unittest.TestCase):
         self.fixture()
         results = self.verify()
         self.assertEqual([r['signatureVerified'] for r in results], [True, False, False])
+
+    def test_wrong_target_version_is_rejected(self):
+        for kind in ('mac', 'ios', 'sim'):
+            for field in ('CFBundleVersion', 'CFBundleShortVersionString'):
+                with self.subTest(kind=kind, field=field):
+                    self.manifest['artifacts'].clear()
+                    self.fixture(info_override={field: '9999'}, override_kind=kind)
+                    with self.assertRaisesRegex(ValueError, f'{kind}: {field} mismatch'):
+                        self.verify()
 
     def test_success_development_and_certificate(self):
         self.fixture(signed=True, certificate=True)
@@ -213,6 +222,32 @@ class ArtifactTests(unittest.TestCase):
         self.manifest['source'] = dict(self.source, commit='prior-merge-commit', dirty=False)
         self.save()
         self.assertEqual(len(self.verify()), 3)
+
+    def test_checkout_metadata_requires_tracked_project_in_known_layout(self):
+        for layout in ('macos/SZUConnect', '.', 'other/macos/SZUConnect'):
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory(dir=self.directory) as temp:
+                root = Path(temp) / layout
+                (root / 'Scripts').mkdir(parents=True)
+                (root / 'SZUConnect.xcodeproj').mkdir()
+                source = root / 'Scripts/generate_project.py'
+                source.write_text('original')
+                (root / 'SZUConnect.xcodeproj/project.pbxproj').touch()
+                def git(*args):
+                    return v.command('git', '-C', temp, '-c', 'user.name=Fixture',
+                                     '-c', 'user.email=fixture.invalid',
+                                     '-c', 'commit.gpgSign=false', '-c', 'core.hooksPath=/dev/null', *args)
+                git('init', '-q')
+                git('commit', '--allow-empty', '-qm', 'empty')
+                self.assertEqual(v.checkout_metadata(root), (None, None))
+                git('add', '.')
+                git('commit', '-qm', 'track project')
+                if layout.startswith('other'):
+                    self.assertEqual(v.checkout_metadata(root), (None, None))
+                    continue
+                head = git('rev-parse', 'HEAD').decode().strip()
+                self.assertEqual(v.checkout_metadata(root), (head, False))
+                source.write_text('edited')
+                self.assertEqual(v.checkout_metadata(root), (head, True))
 
     def test_exported_source_and_xcode_formatting(self):
         repository = self.directory / 'export'

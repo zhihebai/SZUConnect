@@ -2,7 +2,6 @@ import Foundation
 import SwiftUI
 import Network
 import Security
-import CFNetwork
 #if os(macOS)
 import ServiceManagement
 import AppKit
@@ -89,20 +88,16 @@ extension ConnectionService {
 }
 extension PortalClient: ConnectionService {}
 
-/// Read-only facts about the user's own network setup. The app never uses or changes them;
-/// URLSession ignores these proxy settings; packet-tunnel routing remains system-managed.
-enum NetworkEnvironment {
-    static func systemProxyEnabled() -> Bool { systemProxyState() ?? false }
-    static func systemProxyState() -> Bool? {
-        guard let unmanaged = CFNetworkCopySystemProxySettings(),
-              let settings = unmanaged.takeRetainedValue() as NSDictionary as? [String: Any] else { return nil }
-        return ["HTTPEnable", "HTTPSEnable", "SOCKSEnable", "ProxyAutoConfigEnable"].contains { key in
-            (settings[key] as? NSNumber)?.boolValue == true
-        }
-    }
-}
-
 private let defaultTrustReason = SharedCopy.t("guard.trustDetail")
+
+enum AppBuildInfo {
+    static let offlinePreview = ProcessInfo.processInfo.arguments.contains("--offline-preview")
+        || Bundle.main.bundleIdentifier == "local.SZUConnect.preview"
+        || Bundle.main.bundleIdentifier?.hasPrefix("local.SZUConnect.preview.") == true
+        || Bundle.main.object(forInfoDictionaryKey: "SZUOfflinePreview") as? Bool == true
+    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "-"
+    static let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-"
+}
 
 enum AppMaintenanceState: Equatable { case running, stopping, ready }
 
@@ -110,6 +105,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     @Published private(set) var maintenanceState = AppMaintenanceState.running
     var isMaintaining: Bool { maintenanceState != .running }
     @Published private(set) var uninstallRemovesData = false
+    var maySaveWindowFrame: Bool { !sessionReadOnly && !isolated && !isMaintaining }
     var canCollectCrashMetadata: Bool { !sessionReadOnly && !isPreview && !isolated }
     var canUninstallApplication: Bool { !isolated && !isPreview && !sessionReadOnly && !credentialsDeletionInProgress }
     @Published var account = "" { didSet { if account != oldValue { configurationChanged() } } }
@@ -125,15 +121,44 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
             configurationChanged()
         }
     }
-    @Published var autoReconnect = false
+    var autoReconnect: Bool { monitoringMode == .recover }
     @Published private(set) var monitoringMode: MonitoringMode = .manual
     @Published private(set) var health = ConnectionHealth()
     @Published var launchAtLogin = false
     @Published var status = SharedCopy.t("tray.state.idle")
     @Published var detail = SharedCopy.t("status.noNetwork.detail")
-    @Published var busy = false { didSet { updateWiFiRecoveryContext() } }
+    @Published private var operationBusy = false { didSet { updateWiFiRecoveryContext() } }
+    var busy: Bool { operationBusy || manualSnapshot != nil }
     @Published var events: [ConnectionEvent] = []
-    @Published var errorMessage: String?
+    @Published private var actionError: String?
+    // Keep new storage alerts until presented, even if another action needs its own error first.
+    private enum RecordStore { case events, health, recovery }
+    private var failingStores: Set<RecordStore> = []
+    @Published private var recordAlerts: [RecordStore: String] = [:]
+    private var presentingRecordAlerts: Bool {
+        !recordAlerts.isEmpty && (actionError == nil || actionError == recoveryWriteMessage)
+    }
+    var errorMessage: String? {
+        get {
+            guard presentingRecordAlerts else { return actionError }
+            var lines = [String]()
+            if let recovery = recordAlerts[.recovery] { lines.append(recovery) }
+            let names = [recordAlerts[.events], recordAlerts[.health]].compactMap { $0 }
+            if !names.isEmpty {
+                lines.append(names.joined(separator: "、"))
+                lines.append(SharedCopy.t("error.writeFailed"))
+            }
+            return lines.joined(separator: "\n")
+        }
+        set {
+            if newValue == nil, presentingRecordAlerts { recordAlerts.removeAll() }
+            else { actionError = newValue }
+        }
+    }
+    private func reportRecordFailure(_ store: RecordStore, _ key: String) {
+        guard failingStores.insert(store).inserted else { return }
+        recordAlerts[store] = SharedCopy.t(key)
+    }
     @Published private(set) var isOnline = false
     @Published private(set) var interfaceSummary = SharedCopy.t("env.access.pending")
     @Published private(set) var probeSummary = SharedCopy.t("status.idle.headline")
@@ -147,14 +172,16 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
             && currentCampusRouting == .needsSelection
     }
     @Published private(set) var currentNetworkAuthorized = false
-    @Published private(set) var authorizationStatusText = "尚未信任此网络"
-    @Published private(set) var authorizationReason = defaultTrustReason
+    private(set) var authorizationReason = defaultTrustReason
     let isPreview: Bool
     private(set) var legacyUserAtLaunch = false
+    private(set) var initialAppearance: String?
     @Published private(set) var lastCheckedAt: Date?
+    /// Only the display needs wall time. Pending monitoring cannot be brought
+    /// forward or postponed by changing the system clock during a manual action.
     @Published private(set) var nextCheckAt: Date?
-    @Published private(set) var recoverySummary = SharedCopy.t("env.access.pending")
-    @Published private(set) var automaticRecoveryPaused = false
+    private var nextCheckDeadline: TimeInterval?
+    private var loginResumeDeadline: TimeInterval?
     @Published private(set) var sessionReadOnly = false
     @Published private(set) var alwaysShowDockIcon = false
     @Published private(set) var dockPreferenceAvailable = true
@@ -177,16 +204,40 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     @Published private(set) var systemConnectivityCheckedAt: Date?
     @Published private(set) var networkInformationRefreshing = false
     @Published private(set) var networkInformationFeedback: String?
+    private(set) var connectionReadFailed = false
     @Published private(set) var physicalDiagnostics: CampusPhysicalNetwork.CandidateDiagnostics?
     private var networkInformationTask: Task<Void, Never>?
     private let internetCheckDelivery: (@Sendable (InternetCheckReport) async -> Void)?
     private let networkInformationReader: (@Sendable () async throws -> PathObservation)?
+    private let backgroundNetworkReader: (@Sendable () async throws -> PathObservation)?
+    private var backgroundRead: (token: UInt64, automatic: Bool)?
+    private var lastEnvironmentRead: TimeInterval?
+    private var activationRefreshQueued = false
     private let manualNetworkReader: (@Sendable () async throws -> PathObservation)?
     @Published private(set) var manualNetworkReadError: String?
     private var manualSnapshotTask: Task<Void, Never>?
-    private var manualSnapshotID: UUID?
-    private var manualSnapshotGeneration: UInt64 = 0
-    private var manualResumeDeadline: TimeInterval?
+    /// Reading the connection is separate from owning a transport operation. A trust
+    /// decision may overlap a probe, but must never cancel it or borrow another route.
+    private enum CheckPurpose { case regular, completeOnce, panelOpen }
+    private var lastPanelCheck: (revision: UInt, time: TimeInterval)?
+    private enum ManualIntent {
+        case connection(mayAuthenticate: Bool, confirmation: ForcedLoginConfirmation?, purpose: CheckPurpose)
+        case verify(remember: Bool)
+        case trust
+
+        var isConnection: Bool { if case .connection = self { return true }; return false }
+        var pausesMonitoring: Bool { if case .trust = self { return false }; return true }
+    }
+    private struct ManualSnapshot {
+        let id = UUID()
+        let intent: ManualIntent
+        let resumeDeadline: TimeInterval?
+    }
+    @Published private var manualSnapshot: ManualSnapshot? { didSet { updateWiFiRecoveryContext() } }
+    var readingForNetworkDecision: Bool { manualSnapshot?.intent.isConnection == false }
+    var networkDecisionPending: Bool { isVerifyingMemory || readingForNetworkDecision }
+    var showsConnectivityProgress: Bool { isForegroundBusy && !networkDecisionPending }
+    private var networkReadRevision: UInt64 = 0
     private var configurationRevision: UInt64 = 0
     @Published private(set) var manualActionRevision: UInt64 = 0
     @Published private(set) var credentialsDeletionInProgress = false
@@ -202,7 +253,15 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     private let websiteChecker: any WebsiteChecking
     private var websitePreferencesURL: URL?
     private var websitePreferencesCorrupt = false
-    @Published private(set) var networkRevision: UInt = 0
+    @Published private(set) var networkRevision: UInt = 0 {
+        didSet {
+            verifiedSession = nil
+            connectionReadFailed = false
+            lastLoginObservation = nil
+            lastAttemptOutcome = nil
+            lastDiscovery = nil
+        }
+    }
     /// A VPN, packet tunnel or TUN-mode proxy owns the default route (macOS evidence).
     @Published private(set) var tunnelActive = false
     @Published private(set) var systemPhysicalLabel: String?
@@ -210,10 +269,13 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     @Published private(set) var sessionOnlyTrust = false
     @Published private(set) var networkTrustUnavailableReason: String?
     /// The user's system HTTP(S)/SOCKS/PAC proxy is switched on. Campus requests ignore it.
-    @Published private(set) var systemProxyActive = false
+    @Published private(set) var systemProxyState: Bool?
+    var systemProxyActive: Bool { systemProxyState == true }
+    var systemProxyKey: String { systemProxyState.map { $0 ? "on" : "off" } ?? "unknown" }
     /// A manual connect found the network already passing; the user may still submit once.
     @Published private(set) var offerForcedLogin = false
     private let now: () -> Date
+    var presentationDate: Date { now() }
     private let monotonicNow: () -> TimeInterval
     private let client: any ConnectionService
     private let defaults: UserDefaults?
@@ -245,9 +307,30 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     var physicalConnectivityChecking: Bool { activeInternetCheck != nil }
     private var logURL: URL?
     private var healthURL: URL?
+    private var eventFileEncoder = EventLogFile.FileEncoder()
+    private var healthFileEncoder = ConnectionHealth.FileEncoder()
     private var recoveryJournalURL: URL?
     private var lastRecoveryJournal: RecoveryJournal?
-    private var recoveryJournalBlocked = false
+    private(set) var recoveryJournalBlocked = false
+    // Only a readable, malformed journal can be backed up and replaced by consent.
+    // A missing file, permissions error or retryable write failure is not corruption.
+    private var damagedRecoveryContents: Data?
+    // Storage availability is local to this process. Never serialize it as a TLS or account hold.
+    @Published private(set) var recoveryWriteErrorCode: Int?
+    var recoveryWritePending: Bool { recoveryWriteErrorCode != nil }
+    var recoveryWriteMessage: String { SharedCopy.t("workspace.panel.storageRetry") }
+    var hasModalError: Bool {
+        guard let errorMessage else { return false }
+        return !recoveryWritePending || errorMessage != recoveryWriteMessage
+    }
+    private var storageHold: AuthenticationHold? {
+        recoveryWritePending ? AuthenticationHold(reason: .security, origin: .global) : nil
+    }
+    private var effectiveHolds: [AuthenticationHold] {
+        var result = policy.holds.holds
+        if let storageHold, !result.contains(storageHold) { result.append(storageHold) }
+        return result
+    }
     private var pendingRecoverySubmission = false
     @Published private var automaticCredentials: Credentials?
     private var constrained = false
@@ -261,23 +344,53 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     private var authenticationRoute: CampusPhysicalRoute?
     private var requiresPhysicalBinding = false
     // A real path transition gets a bounded recovery burst, never a new login permission.
-    private var rapidRecoveryDeadline: Date?
+    private var rapidRecoveryDeadline: TimeInterval?
     private var recoveryFullCheckPending = false
     private var sessionAuditDeadline: TimeInterval?
-    private var authorizationGraceDeadline: Date?
+    // A verified session can expire before its duplicate-submit deadline.
+    // This proof is local to one attachment and never survives a restart.
+    private struct VerifiedSession {
+        let context: CampusServiceContext
+        let scope: PhysicalAuthenticationScope
+        let target: CampusArea
+        let generation: UInt64
+        let configuration: UInt64
+        let acceptedAt: TimeInterval
+        var firstLoss: TimeInterval?
+    }
+    private var verifiedSession: VerifiedSession?
+    // A wall-clock rollback cannot extend a temporary authorization. A clock
+    // advance still expires it conservatively, as does the original timeout.
+    private struct AuthorizationGrace {
+        static let duration: TimeInterval = 15
+        let time: Date
+        let uptime: TimeInterval
+        func expired(now: Date, uptime: TimeInterval) -> Bool {
+            now.timeIntervalSince(time) > Self.duration || uptime - self.uptime > Self.duration
+        }
+    }
+    private var authorizationGrace: AuthorizationGrace?
     private var authorizationGraceTask: Task<Void, Never>?
     // Authentication holds are scoped by saved-credential generation and network epoch.
     private var savedGeneration: UInt64 = 1
     private var networkEpoch: UInt64 = 1
     private var websiteEnvironmentRevision: UInt64 = 0
     private var websitePathIdentity: NetworkIdentity?
-    @Published private(set) var holds: [AuthenticationHold] = []
-    @Published private(set) var lastDiscovery: CampusDiscovery? { didSet { diagnosticDiscoveryRevision &+= 1 } }
+    private var holdRevision: UInt64 = 0
+    @Published private(set) var holds: [AuthenticationHold] = [] {
+        didSet { if oldValue != holds { holdRevision &+= 1 } }
+    }
+    private(set) var campusServiceCheckedAt: Date?
+    @Published private(set) var lastDiscovery: CampusDiscovery? {
+        didSet {
+            diagnosticDiscoveryRevision &+= 1
+            campusServiceCheckedAt = lastDiscovery == nil ? nil : now()
+        }
+    }
     private var diagnosticDiscoveryRevision: UInt64 = 0
     private let diagnosticFreshness = DiagnosticFreshness()
     private var diagnosticApplyingObservation = false
     private var diagnosticCancellation: UInt64 = 0
-    private var diagnosticProxyKnown = false
     private var physicalCollectedAt: Date?
     private var campusServiceSelectionReport: ConnectivityReport?
     private struct CampusServiceContext: Equatable {
@@ -406,6 +519,11 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     private var confirmedCampusServiceContext: CampusServiceContext?
     private var confirmedCampusServiceDeadline: TimeInterval?
     private var campusServiceRetry: (context: CampusServiceContext, after: TimeInterval)?
+    enum LoginObservation: Equatable {
+        case notSubmitted(Date)
+        case finished(Date, LoginOutcome)
+    }
+    @Published private(set) var lastLoginObservation: LoginObservation?
     @Published private(set) var lastAttemptOutcome: LoginOutcome?
     /// Shared status vocabulary (shared/status-fixtures.json) consumed by StatusPresenter.
     @Published private(set) var engineStatus = "idle"
@@ -437,6 +555,12 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         guard let feedback = verificationFeedback, feedback.area == area else { return false }
         return ["campus.verify.failed", "campus.verify.autoFailed"].contains(feedback.key)
     }
+    /// Independent confirmation after an online probe never submits credentials.
+    /// Login preflight also uses the discovery phase, but clears service-only feedback.
+    var confirmingServiceAfterProbe: Bool {
+        busy && engineStatus == "discovering" && !networkDecisionPending
+            && verificationFeedback?.key == "campus.verify.checking" && verificationFeedback?.area == area
+    }
     var automaticCampusVerificationRetryPending: Bool {
         monitoringMode == .recover && networkRemembered && campusServiceRetry?.context == currentCampusServiceContext
             && verificationFeedback?.key == "campus.verify.autoFailed"
@@ -445,17 +569,25 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     private var campusServiceOnlyVerification = false
     private struct CampusVerificationSchedule {
         let wasRunning: Bool
-        let deadline: Date?
+        let deadline: TimeInterval?
     }
     private var campusServiceOnlySchedule: CampusVerificationSchedule?
+    private var panelProbe: (owner: ConnectionPolicy.Operation, schedule: CampusVerificationSchedule)?
     var campusVerificationInProgress: Bool {
         busy && (isVerifyingMemory || engineStatus == "discovering")
     }
-    private var memory: NetworkMemory?
+    private var memory: NetworkMemory? {
+        didSet {
+            if oldValue?.salt != memory?.salt { currentFingerprints = memory?.fingerprints(of: currentDescriptors) }
+        }
+    }
     private var memoryURL: URL?
     private var memoryGeneration: UInt64 = 0
     private var suppressedMemory: Set<String> = []
-    private var currentDescriptors: [NetworkDescriptor] = []
+    private var currentFingerprints: NetworkMemory.Fingerprints?
+    private var currentDescriptors: [NetworkDescriptor] = [] {
+        didSet { currentFingerprints = memory?.fingerprints(of: currentDescriptors) }
+    }
     private var partialRecovery = PartialConnectivityRecovery()
     @Published private(set) var partialRecoveryInProgress = false
     var partialRecoveryAttempted: Bool { partialRecovery.attempted }
@@ -467,6 +599,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     private var networkLabelsStore: NetworkLabelsStore?
     private var observedNetworkLabel: NetworkObservedLabel?
     private var hasPhysicalConnection = true
+    private var hasSatisfiedPhysicalPath = false
     #if os(macOS)
     let wifiRecovery: WiFiRecoveryController
     #endif
@@ -484,13 +617,11 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
          systemConnectivityProbe: (@Sendable (ConnectivityProbeMode) async -> ConnectivityReport)? = nil,
          verificationSleep: (@Sendable (Int) async throws -> Void)? = nil,
          networkInformationReader: (@Sendable () async throws -> PathObservation)? = nil,
+         backgroundNetworkReader: (@Sendable () async throws -> PathObservation)? = nil,
          manualNetworkReader: (@Sendable () async throws -> PathObservation)? = nil,
          credentialDeletion: (@Sendable () async throws -> Void)? = nil,
          internetCheckDelivery: (@Sendable (InternetCheckReport) async -> Void)? = nil) {
-        let preview = ProcessInfo.processInfo.arguments.contains("--offline-preview")
-            || Bundle.main.bundleIdentifier == "local.SZUConnect.preview"
-            || Bundle.main.bundleIdentifier?.hasPrefix("local.SZUConnect.preview.") == true
-            || Bundle.main.object(forInfoDictionaryKey: "SZUOfflinePreview") as? Bool == true
+        let preview = AppBuildInfo.offlinePreview
         #if os(macOS)
         let privateRun = isolated || preview
         let wifiPreferencesURL = isolated && !preview ? isolatedWiFiRecoveryStore
@@ -498,7 +629,8 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
                 .appendingPathComponent("SZUConnect/wifi-recovery.json")
         self.wifiRecovery = WiFiRecoveryController(preferencesURL: wifiPreferencesURL,
             service: privateRun ? PreviewWiFiRecoveryService() : CoreWLANRecoveryService(),
-            startAutomatically: !privateRun && !readOnly, requestsSystemPermission: !privateRun && !readOnly, preferencesReadOnly: readOnly)
+            startAutomatically: !privateRun && !readOnly, requestsSystemPermission: !privateRun && !readOnly,
+            preferencesReadOnly: readOnly, now: now, monotonicNow: monotonicNow)
         #endif
         self.now = now
         self.internetCheckDelivery = internetCheckDelivery
@@ -507,7 +639,9 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         self.client = preview ? PreviewConnectionService() : client
         self.websiteChecker = preview ? PreviewWebsiteChecker() : (websiteChecker ?? (isolated ? UnconfiguredWebsiteChecker() : WebsiteProbe()))
         self.isolated = isolated || preview
+        if isolated || preview { self.systemProxyState = false }
         self.networkInformationReader = networkInformationReader
+        self.backgroundNetworkReader = isolated && !preview ? backgroundNetworkReader : nil
         self.manualNetworkReader = manualNetworkReader
         let privateCredentials = isolated || preview
         self.credentialDeletion = credentialDeletion ?? {
@@ -542,10 +676,10 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
             }
         }
         if let defaults = storedDefaults {
+            initialAppearance = defaults.string(forKey: "appearanceMode")
             area = CampusArea(rawValue: defaults.string(forKey: "area") ?? "") ?? .automatic
             monitoringMode = MonitoringMode.migrated(raw: defaults.string(forKey: "monitoringMode"),
                 legacyAutoReconnect: defaults.bool(forKey: "autoReconnect"))
-            autoReconnect = monitoringMode == .recover
             probeMode = ConnectivityProbeMode(rawValue: defaults.string(forKey: "probeMode") ?? "") ?? .quick
             if !self.isolated {
                 if !readOnly {
@@ -588,7 +722,6 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
             password = "preview-only"
             automaticCredentials = Credentials(account: account, password: password)
             monitoringMode = .recover
-            autoReconnect = true
             policy.automaticEnabled = true
             memory = NetworkMemory(salt: "00112233445566778899aabbccddeeff")
             receivePath(usable: true, interfaces: "Wi-Fi en0",
@@ -610,13 +743,12 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
             detail = "离线演示：界面使用模拟数据，不访问真实网络。"
             isOnline = true
             interfaceSummary = "Wi-Fi en0"
-            probeSummary = "Apple：通过 24 ms · Microsoft：另一项已通过，停止等待"
+            probeSummary = "Apple：通过 24 ms，Microsoft：另一项已通过，停止等待"
             lastProbeMode = .quick
             lastProbePassedCount = 1
             lastCheckedAt = now()
             lastDiagnosis = .online
             lastLatencyMilliseconds = 24
-            recoverySummary = "离线演示，操作只使用模拟数据"
             authenticationSummary = "离线演示，不访问真实网络或账户"
             events = [ConnectionEvent(date: Date(), message: "界面预览，未连接真实网络。")]
             lastInternetCheck = InternetCheckReport(base: ConnectivityReport(appleResult: .init(state: .success, elapsed: 0.024), microsoftResult: .init(state: .notCompleted, elapsed: 0), mode: .quick), websites: [], selectedCount: 0)
@@ -639,25 +771,25 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         let sleepFreshness = diagnosticFreshness
         workspaceObservers.append(center.addObserver(forName: NSWorkspace.willSleepNotification,
                                                       object: nil, queue: .main) { [weak self] _ in
-            _ = sleepFreshness.invalidate()
+            _ = sleepFreshness.invalidate(discardPendingPath: true)
             Task { @MainActor in self?.setSleeping(true) }
         })
         workspaceObservers.append(center.addObserver(forName: NSWorkspace.didWakeNotification,
                                                       object: nil, queue: .main) { [weak self] _ in
-            _ = sleepFreshness.invalidate()
+            _ = sleepFreshness.invalidate(discardPendingPath: true)
             Task { @MainActor in self?.setSleeping(false) }
         })
         #endif
-        systemProxyActive = NetworkEnvironment.systemProxyEnabled()
         let observer = NWPathMonitor()
         monitor = observer
         let freshness = diagnosticFreshness
         observer.pathUpdateHandler = { [weak self] path in
-            let token = freshness.invalidate()
+            let token = freshness.beginPathChange()
             // Captured on the monitor queue; only value types cross to the main actor.
             let observation = PathObservation.capture(path)
             Task { @MainActor [weak self] in
-                self?.applyDiagnosticObservation(token: token) { self?.receive(observation) }
+                guard freshness.takePathChange(token), let self, !self.sleeping, !self.isMaintaining else { return }
+                self.applyDiagnosticObservation(token: token) { self.applyEnvironmentObservation(observation) }
             }
         }
         observer.start(queue: DispatchQueue(label: "local.SZUConnect.path"))
@@ -665,10 +797,17 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         // Route-only TUN changes may not change NWPath's default physical interface.
         // This refresh reads local metadata only; it sends no network probe or credential.
         environmentRefreshTask = trackedBackgroundTask { [weak self] in
+            var delay: TimeInterval = 5
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                do { try await Task.sleep(for: .seconds(delay), tolerance: .milliseconds(250)) } catch { return }
                 guard let self else { return }
+                // A path notification, foreground read or regular check may have
+                // just refreshed the same information. Defer only this local poll
+                // to the remainder of its interval, not an entire extra interval.
+                delay = self.remainingEnvironmentInterval
+                if delay > 0 { continue }
                 await self.refreshNetworkEnvironmentInBackground()
+                delay = 5 // Also back off after a failed or superseded capture.
             }
         }
         #endif
@@ -700,7 +839,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         _ = persistRecoveryJournal()
         uninstallRemovesData = removeData
         maintenanceState = .stopping
-        _ = diagnosticFreshness.invalidate()
+        _ = diagnosticFreshness.invalidate(discardPendingPath: true)
         let pending = Array(backgroundTasks.values)
         monitor?.pathUpdateHandler = nil
         monitor?.cancel(); monitor = nil
@@ -711,7 +850,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         pending.forEach { $0.cancel() }
         cancelOperations()
         authorizationGraceTask = nil
-        authorizationGraceDeadline = nil
+        authorizationGrace = nil
         environmentRefreshTask = nil
         networkInformationTask = nil
         networkInformationRefreshing = false
@@ -751,17 +890,22 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     private func loadRecoveryJournal(_ url: URL) {
         recoveryJournalURL = url
         do {
-            if let journal = try RecoveryJournal.read(url, now: now()) {
+            if let contents = try RecoveryJournal.readContents(url) {
+                let journal: RecoveryJournal
+                do { journal = try RecoveryJournal.decode(contents, now: now()) }
+                catch {
+                    if RecoveryJournal.canRebuild(contents) { damagedRecoveryContents = contents }
+                    throw error
+                }
                 savedGeneration = journal.generation
                 policy.restoreRecovery(journal)
                 lastRecoveryJournal = journal
                 holds = policy.holds.holds
-                automaticRecoveryPaused = pausedForAutomatic
             }
         } catch {
             recoveryJournalBlocked = true
             policy.suspendAuthentication(.security)
-            errorMessage = SharedCopy.t("error.recoveryJournalUnreadable")
+            reportRecordFailure(.recovery, "error.recoveryJournalUnreadable")
         }
     }
     private func loadEvents(from recordStoreDirectory: URL? = nil) {
@@ -783,8 +927,8 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
                     defer { try? file.close() }
                     let data = try file.read(upToCount: 1_048_577) ?? Data()
                     guard data.count <= 1_048_576 else { throw CocoaError(.fileReadTooLarge) }
-                    let saved = try JSONDecoder().decode(ConnectionHealth.self, from: data)
-                    health.restore(saved.samples)
+                    // Decoding already validates, deduplicates and sorts the bounded sample window.
+                    health = try JSONDecoder().decode(ConnectionHealth.self, from: data)
                 } catch {
                     self.healthURL = nil // Preserve the unreadable file; never overwrite it.
                     errorMessage = SharedCopy.t("error.healthUnreadable")
@@ -808,20 +952,10 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     }
 
     private func applyDiagnosticObservation(token: UInt64, _ apply: () -> Void) {
+        lastEnvironmentRead = monotonicNow()
         diagnosticApplyingObservation = true
         defer { diagnosticApplyingObservation = false; diagnosticFreshness.complete(token) }
         apply()
-    }
-
-    private func receive(_ observation: PathObservation) {
-        guard !isMaintaining else { return }
-        #if os(macOS)
-        defer { wifiRecovery.observeRadioPower(observation.wifiRadioPowered) }
-        #endif
-        invalidateManualSnapshot(resumeMonitoring: true)
-        defer { refreshSystemConnectivityIfNeeded() }
-        observeWebsitePath(observation)
-        receiveResolved(resolveAuthenticationNetwork(observation))
     }
 
     private func observeWebsitePath(_ observation: PathObservation) {
@@ -838,21 +972,17 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     /// the exact current route. Never authorize a route using a different attached record.
     private func resolveAuthenticationNetwork(_ observation: PathObservation) -> PathObservation {
         guard observation.continuity.requiresPhysicalBinding || !observation.physicalCandidates.isEmpty else { return observation }
-        var unique: [CampusPhysicalRoute] = []
-        for route in observation.physicalCandidates where !unique.contains(route) { unique.append(route) }
-        let candidates = unique.filter { route in
-            route.descriptor?.isReliable == true && unique.filter { $0.interfaceName == route.interfaceName }.count == 1
+        var unique: [String: CampusPhysicalRoute] = [:]
+        var ambiguous: Set<String> = []
+        for route in observation.physicalCandidates {
+            if let other = unique[route.interfaceName] {
+                if route != other { ambiguous.insert(route.interfaceName) }
+            } else {
+                unique[route.interfaceName] = route
+            }
         }
-        func match(_ route: CampusPhysicalRoute) -> NetworkMemory.Match {
-            guard let memory, !memoryUnreadable, let descriptor = route.descriptor else { return .init() }
-            return memory.match(descriptor, now: now(), exclude: suppressedMemory)
-        }
-        let known = candidates.filter { [.medium, .strong].contains(match($0).level) }.sorted {
-            if $0.isSystemPrimary != $1.isSystemPrimary { return $0.isSystemPrimary }
-            let left = match($0).level == .strong, right = match($1).level == .strong
-            if left != right { return left }
-            if $0.descriptor?.kind != $1.descriptor?.kind { return $0.descriptor?.kind == "ethernet" }
-            return $0.interfaceName < $1.interfaceName
+        let candidates = unique.values.filter {
+            !ambiguous.contains($0.interfaceName) && $0.descriptor?.isReliable == true
         }
         // Preserve an entered credential attempt and its confirmation on their proven
         // attachment. Read-only probes and discovery yield to a new preferred route.
@@ -863,9 +993,27 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         // egress. Selecting a new primary grants neither its peer's proof nor trust.
         // Without an unambiguous primary, retain only the existing deterministic
         // remembered fallback or an independently valid sole physical candidate.
-        let preferredRoute = primaries.count > 1 ? nil
-            : primaries.first ?? known.first ?? (candidates.count == 1 ? candidates.first : nil)
-        guard let route = activeRoute ?? preferredRoute, let descriptor = route.descriptor else {
+        func preferredRoute() -> CampusPhysicalRoute? {
+            if let activeRoute { return activeRoute }
+            if primaries.count > 1 { return nil }
+            if let primary = primaries.first { return primary }
+            if candidates.count <= 1 { return candidates.first }
+            guard let memory, !memoryUnreadable else { return nil }
+            let instant = now()
+            let ranked = candidates.compactMap { route -> (route: CampusPhysicalRoute, strong: Bool)? in
+                guard let descriptor = route.descriptor else { return nil }
+                let level = memory.match(descriptor, now: instant, exclude: suppressedMemory).level
+                guard level == .medium || level == .strong else { return nil }
+                return (route, level == .strong)
+            }
+            return ranked.min {
+                if $0.strong != $1.strong { return $0.strong }
+                let left = $0.route.descriptor?.kind == "ethernet", right = $1.route.descriptor?.kind == "ethernet"
+                if left != right { return left }
+                return $0.route.interfaceName < $1.route.interfaceName
+            }?.route
+        }
+        guard let route = preferredRoute(), let descriptor = route.descriptor else {
             var continuity = observation.continuity
             continuity.authenticationRoute = nil
             continuity.requiresPhysicalBinding = true
@@ -877,12 +1025,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         }
         let label = (descriptor.kind == "wifi" ? "Wi-Fi " : "有线 ") + route.interfaceName
         let prior = observation.continuity
-        #if os(macOS)
-        let observed = isolated ? nil : NetworkObservedLabel.capture(interface: route.interfaceName,
-            kind: descriptor.kind == "wifi" ? .wifi : .ethernet, serviceID: route.serviceID)
-        #else
-        let observed: NetworkObservedLabel? = nil
-        #endif
+        let observed = prior.label(for: route)
         let continuity = NetworkContinuitySnapshot(identity: NetworkIdentity(fingerprint: "physical:" + route.identity),
             linkActive: true, tunnel: prior.tunnel, physicalLabels: [label], systemPhysicalLabel: prior.systemPhysicalLabel,
             connectedPhysicalLabels: prior.connectedPhysicalLabels, sessionOnlyTrust: false, authenticationRoute: route,
@@ -895,55 +1038,64 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
                                physicalDiagnostics: observation.physicalDiagnostics, capturedAt: observation.capturedAt)
     }
 
-    private func receiveResolved(_ observation: PathObservation) {
-        guard !isMaintaining else { return }
-        if physicalDiagnostics != observation.physicalDiagnostics { physicalDiagnostics = observation.physicalDiagnostics }
-        physicalCollectedAt = observation.capturedAt
-        if !isolated {
-            let proxy = NetworkEnvironment.systemProxyState()
-            diagnosticProxyKnown = proxy != nil
-            systemProxyActive = proxy ?? false
-        }
+    private func receiveResolved(_ observation: PathObservation, hasSatisfiedPhysicalPath: Bool) {
         receivePath(usable: observation.usable, interfaces: observation.interfaces,
                     constrained: observation.constrained, identity: observation.continuity.identity,
                     linkActive: observation.continuity.linkActive, tunnel: observation.continuity.tunnel,
                     descriptors: observation.continuity.descriptors,
                     physicalConnected: observation.continuity.hasUsablePhysicalLink || observation.continuity.linkActive,
+                    hasSatisfiedPhysicalPath: hasSatisfiedPhysicalPath,
                     systemPhysicalLabel: observation.continuity.systemPhysicalLabel,
                     connectedPhysicalLabels: observation.continuity.connectedPhysicalLabels,
                     sessionOnlyTrust: observation.continuity.sessionOnlyTrust,
                     trustUnavailableReason: observation.continuity.trustUnavailableReason,
                     authenticationRoute: observation.continuity.authenticationRoute,
                     requiresPhysicalBinding: observation.continuity.requiresPhysicalBinding)
-        observeNetworkLabel(observation.continuity.label)
-        observeAttachedWiFiNames(observation.continuity)
         if observation.continuity.identity == nil, let reason = observation.continuity.trustUnavailableReason {
             authorizationReason = reason
         }
     }
 
-    private func refreshNetworkEnvironment() {
-        guard !isMaintaining else { return }
-        #if os(macOS)
-        guard !isolated, !sleeping, let path = monitor?.currentPath else { return }
-        let token = diagnosticFreshness.invalidate()
-        let observation = PathObservation.capture(path)
-        applyDiagnosticObservation(token: token) { applyEnvironmentObservation(observation) }
-        #endif
+    /// Only the idle metadata poll can use this hint. A pending or invalid
+    /// observation never postpones a fresh capture. Allow normal timer leeway.
+    var remainingEnvironmentInterval: TimeInterval {
+        guard diagnosticFreshness.current, let lastEnvironmentRead else { return 0 }
+        let age = monotonicNow() - lastEnvironmentRead
+        return (0..<4.75).contains(age) ? 5 - age : 0
     }
 
-    private func refreshNetworkEnvironmentInBackground() async {
-        guard !isMaintaining else { return }
+    /// Metadata reads have lower priority than an explicit user action or a path event.
+    /// An automatic recovery always starts its own fresh capture before it can probe.
+    @discardableResult
+    private func refreshNetworkEnvironmentInBackground(automatic: Bool = false) async -> Bool {
+        guard !isMaintaining, !Task.isCancelled, !sleeping, manualSnapshot == nil else { return false }
         #if os(macOS)
-        guard !isolated, !sleeping, let path = monitor?.currentPath else { return }
-        let revision = networkRevision
-        let websiteRevision = websiteEnvironmentRevision
-        let token = diagnosticFreshness.invalidate()
-        let observation = await Task.detached(priority: .utility) { PathObservation.capture(path) }.value
-        guard !isMaintaining, !Task.isCancelled, !sleeping, revision == networkRevision,
-              websiteRevision == websiteEnvironmentRevision else { return }
+        if isolated && backgroundNetworkReader == nil { return true }
+        guard !networkInformationRefreshing, automatic || backgroundRead == nil,
+              let token = diagnosticFreshness.beginPoll() else { return false }
+        backgroundRead = (token, automatic)
+        defer { if backgroundRead?.token == token { backgroundRead = nil } }
+        let revision = networkRevision, websiteRevision = websiteEnvironmentRevision
+        let readRevision = networkReadRevision
+        guard let observation = try? await readLocalPath(using: backgroundNetworkReader, priority: .utility) else { return false }
+        guard !isMaintaining, !Task.isCancelled, !sleeping, !networkInformationRefreshing,
+              manualSnapshot == nil, networkReadRevision == readRevision,
+              revision == networkRevision, websiteRevision == websiteEnvironmentRevision,
+              diagnosticFreshness.isLatest(token) else { return false }
         applyDiagnosticObservation(token: token) { applyEnvironmentObservation(observation) }
         #endif
+        return true
+    }
+
+    private func observeSystemProxy(_ proxy: Bool?) {
+        guard systemProxyState != proxy else { return }
+        if hasPath {
+            invalidateSystemConnectivity(recheck: true)
+            websiteEnvironmentRevision &+= 1
+            lastInternetCheck = nil
+            websiteConfigurationChanged = selectedWebsiteCount > 0
+        }
+        systemProxyState = proxy
     }
 
     func applyEnvironmentObservation(_ incoming: PathObservation) {
@@ -952,34 +1104,30 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         defer { wifiRecovery.observeRadioPower(incoming.wifiRadioPowered) }
         #endif
         defer { if isolated && !diagnosticApplyingObservation { diagnosticFreshness.completeCurrent() } }
+        connectionReadFailed = false
         physicalCollectedAt = incoming.capturedAt
+        let interruptedDecision = readingForNetworkDecision
         invalidateManualSnapshot(resumeMonitoring: true)
+        if interruptedDecision { manualNetworkReadError = SharedCopy.t("guard.networkChanged") }
         // Identical local snapshots must not invalidate every model-observing view on each poll.
         if physicalDiagnostics != incoming.physicalDiagnostics { physicalDiagnostics = incoming.physicalDiagnostics }
         defer { refreshSystemConnectivityIfNeeded() }
         observeWebsitePath(incoming)
+        // Resolve the credential route separately. A bound candidate may make
+        // a probe usable without changing which interfaces NWPath actually uses.
+        let physicalPath = incoming.usable && incoming.hasSatisfiedPhysicalPath
         let observation = resolveAuthenticationNetwork(incoming)
-        observeAttachedWiFiNames(observation.continuity)
-        let proxyValue = isolated ? systemProxyActive : NetworkEnvironment.systemProxyState()
-        diagnosticProxyKnown = proxyValue != nil
-        let proxy = proxyValue ?? false
-        if proxy != systemProxyActive {
-            invalidateSystemConnectivity(recheck: true)
-            systemProxyActive = proxy
-            websiteEnvironmentRevision &+= 1
-            lastInternetCheck = nil
-            websiteConfigurationChanged = selectedWebsiteCount > 0
-        }
-        // Names are presentation metadata; a new permission or service label never changes trust.
-        // Only bind after receive has established the matching current path below.
-        if observation.continuity.identity == currentIdentity,
-           descriptorsMatch(observation.continuity.descriptors) {
+        observeSystemProxy(incoming.systemProxy)
+        // Process labels once, after identifying the physical connection that owns them.
+        // Identical events still invalidate an in-flight manual read but must not restart monitoring.
+        defer {
             observeNetworkLabel(observation.continuity.label)
+            observeAttachedWiFiNames(observation.continuity)
         }
-        // Avoid publishing identical snapshots or cancelling work on a polling tick.
         guard !hasPath || observation.continuity.identity != currentIdentity
             || observation.usable != policy.available || observation.continuity.linkActive != lastLinkActive
             || (observation.continuity.hasUsablePhysicalLink || observation.continuity.linkActive) != hasPhysicalConnection
+            || physicalPath != hasSatisfiedPhysicalPath
             || observation.continuity.tunnel != tunnelActive || observation.constrained != constrained
             || observation.continuity.systemPhysicalLabel != systemPhysicalLabel
             || observation.continuity.connectedPhysicalLabels != connectedPhysicalLabels
@@ -989,7 +1137,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
             || observation.continuity.requiresPhysicalBinding != requiresPhysicalBinding
             || !descriptorsMatch(observation.continuity.descriptors) || observation.interfaces != lastPathInterfaces
             else { return }
-        receiveResolved(observation)
+        receiveResolved(observation, hasSatisfiedPhysicalPath: physicalPath)
     }
 
     private func descriptorsMatch(_ descriptors: [NetworkDescriptor]) -> Bool {
@@ -1022,13 +1170,13 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     func receivePath(usable: Bool, interfaces: String, constrained: Bool = false,
                      identity: NetworkIdentity? = nil, linkActive: Bool = true, now: Date = Date(),
                      tunnel: Bool = false, descriptors: [NetworkDescriptor] = [], physicalConnected: Bool? = nil,
+                     hasSatisfiedPhysicalPath: Bool = false,
                      systemPhysicalLabel: String? = nil, connectedPhysicalLabels: [String] = [],
                      sessionOnlyTrust: Bool = false, trustUnavailableReason: String? = nil,
                      authenticationRoute: CampusPhysicalRoute? = nil, requiresPhysicalBinding: Bool = false) {
         guard !isMaintaining else { return }
         defer {
             if isolated && !diagnosticApplyingObservation { diagnosticFreshness.completeCurrent() }
-            if isolated { diagnosticProxyKnown = true }
         }
         invalidateManualSnapshot(resumeMonitoring: true)
         defer { refreshSystemConnectivityIfNeeded() }
@@ -1037,6 +1185,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         self.authenticationRoute = authenticationRoute
         self.requiresPhysicalBinding = requiresPhysicalBinding
         hasPhysicalConnection = physicalConnected ?? (usable || linkActive)
+        self.hasSatisfiedPhysicalPath = hasSatisfiedPhysicalPath
         self.systemPhysicalLabel = systemPhysicalLabel
         self.connectedPhysicalLabels = connectedPhysicalLabels
         self.sessionOnlyTrust = sessionOnlyTrust
@@ -1082,9 +1231,6 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         systemConnectivityRecheckNeeded = recheckSystem && usable && !sleeping && monitoringMode != .manual
         if !firstPath { invalidateTransport() }
         networkRevision &+= 1
-        // Even a brief disconnect with the same identity needs a new service
-        // observation. A remembered attachment is not evidence of this connection.
-        lastDiscovery = nil
         if !interruptedMemoryVerification, verificationFeedback?.serviceOnly == true { setVerificationFeedback(nil) }
         lastInternetCheck = nil
         websiteConfigurationChanged = false
@@ -1100,11 +1246,11 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
 
         if !usable, sameIdentity, linkActive, !sleeping, !descriptorsChanged, !authenticationTunnelChanged, !trustScopeChanged, !bindingChanged,
            identity?.permitsBriefInterruption == true, policy.currentNetworkAuthorized {
-            if authorizationGraceDeadline == nil {
-                authorizationGraceDeadline = now.addingTimeInterval(15)
+            if authorizationGrace == nil {
+                authorizationGrace = AuthorizationGrace(time: now, uptime: monotonicNow())
                 scheduleAuthorizationGraceExpiry()
             }
-            if let deadline = authorizationGraceDeadline, now > deadline {
+            if let grace = authorizationGrace, grace.expired(now: now, uptime: monotonicNow()) {
                 revokeAuthorization(reason: SharedCopy.t("guard.connectionTrustExpired"))
             } else {
                 authorizationReason = SharedCopy.t("guard.waitingRecovery")
@@ -1119,14 +1265,16 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
             else { reason = SharedCopy.t("guard.networkChanged") }
             revokeAuthorization(reason: reason)
             policy.resetFailures()
-        } else if let deadline = authorizationGraceDeadline {
-            if now > deadline { revokeAuthorization(reason: SharedCopy.f("guard.trustTimeout", ["seconds": "15"])) }
+        } else if let grace = authorizationGrace {
+            if grace.expired(now: now, uptime: monotonicNow()) {
+                revokeAuthorization(reason: SharedCopy.f("guard.trustTimeout", ["seconds": String(Int(AuthorizationGrace.duration))]))
+            }
             clearAuthorizationGrace()
         }
         currentIdentity = identity
         currentDescriptors = descriptors
         if usable, !firstPath || (authenticationRoute != nil && networkRemembered) {
-            rapidRecoveryDeadline = self.now().addingTimeInterval(45)
+            rapidRecoveryDeadline = monotonicNow() + 45
         }
         lastCheckedAt = nil
         isOnline = false
@@ -1152,20 +1300,21 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     private func clearAuthorizationGrace() {
         authorizationGraceTask?.cancel()
         authorizationGraceTask = nil
-        authorizationGraceDeadline = nil
+        authorizationGrace = nil
     }
     private func scheduleAuthorizationGraceExpiry() {
         guard !isMaintaining else { return }
         guard !isolated else { return }
         authorizationGraceTask?.cancel()
         authorizationGraceTask = trackedBackgroundTask { [weak self] in
-            do { try await Task.sleep(for: .seconds(15)) } catch { return }
-            guard let self, !self.policy.available, self.authorizationGraceDeadline != nil else { return }
+            do { try await Task.sleep(for: .seconds(AuthorizationGrace.duration)) } catch { return }
+            guard let self, !Task.isCancelled, !self.policy.available, self.authorizationGrace != nil else { return }
             self.revokeAuthorization(reason: SharedCopy.t("guard.connectionTrustExpired"))
         }
     }
     private func revokeAuthorization(reason: String) {
         let previouslyAuthorized = policy.currentNetworkAuthorized
+        verifiedSession = nil
         policy.revokeAuthorization()
         clearAuthorizationGrace()
         authorizationReason = reason
@@ -1174,32 +1323,37 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     }
     private func refreshAuthorization() {
         guard !isMaintaining else { return }
-        currentNetworkAuthorized = policy.currentNetworkAuthorized
-        if currentNetworkAuthorized {
-            authorizationStatusText = policy.available ? SharedCopy.t("guard.trustGranted") : SharedCopy.t("guard.trustWaitingRecovery")
-            if policy.available {
-                authorizationReason = SharedCopy.t("memory.sessionTrusted")
-            }
-        } else {
-            authorizationStatusText = SharedCopy.t("guard.trustNotGranted")
+        if currentNetworkAuthorized != policy.currentNetworkAuthorized {
+            currentNetworkAuthorized = policy.currentNetworkAuthorized
+        }
+        if currentNetworkAuthorized && policy.available {
+            authorizationReason = SharedCopy.t("memory.sessionTrusted")
         }
     }
 
     private func configurationChanged() {
         guard !isMaintaining else { return }
         guard initialized, !credentialsDeletionInProgress else { return }
-        configurationRevision &+= 1
-        let interrupted = busy
-        cancelOperations()
+        cancelForConfigurationChange()
         policy.resetFailures()
-        if interrupted {
-            // The stopped round must not leave a stale "正在登录" behind.
-            status = isOnline ? SharedCopy.t("diagnosis.online.title") : SharedCopy.t("status.cancelled.headline")
-            detail = SharedCopy.t("guard.credentialsEdited")
-        }
         // Editing an account does not change which physical network the user authorized.
         refreshRecovery()
         startLoop()
+    }
+
+    private func cancelForConfigurationChange() {
+        configurationRevision &+= 1
+        let interrupted = busy
+        cancelOperations()
+        if !pendingRecoverySubmission { lastLoginObservation = nil }
+        lastAttemptOutcome = nil
+        if interrupted {
+            // The stopped round must not leave a stale "正在登录" behind.
+            status = isOnline ? SharedCopy.t("diagnosis.online.title") : SharedCopy.t("status.cancelled.headline")
+            engineStatus = isOnline ? "online" : "cancelled"
+            detail = SharedCopy.t("guard.credentialsEdited")
+            authenticationSummary = detail
+        }
     }
 
     // MARK: - Account draft
@@ -1223,17 +1377,22 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         return head + "••••" + String(characters.suffix(2))
     }
 
-    func saveCredentials() {
-        guard !isMaintaining else { return }
-        guard !sessionReadOnly, !credentialsDeletionInProgress else { return }
+    @discardableResult
+    func saveCredentials() -> Bool {
+        guard !isMaintaining else { return false }
+        guard !sessionReadOnly, !credentialsDeletionInProgress else { return false }
         let credentials = Credentials(account: account.trimmingCharacters(in: .whitespacesAndNewlines), password: password)
         guard !credentials.account.isEmpty, !credentials.password.isEmpty,
               credentials.account.utf8.count <= 256, credentials.password.utf8.count <= 1024 else {
-            errorMessage = SharedCopy.t("account.invalid"); return
+            errorMessage = SharedCopy.t("account.invalid"); return false
         }
         do {
             if !isolated { try CredentialStore.save(credentials) }
-            if automaticCredentials?.account != credentials.account || automaticCredentials?.password != credentials.password {
+            let changed = automaticCredentials?.account != credentials.account || automaticCredentials?.password != credentials.password
+            // A round started while editing the draft still owns the previous saved credentials.
+            let restartMonitoring = changed && runningAutomaticOperation
+            if restartMonitoring { cancelForConfigurationChange() }
+            if changed {
                 // A different saved account: holds about the previous one no longer apply.
                 savedGeneration &+= 1
                 partialRecovery.reset()
@@ -1243,7 +1402,9 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
             // A save is explicit, but retry is a separate user decision after rejection.
             record(SharedCopy.f("event.saved", ["store": SharedCopy.t("app.store")]))
             refreshRecovery()
-        } catch { errorMessage = SharedCopy.t("account.saveFailed") }
+            if restartMonitoring { startLoop() }
+            return true
+        } catch { errorMessage = SharedCopy.t("account.saveFailed"); return false }
     }
     /// Restores the saved account into the draft. Never touches the Keychain.
     func revertCredentialDraft() {
@@ -1287,6 +1448,24 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     // MARK: - User actions
 
     var networkAvailable: Bool { policy.available }
+    var hasNetworkObservation: Bool { hasPath }
+    var observedConnectionName: String? {
+        if let route = authenticationTargetName { return route }
+        if let id = currentRememberedNetworkID, let name = networkLabels.entries[id]?.displayName { return name }
+        if !hasMultipleNetworkAttachments, let label = observedNetworkLabel?.displayName { return label }
+        return nil
+    }
+    /// The second probe is still a connectivity check, not an account submission.
+    var recheckingFailedProbe: Bool {
+        runningAutomaticOperation && automaticLoginEnabled && !pausedForAutomatic
+            && engineStatus == "checking" && policy.consecutiveProbeFailures == 1
+    }
+    var runningAutomaticOperation: Bool { policy.active?.kind == .automatic }
+    var networkEpochForPanel: UInt64 { networkEpoch }
+    /// Session-only comparison for dismissed questions. Never persist a path fingerprint.
+    var panelPromptIdentity: NetworkIdentity? { currentIdentity }
+    var permitsLocalUIChanges: Bool { !sessionReadOnly && !isMaintaining && !credentialsDeletionInProgress }
+    var userInterfaceDefaults: UserDefaults? { maySaveWindowFrame ? defaults : nil }
     var systemPathAvailable: Bool { networkAvailable || hasPhysicalConnection }
     /// Display evidence never hides an active login or any authentication protection.
     var systemPathCanLead: Bool {
@@ -1300,7 +1479,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     var needsNetworkTrust: Bool { monitoringMode == .recover && area != .teaching }
     /// Work the user should see: any manual action, or anything while not yet online.
     /// Routine background checks of a healthy connection stay quiet.
-    var isForegroundBusy: Bool { busy && (manual != nil || manualSnapshotID != nil || !isOnline || partialRecoveryInProgress) }
+    var isForegroundBusy: Bool { busy && (manual != nil || manualSnapshot != nil || !isOnline || partialRecoveryInProgress) }
 
     func connect() {
         guard !isMaintaining else { return }
@@ -1308,14 +1487,19 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         // Probe before every manual submission to avoid logging in an already-online session.
         startManual(mayAuthenticate: true)
     }
+    /// A sheet and the subsequent path read can both outlive the displayed check.
+    private var loginEvidenceIsCurrent: Bool {
+        guard let lastCheckedAt else { return false }
+        return !InternetCheckReport.expired(lastCheckedAt, now: now())
+    }
     /// The probe already passed, yet the user still has trouble (for example an IPv4 session
     /// that expired on a dual-stack campus). One explicit, manual submission; never automatic.
     var canOfferPartialLogin: Bool {
-        canAuthenticate && hasCompleteDraft && lastInternetCheck?.hasRecoveryEvidence == true
+        canAuthenticate && !needsLoginAfterRepair && hasCompleteDraft && lastInternetCheck?.hasRecoveryEvidence == true
             && !websiteConfigurationChanged
     }
     var canOfferForcedLogin: Bool {
-        canAuthenticate && hasCompleteDraft && !websiteConfigurationChanged
+        canAuthenticate && !needsLoginAfterRepair && hasCompleteDraft && !websiteConfigurationChanged
             && lastInternetCheck?.base.online == true && lastInternetCheck?.verdict != .cancelled
             && lastInternetCheck?.hasRecoveryEvidence == false
             && (offerForcedLogin || lastInternetCheck?.verdict == .partial)
@@ -1335,19 +1519,34 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         fileprivate let mode: MonitoringMode
         fileprivate let area: CampusArea
         fileprivate let probe: ConnectivityProbeMode
+        fileprivate let force: Bool
     }
     func forcedLoginConfirmation() -> ForcedLoginConfirmation? {
-        guard canOfferForcedLogin, !busy, !sleeping else { return nil }
+        guard canOfferForcedLogin else { return nil }
+        return captureLoginContext(force: true)
+    }
+    /// A partial result still needs an ordinary preflight. Carry the same context
+    /// through the confirmation sheet and fresh path read without forcing login.
+    func partialLoginConfirmation() -> ForcedLoginConfirmation? {
+        guard canOfferPartialLogin else { return nil }
+        return captureLoginContext(force: false)
+    }
+    private func captureLoginContext(force: Bool) -> ForcedLoginConfirmation? {
+        guard !busy, !sleeping, loginEvidenceIsCurrent else { return nil }
         return ForcedLoginConfirmation(id: UUID(), epoch: networkEpoch, revision: networkRevision,
             route: authenticationRoute, configuration: configurationRevision, action: manualActionRevision, result: connectivityResultRevision,
             websites: websiteEnvironmentRevision, credentials: savedGeneration, memory: memoryGeneration,
-            mode: monitoringMode, area: area, probe: probeMode)
+            mode: monitoringMode, area: area, probe: probeMode, force: force)
+    }
+    func connectAfterPartialCheck(_ confirmation: ForcedLoginConfirmation) {
+        guard !confirmation.force, canOfferPartialLogin, !busy, forcedLoginContextMatches(confirmation) else { return }
+        startManual(mayAuthenticate: true, confirmation: confirmation)
     }
     func canContinueForcedLogin(_ confirmation: ForcedLoginConfirmation) -> Bool {
-        canOfferForcedLogin && !busy && forcedLoginContextMatches(confirmation)
+        confirmation.force && canOfferForcedLogin && !busy && forcedLoginContextMatches(confirmation)
     }
     private func forcedLoginContextMatches(_ value: ForcedLoginConfirmation) -> Bool {
-        !isMaintaining && !sleeping && value.epoch == networkEpoch && value.revision == networkRevision
+        !isMaintaining && !sleeping && loginEvidenceIsCurrent && value.epoch == networkEpoch && value.revision == networkRevision
             && value.route == authenticationRoute && value.configuration == configurationRevision
             && value.action == manualActionRevision
             && value.result == connectivityResultRevision && value.websites == websiteEnvironmentRevision
@@ -1359,16 +1558,40 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         startManual(mayAuthenticate: true, confirmation: confirmation)
     }
     func checkConnection() { startManual(mayAuthenticate: false) }
+    func checkCompletelyOnce() { startManual(mayAuthenticate: false, purpose: .completeOnce) }
+
+    /// An on-open check never preempts a probe, changes the user's scope or grants
+    /// login permission. A scheduled recovery that is about to run has priority.
+    @discardableResult
+    func refreshOnPanelOpen() -> Bool {
+        guard canStartManualCheck, systemPathAvailable, !busy, !systemConnectivityChecking,
+              backgroundRead?.automatic != true, !networkInformationRefreshing, !sleeping else { return false }
+        let instant = monotonicNow()
+        if let deadline = nextCheckDeadline, deadline - instant <= 10 { return false }
+        let systemOnly = !policy.available
+        if systemOnly && systemConnectivityProbe == nil { return false }
+        if let checked = systemOnly ? systemConnectivityCheckedAt : lastCheckedAt,
+           (0...60).contains(now().timeIntervalSince(checked)) { return false }
+        if let last = lastPanelCheck, last.revision == networkRevision, (0..<60).contains(instant - last.time) { return false }
+        if systemOnly {
+            lastPanelCheck = (networkRevision, instant)
+            refreshSystemConnectivity()
+        } else {
+            startManual(mayAuthenticate: false, purpose: .panelOpen)
+        }
+        return true
+    }
 
     /// No result here changes trust, holds, authentication, history or recovery policy.
-    func refreshSystemConnectivity() {
+    func refreshSystemConnectivity() { refreshSystemConnectivity(mode: probeMode) }
+    func refreshSystemCompletelyOnce() { refreshSystemConnectivity(mode: .complete) }
+    private func refreshSystemConnectivity(mode: ConnectivityProbeMode) {
         guard !isMaintaining else { return }
         guard let probe = systemConnectivityProbe, !sleeping, policy.foreground,
               networkAvailable || hasPhysicalConnection else { return }
         systemConnectivityTask?.cancel()
         systemConnectivityGeneration &+= 1
         let generation = systemConnectivityGeneration
-        let mode = probeMode
         systemConnectivity = nil
         systemConnectivityCheckedAt = nil
         systemConnectivityChecking = true
@@ -1388,24 +1611,20 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     func refreshDisplayedNetwork() {
         guard !isMaintaining else { return }
         guard !networkInformationRefreshing, !sleeping else { return }
-        manualActionRevision &+= 1
-        invalidateManualSnapshot(resumeMonitoring: true)
+        invalidateNetworkReads(resumeMonitoring: true)
         networkInformationRefreshing = true
         networkInformationFeedback = nil
+        connectionReadFailed = false
         let token = diagnosticFreshness.invalidate()
         let revision = networkRevision
         networkInformationTask = trackedBackgroundTask { [weak self] in
             guard let self else { return }
             defer { self.networkInformationRefreshing = false; self.networkInformationTask = nil }
             do {
-                let observation: PathObservation?
-                if let reader = self.networkInformationReader { observation = try await reader() }
-                else if self.isolated { observation = nil }
-                else if let path = self.monitor?.currentPath {
-                    observation = await Task.detached(priority: .utility) { PathObservation.capture(path) }.value
-                } else { throw CancellationError() }
+                let observation = self.isolated && self.networkInformationReader == nil ? nil
+                    : try await self.readLocalPath(using: self.networkInformationReader, priority: .utility)
                 guard !self.isMaintaining, !Task.isCancelled, !self.sleeping else { return }
-                guard self.networkRevision == revision else {
+                guard self.networkRevision == revision, self.diagnosticFreshness.isLatest(token) else {
                     self.networkInformationFeedback = SharedCopy.t("env.refreshChanged"); return
                 }
                 if let observation { self.applyDiagnosticObservation(token: token) { self.applyEnvironmentObservation(observation) } }
@@ -1414,7 +1633,9 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
                 self.networkInformationFeedback = SharedCopy.f(partial ? "env.refreshedPartial" : "env.refreshed",
                     ["time": self.now().formatted(date: .omitted, time: .standard)])
             } catch {
-                if !Task.isCancelled { self.networkInformationFeedback = SharedCopy.t("env.refreshFailed") }
+                guard !Task.isCancelled, !self.isMaintaining, !self.sleeping else { return }
+                self.connectionReadFailed = self.networkRevision == revision && self.diagnosticFreshness.isLatest(token)
+                self.networkInformationFeedback = SharedCopy.t(self.connectionReadFailed ? "env.refreshFailed" : "env.refreshChanged")
             }
         }
     }
@@ -1424,22 +1645,17 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     /// Normal path monitoring independently refreshes the live authentication path.
     func refreshPhysicalIdentification() {
         guard !isMaintaining, !networkInformationRefreshing, !sleeping else { return }
-        manualActionRevision &+= 1
-        invalidateManualSnapshot(resumeMonitoring: true)
+        invalidateNetworkReads(resumeMonitoring: true)
         networkInformationRefreshing = true
         networkInformationFeedback = nil
-        let revision = networkRevision
+        let revision = networkRevision, action = manualActionRevision
         networkInformationTask = trackedBackgroundTask { [weak self] in
             guard let self else { return }
             defer { self.networkInformationRefreshing = false; self.networkInformationTask = nil }
             do {
-                let observation: PathObservation
-                if let reader = self.networkInformationReader { observation = try await reader() }
-                else if !self.isolated, let path = self.monitor?.currentPath {
-                    observation = await Task.detached(priority: .utility) { PathObservation.capture(path) }.value
-                } else { throw CancellationError() }
+                let observation = try await self.readLocalPath(using: self.networkInformationReader, priority: .utility)
                 guard !self.isMaintaining, !Task.isCancelled, !self.sleeping else { return }
-                guard self.networkRevision == revision else {
+                guard self.networkRevision == revision, self.manualActionRevision == action, self.manualSnapshot == nil else {
                     self.networkInformationFeedback = SharedCopy.t("env.refreshChanged"); return
                 }
                 if self.physicalDiagnostics != observation.physicalDiagnostics { self.physicalDiagnostics = observation.physicalDiagnostics }
@@ -1624,8 +1840,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     func setProbeMode(_ mode: ConnectivityProbeMode) {
         guard !isMaintaining else { return }
         guard probeMode != mode else { return }
-        manualActionRevision &+= 1
-        invalidateManualSnapshot(resumeMonitoring: true)
+        invalidateNetworkReads(resumeMonitoring: true)
         if mode == .quick { recoveryFullCheckPending = false }
         sessionAuditDeadline = nil
         partialRecovery.resetConfirmation()
@@ -1637,20 +1852,17 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
 
     /// Best match of the stored records for the live physical attachment(s). Computed on demand from RAM state and
     /// the stored keyed hashes, so sleep, availability and revocation take effect immediately.
-    var memoryMatch: NetworkMemory.Match {
-        guard !requiresPhysicalBinding || authenticationRoute != nil else { return .init() }
-        guard !sessionOnlyTrust, let memory, !memoryUnreadable, policy.available, !sleeping, currentIdentity != nil, lastLinkActive, !currentDescriptors.isEmpty else { return NetworkMemory.Match() }
-        return memory.matchAny(currentDescriptors, now: now(), exclude: suppressedMemory)
+    private func liveMemoryMatch(requireDormitoryProof: Bool) -> NetworkMemory.Match {
+        guard !requiresPhysicalBinding || authenticationRoute != nil,
+              !sessionOnlyTrust, let memory, !memoryUnreadable, policy.available, !sleeping,
+              currentIdentity != nil, lastLinkActive, let currentFingerprints else { return .init() }
+        return memory.matchAny(currentFingerprints, now: now(), exclude: suppressedMemory,
+                               requireDormitoryProof: requireDormitoryProof)
     }
+    var memoryMatch: NetworkMemory.Match { liveMemoryMatch(requireDormitoryProof: false) }
     var memoryLevel: MatchLevel { memoryMatch.level }
     /// Only records established with both campus proofs may authorize a later dormitory submission.
-    var dormitoryMemoryLevel: MatchLevel {
-        guard !requiresPhysicalBinding || authenticationRoute != nil else { return .none }
-        guard !sessionOnlyTrust, let memory, !memoryUnreadable, policy.available, !sleeping, currentIdentity != nil,
-              lastLinkActive, !currentDescriptors.isEmpty else { return .none }
-        return memory.matchAny(currentDescriptors, now: now(), exclude: suppressedMemory,
-                               requireDormitoryProof: true).level
-    }
+    var dormitoryMemoryLevel: MatchLevel { liveMemoryMatch(requireDormitoryProof: true).level }
     /// A tunnel or several live interfaces make the physical path ambiguous: both campus proofs are then required.
     var memoryAmbiguous: Bool { tunnelActive || hasMultipleNetworkAttachments }
     var physicalNetworkIdentified: Bool { currentIdentity != nil && lastLinkActive && (!requiresPhysicalBinding || authenticationRoute != nil) }
@@ -1789,12 +2001,23 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     func verifyCurrentCampusService() { startCampusVerification(remember: false) }
 
     private func startCampusVerification(remember: Bool) {
-        guard !isMaintaining else { return }
-        refreshNetworkEnvironment()
+        guard !isMaintaining, manualSnapshot == nil else { return }
         guard canVerifyAndRememberNetwork, remember || networkRemembered else {
-            let reason = sessionReadOnly ? "readOnly" : memoryUnreadable ? "unreadable" : isVerifyingMemory ? "checking" : busy ? "busy"
-                : sessionOnlyTrust || currentDescriptors.count > 1 ? "unreliable" : "unavailable"
-            setVerificationFeedback("memory.verification." + reason)
+            reportUnavailableVerification()
+            return
+        }
+        readBeforeManualAction(.verify(remember: remember))
+    }
+
+    private func reportUnavailableVerification() {
+        let reason = sessionReadOnly ? "readOnly" : memoryUnreadable ? "unreadable" : isVerifyingMemory ? "checking" : busy ? "busy"
+            : sessionOnlyTrust || currentDescriptors.count > 1 ? "unreliable" : "unavailable"
+        setVerificationFeedback("memory.verification." + reason)
+    }
+
+    private func admitCampusVerification(remember: Bool, previousSchedule: CampusVerificationSchedule) {
+        guard canVerifyAndRememberNetwork, remember || networkRemembered else {
+            reportUnavailableVerification()
             return
         }
         #if os(macOS)
@@ -1817,7 +2040,6 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
             }
         }
         #endif
-        let previousSchedule = CampusVerificationSchedule(wasRunning: loop != nil, deadline: nextCheckAt)
         stopLoop()
         guard let operation = policy.begin(.manual) else { return }
         let diagnosticRound = diagnosticRoundContext(operation: operation)
@@ -1832,7 +2054,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         let identity = currentIdentity
         campusServiceOnlyVerification = !remember
         campusServiceOnlySchedule = remember ? nil : previousSchedule
-        busy = true
+        operationBusy = true
         isVerifyingMemory = true
         let checkingKey = remember ? "memory.verification.checking" : "campus.verify.checking"
         setVerificationFeedback(checkingKey)
@@ -1852,7 +2074,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
                     self.campusServiceOnlyVerification = false
                     self.campusServiceOnlySchedule = nil
                     self.isVerifyingMemory = false
-                    self.busy = false
+                    self.operationBusy = false
                     self.manual = nil
                     self.engineStatus = self.isOnline ? "online" : "idle"
                     self.refreshRecovery()
@@ -1934,7 +2156,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         guard schedule.wasRunning else { return }
         // Resume only pre-existing monitoring, without advancing its deadline or accelerating
         // recovery. Cancellation follows the same rule as normal check-only completion.
-        let remaining = schedule.deadline.map { max(0, Int(ceil($0.timeIntervalSince(now())))) } ?? 0
+        let remaining = remainingMonitoringDelay(schedule.deadline, fallback: 0)
         startLoop(initialDelay: max(remaining, max(recommendedCheckDelay, 30)))
     }
 
@@ -2038,8 +2260,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
             clearAuthorizationGrace()
             refreshAuthorization()
         }
-        authenticationSummary = dormitory ? SharedCopy.t("memory.automaticKnown")
-            : SharedCopy.t("memory.automaticKnown")
+        authenticationSummary = SharedCopy.t("memory.automaticKnown")
         record(SharedCopy.t("event.remembered"))
         objectWillChange.send()
         return .remembered
@@ -2145,8 +2366,8 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         observedNetworkLabel = label
         guard label != nil, currentIdentity != nil, lastLinkActive, policy.available,
               currentDescriptors.count == 1, currentDescriptors[0].isReliable,
-              !sleeping, let memory, !memoryUnreadable else { return }
-        let ids = memory.matchingIDs(currentDescriptors, now: now()).filter { !suppressedMemory.contains($0) }
+              !sleeping, let memory, let currentFingerprints, !memoryUnreadable else { return }
+        let ids = memory.matchingIDs(currentFingerprints, now: now()).filter { !suppressedMemory.contains($0) }
         saveObservedNetworkLabel(ids: ids)
     }
 
@@ -2227,13 +2448,13 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         guard !isMaintaining, !networkInformationRefreshing, !memoryUnreadable, !networkLabelsUnavailable,
               !sessionOnlyTrust, policy.available, !sleeping, currentIdentity != nil, lastLinkActive,
               networkRemembered, !hasMultipleNetworkAttachments, currentDescriptors.count == 1,
-              let descriptor = currentDescriptors.first, descriptor.isReliable, let memory else { return nil }
+              let descriptor = currentDescriptors.first, descriptor.isReliable, let memory, let currentFingerprints else { return nil }
         if let physicalDiagnostics, physicalDiagnostics.candidateCount != 1 { return nil }
         if requiresPhysicalBinding {
             guard let route = authenticationRoute, route.descriptor == descriptor else { return nil }
         }
         let visible = Set(rememberedNetworks.map(\.id))
-        let matches = memory.matchingIDs([descriptor], now: now()).filter {
+        let matches = memory.matchingIDs(currentFingerprints, now: now()).filter {
             !suppressedMemory.contains($0) && visible.contains($0)
         }
         return matches.count == 1 ? matches[0] : nil
@@ -2245,21 +2466,24 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         if currentRememberedNetworkID == record.id { parts.append(SharedCopy.t("memory.currentConnection")) }
         parts.append(SharedCopy.t("memory.kind." + kind))
         if record.area == "dormitory" || record.area == "teaching" { parts.append(SharedCopy.t("memory.entry." + record.area)) }
-        return parts.joined(separator: " · ")
+        return parts.joined(separator: "，")
     }
 
     private func updateWiFiRecoveryContext() {
         #if os(macOS)
         guard initialized, !isMaintaining else { return }
         let allowed = rememberedNetworks.compactMap { record -> WiFiRecoveryNetwork? in
-            guard record.verified + NetworkMemory.expiry >= now().timeIntervalSince1970,
-                  let label = networkLabels.entries[record.id], let ssid = label.ssid else { return nil }
-            return WiFiRecoveryNetwork(id: record.id, ssid: ssid, displayName: rememberedNetworkDisplayName(for: record.id))
+            guard let label = networkLabels.entries[record.id], label.kind == .wifi, let ssid = label.ssid else { return nil }
+            return WiFiRecoveryNetwork(id: record.id, ssid: ssid, displayName: rememberedNetworkDisplayName(for: record.id),
+                                       validThrough: record.validThrough)
         }
         wifiRecovery.updateContext(allowRecovery: !sessionReadOnly && monitoringMode == .recover
-            && automaticCredentials != nil && policy.foreground && policy.holds.holds.isEmpty && !busy
+            // A repaired journal requires a manual campus login. Getting back
+            // onto an already selected Wi-Fi is a prerequisite for that login.
+            && automaticCredentials != nil && policy.foreground && !busy && !credentialsDeletionInProgress
+            && policy.holds.holds.allSatisfy({ $0 == .afterRepair })
             && !networkLabelsUnavailable && !memoryUnreadable,
-            hasPhysicalConnection: hasPhysicalConnection, sleeping: sleeping, allowedNetworks: allowed)
+            hasPhysicalConnection: hasPhysicalConnection || hasSatisfiedPhysicalPath, sleeping: sleeping, allowedNetworks: allowed)
         #endif
     }
 
@@ -2313,8 +2537,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     }
 
     func authorizeCurrentNetwork() {
-        guard !isMaintaining else { return }
-        refreshNetworkEnvironment()
+        guard !isMaintaining, !credentialsDeletionInProgress, manualSnapshot == nil else { return }
         guard canTrustCurrentNetwork && policy.foreground else {
             if sessionReadOnly {
                 authorizationReason = SharedCopy.t("memory.hint.readOnly")
@@ -2326,66 +2549,226 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
             refreshAuthorization()
             return
         }
+        readBeforeManualAction(.trust)
+    }
+
+    private func grantSessionTrust() {
+        guard canTrustCurrentNetwork, policy.foreground, !credentialsDeletionInProgress else { return }
         policy.authorizeCurrentNetwork()
         clearAuthorizationGrace()
         refreshAuthorization()
         authenticationSummary = SharedCopy.t("auto.ready.detail")
         record(SharedCopy.t("event.trusted"))
-        if rapidRecoveryDeadline != nil { rapidRecoveryDeadline = now().addingTimeInterval(45) }
+        if rapidRecoveryDeadline != nil { rapidRecoveryDeadline = monotonicNow() + 45 }
         if engineStatus == "needsTrust" { engineStatus = "idle" }
         if policy.active == nil {
             stopLoop()
             startLoop(initialDelay: 0)
         }
     }
+    struct SessionTrust: Equatable {
+        let revision: UInt
+        let generation: UInt64
+        let remembered: Bool
+        let area: CampusArea
+    }
+    var sessionTrust: SessionTrust? {
+        guard currentNetworkAuthorized, policy.currentNetworkAuthorized, !sessionReadOnly else { return nil }
+        return SessionTrust(revision: networkRevision, generation: policy.authorizationGeneration,
+                            remembered: networkRemembered && !needsNetworkMemoryUpdate, area: area)
+    }
     func revokeCurrentNetworkAuthorization() {
         guard !isMaintaining else { return }
         cancelOperations()
-        revokeAuthorization(reason: SharedCopy.t("event.trustRevoked"))
-        authenticationSummary = SharedCopy.t("event.trustRevoked")
+        let message = SharedCopy.t("workspace.panel.revokedOnce")
+        revokeAuthorization(reason: message)
+        authenticationSummary = message
         startLoop()
     }
-    func resumeAutomaticRecovery() {
-        guard !isMaintaining else { return }
-        guard !sessionReadOnly, !credentialsDeletionInProgress, monitoringMode == .recover, automaticCredentials != nil else { return }
-        cancelOperations()
-        if recoveryJournalBlocked, let url = recoveryJournalURL {
-            do {
-                if FileManager.default.fileExists(atPath: url.path) { _ = try EventLogFile.quarantine(url) }
-                recoveryJournalBlocked = false; lastRecoveryJournal = nil
-            } catch { errorMessage = SharedCopy.t("error.recoveryJournalBackupFailed"); return }
+
+    var automaticLoginEnabled: Bool {
+        monitoringMode == .recover && !policy.holds.holds.contains { $0.reason == .userPaused }
+    }
+
+    /// Manual consent must not implicitly authorize background recovery.
+    func enableManualLoginWhileObserving() {
+        guard monitoringMode == .observe, !busy, permitsLocalUIChanges else { return }
+        policy.pauseByUser()
+        setMonitoringMode(.recover)
+    }
+
+    /// Enabling login only lifts the user's own pause, never a protective hold.
+    func setAutomaticLogin(_ enabled: Bool, keepChecking: Bool) {
+        guard !sessionReadOnly, !isMaintaining, !credentialsDeletionInProgress else { return }
+        if enabled {
+            guard hasSavedCredentials, !automaticLoginEnabled else { return }
+            policy.removeUserPause()
+            // Start a fresh confirmation window even if no check ran during the pause.
+            // Keep the spent attempt, submission cooldown and all non-user holds.
+            policy.resetProbeHistory()
+            partialRecovery.resetConfirmation()
+            if monitoringMode != .recover {
+                setMonitoringMode(.recover)
+            } else {
+                refreshRecovery()
+                guard !pausedForAutomatic, policy.canRunAutomatic, !sleeping else { return }
+                policy.resetFailures()
+                // Replace only an idle wait. An in-flight operation owns its
+                // transport and consumes the earlier deadline when it finishes.
+                let deadline = monotonicNow() + 2
+                if let scheduled = nextCheckDeadline {
+                    guard scheduled > deadline else { return }
+                    stopLoop()
+                }
+                loginResumeDeadline = deadline
+                if !busy { startLoop() }
+            }
+        } else if !keepChecking {
+            setMonitoringMode(.manual)
+        } else if monitoringMode == .recover {
+            if automaticLoginEnabled { pauseAutomaticRecovery() }
+        } else if monitoringMode == .manual {
+            setMonitoringMode(.observe)
         }
-        pendingRecoverySubmission = false
-        policy.resumeAuthentication()
-        authenticationSummary = SharedCopy.t("event.resumed")
+    }
+
+    /// A single entry can be suspended while automatic selection still has a usable route.
+    var recoveryHold: AuthenticationHold? {
+        guard monitoringMode == .recover, hasSavedCredentials else { return nil }
+        if let hold = policy.holds.pause(for: area, generation: savedGeneration, epoch: networkEpoch) { return hold }
+        guard area == .automatic else { return nil }
+        return policy.holds.blocking(.teaching, generation: savedGeneration, epoch: networkEpoch)
+            ?? policy.holds.blocking(.dormitory, generation: savedGeneration, epoch: networkEpoch)
+    }
+
+    struct RecoveryConfirmation: Equatable {
+        fileprivate let network: UInt
+        fileprivate let action, configuration, credentials, memory, revision: UInt64
+        fileprivate let target: AuthenticationHold
+        let repairsJournal: Bool
+    }
+
+    var needsLoginAfterRepair: Bool { policy.holds.holds.contains(.afterRepair) }
+    var repairLoginAvailable: Bool {
+        needsLoginAfterRepair && !pendingRecoverySubmission && cooldownRemaining == nil &&
+            !memoryAmbiguous && (!requiresPhysicalBinding || authenticationRoute != nil) &&
+            policy.holds.holds.allSatisfy { $0 == .afterRepair || $0.reason == .userPaused }
+    }
+
+    // A public site may be reachable through another path. Only a bound
+    // login redirect on a fixed endpoint can justify a partial retry.
+    func hasBoundLoginPrompt(_ report: ConnectivityReport, target: CampusArea? = nil) -> Bool {
+        guard requiresPhysicalBinding, authenticationRoute != nil else { return false }
+        let choice = target ?? area
+        return [report.appleResult, report.microsoftResult].contains { probe in
+            guard probe.authenticationRequired, let hint = probe.campusAreaHint else { return false }
+            return choice == .automatic || hint.rawValue == choice.rawValue
+        }
+    }
+
+    var canRepairRecoveryJournal: Bool {
+        recoveryJournalBlocked && damagedRecoveryContents != nil && recoveryJournalURL != nil &&
+            !pendingRecoverySubmission && policy.holds.holds == [AuthenticationHold(reason: .security, origin: .global)]
+    }
+
+    var recoveryConfirmation: RecoveryConfirmation? {
+        guard permitsLocalUIChanges, automaticLoginEnabled, !busy, !sleeping, !recoveryWritePending,
+              !needsLoginAfterRepair, !recoveryJournalBlocked || canRepairRecoveryJournal,
+              !networkDecisionPending, let target = recoveryHold, !target.needsCredentialChange else { return nil }
+        return RecoveryConfirmation(network: networkRevision, action: manualActionRevision,
+            configuration: configurationRevision, credentials: savedGeneration, memory: memoryGeneration,
+            revision: holdRevision, target: target, repairsJournal: recoveryJournalBlocked)
+    }
+
+    func resumeAutomaticRecovery(confirmation: RecoveryConfirmation? = nil) {
+        guard permitsLocalUIChanges, !busy, !sleeping, monitoringMode == .recover,
+              automaticCredentials != nil, !needsLoginAfterRepair, let target = recoveryHold, !target.needsCredentialChange else { return }
+        if let confirmation, confirmation != recoveryConfirmation { return }
+        if recoveryJournalBlocked {
+            guard confirmation?.repairsJournal == true, let url = recoveryJournalURL,
+                  let damaged = damagedRecoveryContents else { return }
+            // Keep the check schedule and the original pause until we have
+            // backed up the original and installed a valid checkpoint.
+            // A broken record cannot prove when the last submission happened.
+            let replacement = RecoveryJournal(generation: savedGeneration, holds: [.afterRepair],
+                notBefore: now().addingTimeInterval(90), pendingSubmission: false)
+            do {
+                try replacement.write(url, backingUp: damaged)
+            } catch {
+                manualActionRevision &+= 1
+                errorMessage = SharedCopy.t("workspace.panel.journalRepairFailed")
+                return
+            }
+            policy.restoreRecovery(replacement)
+            recoveryJournalBlocked = false
+            damagedRecoveryContents = nil
+            lastRecoveryJournal = replacement
+            failingStores.remove(.recovery)
+            recordAlerts.removeValue(forKey: .recovery)
+        }
+        cancelOperations()
+        if target.reason == .uncertain { pendingRecoverySubmission = false }
+        policy.resumeAuthentication(releasing: target)
+        authenticationSummary = SharedCopy.t(needsLoginAfterRepair ? "workspace.panel.journalNext" : "event.resumed")
         refreshRecovery()
         startLoop()
     }
-    /// Explicit user pause of automatic login (checks continue). Resume clears every hold.
+    /// Explicit user pause of automatic login. Connectivity checks continue.
     func pauseAutomaticRecovery() {
         guard !isMaintaining else { return }
         guard monitoringMode == .recover else { return }
         if policy.active?.kind == .automatic { cancelOperations() }
+        loginResumeDeadline = nil
+        verifiedSession = nil
         policy.pauseByUser()
         clearPriorityRecovery()
         record(SharedCopy.t("event.paused"))
         refreshRecovery()
         startLoop()
     }
-    /// Automatic submission is currently paused for the configured area (AUTO-RECOVERY-01).
-    var pausedForAutomatic: Bool {
-        guard monitoringMode == .recover, automaticCredentials != nil else { return false }
-        let generation = savedGeneration
-        if policy.holds.globalHold(generation: generation, epoch: networkEpoch) != nil { return true }
-        if area == .automatic {
-            return policy.holds.blocking(.teaching, generation: generation, epoch: networkEpoch) != nil
-                && policy.holds.blocking(.dormitory, generation: generation, epoch: networkEpoch) != nil
-        }
-        return policy.holds.blocking(area, generation: generation, epoch: networkEpoch) != nil
+    var automaticPause: AuthenticationHold? {
+        guard monitoringMode == .recover, hasSavedCredentials else { return nil }
+        return policy.holds.pause(for: area, generation: savedGeneration, epoch: networkEpoch) ?? storageHold
     }
+    var pausedForAutomatic: Bool { automaticPause != nil }
     var strongestHoldMessage: String {
-        policy.holds.strongest.map { ConnectionPolicy.AuthenticationBlock($0.reason).message } ?? SharedCopy.t("status.paused.detail")
+        if recoveryWritePending { return recoveryWriteMessage }
+        if automaticPause == .afterRepair { return SharedCopy.t("workspace.panel.journalNext") }
+        return automaticPause.map { ConnectionPolicy.AuthenticationBlock($0.reason).message } ?? SharedCopy.t("status.paused.detail")
     }
+    /// Display and diagnostic exports use the same distinction between a
+    /// remembered network, one-session trust and fresh campus evidence.
+    var automaticRecoveryState: AutomaticRecoveryState {
+        guard monitoringMode == .recover else { return .off }
+        guard hasSavedCredentials else { return .needsAccount }
+        if pausedForAutomatic { return .paused }
+        if requiresNetworkConfirmation { return .needsTrust }
+        if let routing = currentCampusRouting {
+            switch routing {
+            case .needsSelection, .conflictingHints, .unconfirmed:
+                if !isOnline || lastInternetCheck?.base.allPassed != true { return .awaitingProof }
+            case .selected: break
+            }
+        }
+        if !currentNetworkAuthorized && needsDormitoryRecoveryEligibility {
+            switch memoryVerdictNow {
+            case .authorized: break
+            case .awaitingProof:
+                // An online remembered network needs no user action. Fresh proof is still
+                // required by CampusPlan if a later outage actually needs a login.
+                if isOnline && lastDiscovery == nil { break }
+                return .awaitingProof
+            case .notRemembered, .conflict: return .needsTrust
+            }
+        }
+        if !isOnline && cooldownRemaining != nil { return .coolingDown }
+        if area == .automatic && policy.holds.holds.contains(where: {
+            $0.area != nil && ($0.applies(to: .teaching, generation: savedGeneration, epoch: networkEpoch)
+                || $0.applies(to: .dormitory, generation: savedGeneration, epoch: networkEpoch))
+        }) { return .limited }
+        return .ready
+    }
+
     private var authenticationScope: PhysicalAuthenticationScope? {
         guard requiresPhysicalBinding, let route = authenticationRoute, let descriptor = route.descriptor,
               descriptor.isReliable else { return nil }
@@ -2401,21 +2784,39 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         return savedGeneration
     }
 
+    func stopPanelCheck() {
+        guard !isMaintaining else { return }
+        if busy { cancelCurrentOperation() }
+        else if systemConnectivityChecking { invalidateSystemConnectivity() }
+    }
     func cancelCurrentOperation() {
         guard !isMaintaining else { return }
-        let cancellingSnapshot = manualSnapshotID != nil
-        let snapshotDeadline = manualResumeDeadline
+        if manualSnapshot?.intent.pausesMonitoring == false {
+            // Session trust may overlap a probe. Cancelling the decision must not
+            // cancel somebody else's transport operation or change its schedule.
+            cancelPendingManualNetworkRead()
+            return
+        }
+        if case .connection(_, _, .panelOpen) = manualSnapshot?.intent {
+            cancelPendingManualNetworkRead()
+            return
+        }
+        let interruptedPanel = panelProbe.flatMap { policy.owns($0.owner) ? $0 : nil }
+        let cancellingSnapshot = manualSnapshot != nil
+        let snapshotDeadline = manualSnapshot?.resumeDeadline
         // Cancel this round only; automatic monitoring may resume after a quiet interval.
         let serviceCheckSchedule = campusServiceOnlyVerification ? campusServiceOnlySchedule : nil
         if isVerifyingMemory {
             setVerificationFeedback(campusServiceOnlyVerification ? "campus.verify.cancelled" : "memory.verification.cancelled")
         }
-        cancelOperations()
+        cancelOperations(stoppingPanel: interruptedPanel?.owner)
         status = isOnline ? SharedCopy.t("diagnosis.online.title") : SharedCopy.t("status.cancelled.headline")
         engineStatus = isOnline ? "online" : "cancelled"
         detail = SharedCopy.t("status.cancelled.detail")
         authenticationSummary = SharedCopy.t("status.cancelled.detail")
-        if cancellingSnapshot {
+        if let interruptedPanel, interruptedPanel.schedule.wasRunning {
+            resumeAfterManualSnapshot(interruptedPanel.schedule.deadline)
+        } else if cancellingSnapshot {
             let quietDeadline = monotonicNow() + 30
             resumeAfterManualSnapshot(max(snapshotDeadline ?? quietDeadline, quietDeadline))
         }
@@ -2429,9 +2830,9 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     func setMonitoringMode(_ mode: MonitoringMode) {
         guard !isMaintaining else { return }
         guard monitoringMode != mode else { return }
+        verifiedSession = nil
         diagnosticCancellation &+= 1
-        manualActionRevision &+= 1
-        invalidateManualSnapshot()
+        invalidateNetworkReads()
         if mode != .recover, !isVerifyingMemory, verificationFeedback?.key == "campus.verify.checking" {
             // This online confirmation belongs to recovery monitoring, even if
             // its public probe was started by the manual check button.
@@ -2440,8 +2841,8 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         if mode != .recover { clearPriorityRecovery() }
         sessionAuditDeadline = nil
         partialRecovery.resetConfirmation()
+        loginResumeDeadline = nil
         monitoringMode = mode
-        autoReconnect = mode == .recover
         policy.automaticEnabled = mode != .manual
         defaults?.set(mode.rawValue, forKey: "monitoringMode")
         defaults?.set(autoReconnect, forKey: "autoReconnect")
@@ -2452,7 +2853,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
             stopLoop()
             policy.cancel(.automatic)
             currentNetworkAuthorized = policy.currentNetworkAuthorized
-            busy = policy.active != nil
+            operationBusy = policy.active != nil
         }
         if mode == .manual && !isOnline {
             status = SharedCopy.t("status.idle.headline"); detail = SharedCopy.t("mode.manual.detail")
@@ -2493,7 +2894,18 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         guard !isMaintaining else { return }
         if !active { invalidateManualSnapshot(resumeMonitoring: true) }
         #if os(macOS)
-        if active { refreshNetworkEnvironment() }
+        // Launch, reopen and app activation often arrive in the same run-loop turn.
+        // Only presentation may skip a duplicate read. Never reuse this for login.
+        if active, backgroundRead == nil, manualSnapshot == nil, !activationRefreshQueued,
+           !isolated || backgroundNetworkReader != nil,
+           lastEnvironmentRead.map({ monotonicNow() - $0 >= 1 }) ?? true {
+            activationRefreshQueued = true
+            _ = trackedBackgroundTask { [weak self] in
+                guard let self else { return }
+                defer { self.activationRefreshQueued = false }
+                await self.refreshNetworkEnvironmentInBackground()
+            }
+        }
         #endif
         #if os(iOS)
         guard policy.foreground != active else { return }
@@ -2512,7 +2924,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         let interruptedMemoryVerification = isVerifyingMemory
         let interruptedServiceOnly = campusServiceOnlyVerification
         sleeping = value
-        _ = diagnosticFreshness.invalidate()
+        _ = diagnosticFreshness.invalidate(discardPendingPath: true)
         partialRecovery.resetConfirmation()
         updateWiFiRecoveryContext()
         invalidateTransport()
@@ -2529,6 +2941,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         policy.resetForPathChange()
         revokeAuthorization(reason: SharedCopy.t("guard.afterSleep"))
         currentIdentity = nil
+        currentDescriptors = []
         lastLinkActive = false
         policy.available = false // A pre-sleep snapshot cannot authorize the post-wake network.
         isOnline = false
@@ -2538,17 +2951,32 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         detail = value ? SharedCopy.t("status.sleeping.detail") : SharedCopy.t("status.waking.detail")
         probeSummary = SharedCopy.t("internet.pending.title")
         authenticationSummary = SharedCopy.t("guard.afterSleep")
-        if !value, !isolated, let path = monitor?.currentPath {
-            let token = diagnosticFreshness.invalidate()
-            let observation = PathObservation.capture(path)
-            applyDiagnosticObservation(token: token) { receive(observation) }
+        if !value, !isolated || backgroundNetworkReader != nil {
+            // Treat a wake as a fresh path read. Neither a late pre-sleep read nor
+            // an older wake may re-establish a connection seen before suspension.
+            backgroundRead = nil
             authorizationReason = SharedCopy.t("guard.afterWake")
+            let revision = networkRevision
+            _ = trackedBackgroundTask { [weak self] in
+                guard let self, self.networkRevision == revision else { return }
+                await self.refreshNetworkEnvironmentInBackground()
+            }
         }
         refreshAuthorization()
         refreshRecovery()
     }
+    private func setNextCheck(in seconds: Int?) {
+        nextCheckDeadline = seconds.map { monotonicNow() + TimeInterval($0) }
+        let display = seconds.map { now().addingTimeInterval(TimeInterval($0)) }
+        if display != nextCheckAt { nextCheckAt = display }
+    }
+    private func remainingMonitoringDelay(_ deadline: TimeInterval?, fallback: @autoclosure () -> Int) -> Int {
+        guard let deadline else { return fallback() }
+        let remaining = deadline - monotonicNow()
+        return remaining.isFinite ? Int(min(86_400, max(0, ceil(remaining)))) : fallback()
+    }
     private func stopLoop() {
-        loop?.cancel(); loop = nil; loopID = nil; nextCheckAt = nil
+        loop?.cancel(); loop = nil; loopID = nil; setNextCheck(in: nil)
     }
     /// Unexpected waiter errors cannot silently disable monitoring or advance its deadline.
     /// Cancellation always stops. The fallback is the native cancellable waiter in production.
@@ -2564,29 +2992,39 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
             do { try await fallback(remaining); return !Task.isCancelled } catch { return false }
         }
     }
-    private func startLoop(initialDelay: Int = 2) {
+    private func monitoringDelay(_ proposed: Int) -> Int {
+        guard let deadline = loginResumeDeadline else { return proposed }
+        loginResumeDeadline = nil
+        guard automaticLoginEnabled, !pausedForAutomatic else { return proposed }
+        return min(proposed, remainingMonitoringDelay(deadline, fallback: 2))
+    }
+    private func startLoop(initialDelay proposed: Int = 2) {
         guard !isMaintaining else { return }
-        guard !credentialsDeletionInProgress, manualSnapshotID == nil, automaticLoopAllowed, policy.canRunAutomatic, !sleeping, loop == nil else { return }
+        guard !credentialsDeletionInProgress, manualSnapshot == nil, automaticLoopAllowed, policy.canRunAutomatic, !sleeping, loop == nil else { return }
         let id = UUID()
         loopID = id
-        nextCheckAt = now().addingTimeInterval(TimeInterval(initialDelay))
+        let initialDelay = monitoringDelay(proposed)
+        setNextCheck(in: initialDelay)
         let sleepLoop = loopSleep
         let fallback = loopFallbackSleep
         let clock = monotonicNow
         loop = trackedBackgroundTask { [weak self] in
             defer {
                 if let self, self.loopID == id {
-                    self.loop = nil; self.loopID = nil; self.nextCheckAt = nil
+                    self.loop = nil; self.loopID = nil; self.setNextCheck(in: nil)
                 }
             }
             guard await Self.waitMonitoringDelay(initialDelay, sleep: sleepLoop, fallback: fallback, clock: clock) else { return }
             while !Task.isCancelled {
                 guard let self, self.loopID == id, self.policy.canRunAutomatic, !self.sleeping else { return }
-                self.nextCheckAt = nil
+                self.setNextCheck(in: nil)
                 await self.runAutomaticCycle()
                 guard !Task.isCancelled, self.loopID == id else { return }
-                let delay = self.recommendedCheckDelay
-                self.nextCheckAt = self.now().addingTimeInterval(TimeInterval(delay))
+                // Zero is reserved for the first wake on a new attachment. A
+                // failed/contended metadata read must yield, even if the state
+                // still says idle and no network probe could be admitted.
+                let delay = max(1, self.monitoringDelay(self.recommendedCheckDelay))
+                self.setNextCheck(in: delay)
                 self.refreshRecovery()
                 guard await Self.waitMonitoringDelay(delay, sleep: sleepLoop, fallback: fallback, clock: clock) else { return }
             }
@@ -2595,22 +3033,35 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     /// Also used by the offline integration harness with a fake transport.
     func runAutomaticCycle() async {
         guard !isMaintaining else { return }
-        guard !credentialsDeletionInProgress, manualSnapshotID == nil else { return }
-        await refreshNetworkEnvironmentInBackground()
-        guard !Task.isCancelled, manualSnapshotID == nil, let operation = policy.begin(.automatic), !sleeping else { return }
+        guard !credentialsDeletionInProgress, manualSnapshot == nil else { return }
+        guard await refreshNetworkEnvironmentInBackground(automatic: true),
+              !isMaintaining, !credentialsDeletionInProgress, !Task.isCancelled,
+              manualSnapshot == nil, !sleeping, let operation = policy.begin(.automatic) else { return }
         if !systemConnectivityChecking { refreshSystemConnectivity() }
-        busy = true
+        operationBusy = true
         await perform(operation, mayAuthenticate: !sessionReadOnly && monitoringMode == .recover)
     }
     /// A cancelled request may already have reached the server. Keep RAM and the recovery
     /// journal equally conservative until a verified connection or explicit resume settles it.
     private func preservePendingSubmission() {
-        if pendingRecoverySubmission { policy.suspendAuthentication(.uncertain) }
+        if pendingRecoverySubmission {
+            if let operation = credentialOperation, policy.owns(operation) {
+                lastLoginObservation = .finished(now(), .uncertain)
+            }
+            policy.suspendAuthentication(.uncertain)
+        }
     }
-    private func cancelOperations() {
+    private func cancelOperations(stoppingPanel owner: ConnectionPolicy.Operation? = nil) {
+        // Only an explicitly stopped, passive panel check can keep the underlying
+        // monitor's evidence. Network changes and manual logins use full cancellation.
+        let passive = owner != nil && panelProbe?.owner == owner && policy.active == owner
+        panelProbe = nil
+        if !passive {
+            loginResumeDeadline = nil
+            verifiedSession?.firstLoss = nil
+        }
         diagnosticCancellation &+= 1
-        manualActionRevision &+= 1
-        invalidateManualSnapshot()
+        invalidateNetworkReads()
         resetCampusDirectFailures()
         activeInternetCheck = nil
         invalidateSystemConnectivity()
@@ -2621,135 +3072,194 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         }
         campusServiceOnlyVerification = false
         campusServiceOnlySchedule = nil
-        preservePendingSubmission()
-        clearPriorityRecovery()
-        partialRecovery.resetConfirmation()
+        if !passive {
+            preservePendingSubmission()
+            clearPriorityRecovery()
+            partialRecovery.resetConfirmation()
+        }
         partialRecoveryInProgress = false
         stopLoop()
         manual?.cancel(); manual = nil
         isVerifyingMemory = false
-        policy.cancel()
+        if passive, let owner { policy.finish(owner) }
+        else { policy.cancel() }
         probeOwner = nil
         refreshAuthorization()
-        busy = false
+        operationBusy = false
         offerForcedLogin = false
         if engineStatus == "discovering" { engineStatus = "idle" }
+    }
+    /// A different action or configuration supersedes both pending local reads
+    /// and any login confirmation captured against the old context.
+    private func invalidateNetworkReads(resumeMonitoring: Bool = false) {
+        networkReadRevision &+= 1
+        manualActionRevision &+= 1
+        invalidateManualSnapshot(resumeMonitoring: resumeMonitoring)
     }
     /// Cancel only the acquisition owner. A new click never queues another login,
     /// and a cancelled/failed acquisition cannot bring monitoring's deadline forward.
     private func invalidateManualSnapshot(resumeMonitoring: Bool = false) {
-        guard manualSnapshotID != nil else { return }
-        let deadline = manualResumeDeadline
-        manualSnapshotGeneration &+= 1
-        manualSnapshotID = nil
+        guard let pending = manualSnapshot else { return }
+        manualSnapshot = nil
         manualSnapshotTask?.cancel(); manualSnapshotTask = nil
-        manualResumeDeadline = nil
-        if policy.active == nil { busy = false }
-        if resumeMonitoring { resumeAfterManualSnapshot(deadline) }
+        if resumeMonitoring && pending.intent.pausesMonitoring { resumeAfterManualSnapshot(pending.resumeDeadline) }
     }
     private func resumeAfterManualSnapshot(_ deadline: TimeInterval?) {
-        let remaining = deadline.map { max(0, $0 - monotonicNow()) } ?? TimeInterval(recommendedCheckDelay)
-        startLoop(initialDelay: Int(min(86_400, ceil(remaining))))
+        startLoop(initialDelay: remainingMonitoringDelay(deadline, fallback: max(1, recommendedCheckDelay)))
     }
-    /// Closing a window cancels an unfinished manual read, while normal background
-    /// monitoring and an already admitted credential operation keep their lifecycle.
+    /// Closing dismisses even an unconsumed confirmation, but it must not revoke
+    /// a background read or an already admitted credential operation.
     func cancelPendingManualNetworkRead() {
         manualActionRevision &+= 1
         invalidateManualSnapshot(resumeMonitoring: true)
     }
 
-    private func startManual(mayAuthenticate: Bool, confirmation: ForcedLoginConfirmation? = nil) {
-        guard !isMaintaining, !credentialsDeletionInProgress, manualSnapshotID == nil,
-              policy.foreground, !sleeping else { return }
+    private var canInterruptAutomaticProbe: Bool {
+        policy.active?.kind == .automatic && probeOwner == policy.active
+    }
+
+    var canStartManualCheck: Bool {
+        !isMaintaining && !credentialsDeletionInProgress && manualSnapshot == nil
+            && policy.foreground && !sleeping && (policy.active == nil || canInterruptAutomaticProbe)
+    }
+
+    private func startManual(mayAuthenticate: Bool, confirmation: ForcedLoginConfirmation? = nil, purpose: CheckPurpose = .regular) {
+        guard canStartManualCheck else { return }
         if let confirmation, !forcedLoginContextMatches(confirmation) { return }
-        if let active = policy.active, active.kind == .automatic, probeOwner == active {
+        if canInterruptAutomaticProbe {
             // Give explicit user actions priority over a credential-free automatic probe.
             // A portal discovery, login or post-login verification is never preempted here.
-            if policy.active?.kind == .automatic { preservePendingSubmission() }
+            preservePendingSubmission()
             stopLoop()
             policy.cancel(.automatic)
             probeOwner = nil
-            busy = false
+            operationBusy = false
         }
         guard policy.active == nil else { return }
-        // Isolated fixtures without a reader already supply an explicit observation.
-        // Production always captures on a worker before admitting the manual operation.
+        readBeforeManualAction(.connection(mayAuthenticate: mayAuthenticate, confirmation: confirmation, purpose: purpose))
+    }
+
+    /// A normal connection check may adopt the newly selected primary. Trust and
+    /// memory actions belong to precisely the attachment visible at click time.
+    private func readBeforeManualAction(_ intent: ManualIntent) {
+        let schedule = CampusVerificationSchedule(wasRunning: loop != nil, deadline: nextCheckDeadline)
         if isolated && manualNetworkReader == nil {
-            admitManual(mayAuthenticate: mayAuthenticate, confirmation: confirmation)
+            admitManualAction(intent, schedule: schedule)
             return
         }
-        let id = UUID()
-        manualSnapshotGeneration &+= 1
-        let generation = manualSnapshotGeneration
+        let pending = ManualSnapshot(intent: intent, resumeDeadline: schedule.deadline)
+        networkReadRevision &+= 1
         let configuration = configurationRevision
-        manualResumeDeadline = nextCheckAt.map { monotonicNow() + max(0, $0.timeIntervalSince(now())) }
-        manualSnapshotID = id
+        let context = currentCampusServiceContext
         let diagnosticToken = diagnosticFreshness.invalidate()
-        stopLoop()
-        busy = true
+        if manualNetworkReadError != nil { manualNetworkReadError = nil }
+        manualSnapshot = pending
+        if intent.pausesMonitoring { stopLoop() }
         manualSnapshotTask = trackedBackgroundTask { [weak self] in
             guard let self else { return }
-            do {
-                let observation: PathObservation
-                if let reader = self.manualNetworkReader { observation = try await reader() }
-                else if let path = self.monitor?.currentPath {
-                    observation = await Task.detached(priority: .userInitiated) { PathObservation.capture(path) }.value
-                } else { throw CocoaError(.fileReadUnknown) }
-                guard !Task.isCancelled, self.manualSnapshotID == id,
-                      self.manualSnapshotGeneration == generation, !self.isMaintaining, !self.sleeping,
-                      self.configurationRevision == configuration, self.policy.active == nil else { return }
-                let deadline = self.manualResumeDeadline
-                // Release the acquisition owner before applying its own observation;
-                // a real route change still invalidates every old operation and proof.
-                self.manualSnapshotID = nil; self.manualSnapshotTask = nil; self.manualResumeDeadline = nil
-                self.busy = false
-                self.manualNetworkReadError = nil
-                if let confirmation, !self.forcedLoginContextMatches(confirmation) {
-                    self.resumeAfterManualSnapshot(deadline); return
-                }
-                self.applyDiagnosticObservation(token: diagnosticToken) { self.applyEnvironmentObservation(observation) }
-                guard !Task.isCancelled, self.configurationRevision == configuration,
-                      !self.isMaintaining, !self.sleeping, self.policy.active == nil,
-                      confirmation.map(self.forcedLoginContextMatches) ?? true else {
-                    self.resumeAfterManualSnapshot(deadline); return
-                }
-                self.admitManual(mayAuthenticate: mayAuthenticate, confirmation: confirmation)
-                if self.policy.active == nil { self.resumeAfterManualSnapshot(deadline) }
-            } catch {
-                guard self.manualSnapshotID == id, self.manualSnapshotGeneration == generation else { return }
-                let deadline = self.manualResumeDeadline
-                self.manualSnapshotID = nil; self.manualSnapshotTask = nil; self.manualResumeDeadline = nil
-                self.busy = self.policy.active != nil
-                if !Task.isCancelled, !self.isMaintaining, !self.sleeping {
-                    self.manualNetworkReadError = SharedCopy.t("env.refreshFailed")
-                    self.resumeAfterManualSnapshot(deadline)
+            let observation = try? await self.readLocalPath(using: self.manualNetworkReader, priority: .userInitiated)
+            guard self.manualSnapshot?.id == pending.id else { return }
+            // Release ownership before applying our own observation. A path change
+            // still invalidates old proofs and cancels transport normally.
+            self.manualSnapshot = nil
+            self.manualSnapshotTask = nil
+            defer {
+                if self.networkRevision == context.revision && intent.pausesMonitoring
+                    && self.policy.active == nil && (schedule.wasRunning || intent.isConnection) {
+                    self.resumeAfterManualSnapshot(pending.resumeDeadline)
                 }
             }
+            guard !Task.isCancelled, !self.isMaintaining, !self.sleeping,
+                  self.configurationRevision == configuration, !self.credentialsDeletionInProgress else { return }
+            guard let observation else {
+                self.manualNetworkReadError = SharedCopy.t("env.refreshFailed")
+                return
+            }
+            guard self.diagnosticFreshness.isLatest(diagnosticToken) else {
+                self.manualNetworkReadError = SharedCopy.t("env.refreshChanged")
+                return
+            }
+            if case .connection(_, let confirmation?, _) = intent, !self.forcedLoginContextMatches(confirmation) { return }
+            self.applyDiagnosticObservation(token: diagnosticToken) { self.applyEnvironmentObservation(observation) }
+            guard !Task.isCancelled, self.configurationRevision == configuration,
+                  !self.isMaintaining, !self.sleeping, !self.credentialsDeletionInProgress else { return }
+            if !self.diagnosticFreshness.isLatest(diagnosticToken)
+                || (!intent.isConnection && self.currentCampusServiceContext != context) {
+                self.manualNetworkReadError = SharedCopy.t("guard.networkChanged")
+                return
+            }
+            // The new path owns its own wake. A passive panel refresh must
+            // neither replace it with a manual probe nor restore the old timer.
+            if case .connection(_, _, .panelOpen) = intent,
+               self.networkRevision != context.revision, self.loop != nil { return }
+            self.admitManualAction(intent, schedule: schedule)
         }
     }
-    private func admitManual(mayAuthenticate: Bool, confirmation: ForcedLoginConfirmation?) {
+
+    private func readLocalPath(using reader: (@Sendable () async throws -> PathObservation)?,
+                               priority: TaskPriority) async throws -> PathObservation {
+        if let reader { return try await reader() }
+        guard !isolated, let path = monitor?.currentPath else { throw CocoaError(.fileReadUnknown) }
+        return await Task.detached(priority: priority) { PathObservation.capture(path) }.value
+    }
+
+    private func admitManualAction(_ intent: ManualIntent, schedule: CampusVerificationSchedule) {
+        switch intent {
+        case let .connection(mayAuthenticate, confirmation, purpose):
+            admitManual(mayAuthenticate: mayAuthenticate, confirmation: confirmation, purpose: purpose, schedule: schedule)
+        case let .verify(remember):
+            admitCampusVerification(remember: remember, previousSchedule: schedule)
+        case .trust:
+            grantSessionTrust()
+        }
+    }
+
+    private func admitManual(mayAuthenticate: Bool, confirmation: ForcedLoginConfirmation?,
+                             purpose: CheckPurpose, schedule: CampusVerificationSchedule) {
         guard !isMaintaining, !credentialsDeletionInProgress, !sleeping, policy.foreground,
               policy.active == nil, confirmation.map(forcedLoginContextMatches) ?? true else { return }
-        refreshSystemConnectivity()
+        // Only charge the throttle once the local snapshot has been accepted.
+        // A dismissed or superseded snapshot never started a connectivity check.
+        if purpose == .panelOpen, policy.available || (systemPathAvailable && systemConnectivityProbe != nil) {
+            lastPanelCheck = (networkRevision, monotonicNow())
+        }
+        refreshSystemConnectivity(mode: purpose == .completeOnce ? .complete : probeMode)
         guard policy.available else {
             status = SharedCopy.t("env.access.none"); detail = SharedCopy.t("status.noNetwork.detail"); return
         }
-        partialRecovery.resetConfirmation()
+        if purpose != .panelOpen { partialRecovery.resetConfirmation() }
         stopLoop()
         if mayAuthenticate { invalidateTransport() }
         guard let operation = policy.begin(.manual) else { return }
-        busy = true
+        if purpose == .panelOpen { panelProbe = (operation, schedule) }
+        operationBusy = true
         offerForcedLogin = false
         manual = trackedBackgroundTask { [weak self] in
             guard let self else { return }
-            await self.perform(operation, mayAuthenticate: mayAuthenticate, force: confirmation != nil)
-            if self.policy.active == nil { self.startLoop(initialDelay: self.recommendedCheckDelay) }
+            let previousResult = self.connectivityResultRevision
+            await self.perform(operation, mayAuthenticate: mayAuthenticate, force: confirmation?.force == true,
+                               completeOnce: purpose == .completeOnce)
+            guard self.policy.active == nil, !Task.isCancelled else { return }
+            // Wake the monitor without counting a manual result as an automatic failure.
+            if !mayAuthenticate, previousResult != self.connectivityResultRevision,
+               self.policy.failures <= 1, self.canPromptlyRecheck {
+                self.startLoop(initialDelay: min(1, self.remainingMonitoringDelay(schedule.deadline, fallback: 1)))
+            } else if purpose == .panelOpen && schedule.wasRunning {
+                self.resumeAfterManualSnapshot(schedule.deadline)
+            } else {
+                self.startLoop(initialDelay: self.recommendedCheckDelay)
+            }
         }
     }
     private func perform(_ operation: ConnectionPolicy.Operation, mayAuthenticate requestedAuthentication: Bool,
-                         force: Bool = false) async {
+                         force: Bool = false, completeOnce: Bool = false) async {
         let supplementalCheck = operation.kind == .automatic && recoveryFullCheckPending && probeMode == .complete
-        let mayAuthenticate = requestedAuthentication && !supplementalCheck
+        // Reuse the existing check cadence. Retrying a checkpoint never resends a login.
+        if recoveryWritePending { refreshRecovery() }
+        // A check begun during the user's pause stays observation-only if
+        // login is enabled while the request is in flight.
+        let pausedCheck = operation.kind == .automatic && monitoringMode == .recover && !automaticLoginEnabled
+        let mayAuthenticate = requestedAuthentication && !pausedCheck && !supplementalCheck && !recoveryWritePending
         // Immutable operation inputs; configuration edits invalidate the operation owner.
         let automaticAreaChoice = area == .automatic
         let authenticationArea = area
@@ -2762,7 +3272,8 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
             && requiresPhysicalBinding && authenticationRoute != nil && automaticCredentials != nil
             && (networkRemembered || policy.currentNetworkAuthorized) && !pausedForAutomatic
         let sessionAudit = quickRecovery && sessionAuditDeadline.map { monotonicNow() >= $0 } == true
-        let selectedProbeMode: ConnectivityProbeMode = awaitingSubmissionProof || sessionAudit
+        let repairLogin = operation.kind == .manual && mayAuthenticate && needsLoginAfterRepair
+        let selectedProbeMode: ConnectivityProbeMode = completeOnce || awaitingSubmissionProof || sessionAudit || repairLogin
             ? .complete : (prioritizedRound ? .quick : probeMode)
         let selectedWebsites = customWebsiteTargets
         let selectedWebsiteStrategy = customWebsiteStrategy
@@ -2777,9 +3288,10 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         var diagnosticAttemptFinished = false
         var diagnosticBindingFailed = false
         defer {
+            if panelProbe?.owner == operation { panelProbe = nil }
             if probeOwner == operation { probeOwner = nil }
             if credentialOperation == operation { credentialOperation = nil }
-            if policy.owns(operation), !Task.isCancelled, failedRound, operation.kind == .automatic { policy.failed() }
+            if policy.owns(operation), !Task.isCancelled, failedRound, operation.kind == .automatic, !pausedCheck { policy.failed() }
             if policy.owns(operation), !Task.isCancelled {
                 let failed = diagnosticLatestReport.map { $0.verdict == .unavailable || $0.verdict == .partial } ?? false
                 let verificationFailed = diagnosticDiscoveryRevision != diagnosticRound.discoveryRevision
@@ -2790,7 +3302,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
             }
             if policy.finish(operation) {
                 partialRecoveryInProgress = false
-                busy = false
+                operationBusy = false
                 if operation.kind == .manual { manual = nil }
                 refreshRecovery()
             }
@@ -2808,6 +3320,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         let report = internet.base
         diagnosticLatestReport = internet
         acceptReport(report, internet: internet)
+        let earlyTarget = observeSessionLoss(internet, automatic: operation.kind == .automatic && mayAuthenticate)
         if selectedProbeMode == .complete { recoveryFullCheckPending = false }
         if report.online, rapidRecoveryDeadline != nil {
             rapidRecoveryDeadline = nil
@@ -2825,7 +3338,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         if operation.kind == .automatic {
             // Quick monitoring excludes optional websites. A periodic base-only
             // check must observe both endpoints, including the peer quick mode skips.
-            partialRecovery.observe(partial: partial,
+            partialRecovery.observe(partial: partial && !pausedCheck,
                 transportRecovered: internet.transportRecovered || (sessionAudit && internet.completeBasePassed))
         }
         if quickRecovery {
@@ -2838,6 +3351,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         let forced = force && operation.kind == .manual && mayAuthenticate
         let partialAutomatic = operation.kind == .automatic && partial && partialRecovery.shouldAttempt && mayAuthenticate
         let partialManual = operation.kind == .manual && partial && mayAuthenticate
+            && (!repairLogin || hasBoundLoginPrompt(report))
         if report.online {
             policy.observeProbe(online: true)
             setOnline()
@@ -2864,7 +3378,8 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
                 return
             }
         } else {
-            if operation.kind == .automatic { policy.observeProbe(online: false) }
+            if pausedCheck { policy.resetProbeHistory() }
+            else if operation.kind == .automatic { policy.observeProbe(online: false) }
             if isOnline { record(SharedCopy.t("event.offlineAfterOnline")) }
             isOnline = false
             engineStatus = "offline"
@@ -2887,6 +3402,10 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         }
         let generation = credentialGeneration(for: credentials)
         let manualRound = operation.kind == .manual
+        if needsLoginAfterRepair && manualRound {
+            guard repairLogin, !forced, !hasUnsavedCredentialChanges, generation == savedGeneration,
+                  repairLoginAvailable else { return }
+        }
         guard manualRound || admitAutomaticPhysicalRecovery() else { return }
         if !manualRound {
             if pausedForAutomatic {
@@ -2895,14 +3414,14 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
                 engineStatus = "paused"
                 return
             }
-            if cooldownRemaining != nil {
+            if cooldownRemaining != nil && earlyTarget == nil {
                 status = SharedCopy.t("status.coolingDown.headline"); detail = SharedCopy.t("status.coolingDown.detail")
                 authenticationSummary = SharedCopy.t("auto.coolingDown.detail")
                 engineStatus = "coolingDown"
                 return
             }
             guard partialAutomatic || policy.consecutiveProbeFailures >= 2 else {
-                let seconds = canPrioritizeRecovery ? 1 : 5
+                let seconds = canPrioritizeRecovery || canPromptlyRecheck ? 1 : 5
                 status = SharedCopy.t("status.confirming.headline"); detail = report.diagnosis.explanation + SharedCopy.f("status.confirming.seconds", ["seconds": String(seconds)])
                 authenticationSummary = SharedCopy.t("auto.ready.detail")
                 engineStatus = "confirming"
@@ -2912,7 +3431,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         partialRecoveryInProgress = partialAutomatic
         // AUTO-RECOVERY-01: both entry paths discover the campus first; a pinned manual area skips it.
         var discovery = CampusDiscovery(teaching: .confirmed, dormitory: .confirmed)
-        let discoveryChecked = !manualRound || authenticationArea == .automatic
+        let discoveryChecked = !manualRound || authenticationArea == .automatic || repairLogin
         if discoveryChecked {
             if verificationFeedback?.serviceOnly == true { setVerificationFeedback(nil) }
             authenticationSummary = SharedCopy.t("status.discovering.headline")
@@ -2951,18 +3470,21 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
                 campusServiceRetry = nil
             }
         case .unconfirmed:
+            lastLoginObservation = .notSubmitted(now())
             status = SharedCopy.t("status.awaitingProof.headline")
             detail = SharedCopy.t("auto.awaitingProof.detail")
             authenticationSummary = SharedCopy.t("guard.noSubmission")
             engineStatus = "unconfirmed"
             return
         case .conflictingHints:
+            lastLoginObservation = .notSubmitted(now())
             status = SharedCopy.t("status.unconfirmed.headline")
             detail = SharedCopy.t("campus.entry.conflicting")
             authenticationSummary = SharedCopy.t("guard.noSubmission")
             engineStatus = "unconfirmed"
             return
         case .needsSelection:
+            lastLoginObservation = .notSubmitted(now())
             status = SharedCopy.t("status.unconfirmed.headline")
             detail = SharedCopy.t("campus.entry.bothDetected")
             authenticationSummary = SharedCopy.t("campus.entry.bothDetected")
@@ -2976,6 +3498,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         case .submit(let area):
             target = area
         case .unconfirmed:
+            lastLoginObservation = .notSubmitted(now())
             status = manualRound ? SharedCopy.t("status.unconfirmed.headline") : SharedCopy.t("status.awaitingProof.headline")
             #if os(macOS)
             if tunnelActive {
@@ -3010,18 +3533,46 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         guard !Task.isCancelled, policy.owns(operation) else { return }
         // A forget / revoke while this round was in flight must not be overtaken by its stale plan.
         guard memoryGen == memoryGeneration else { return }
+        if repairLogin || earlyTarget != nil {
+            if repairLogin && !repairLoginAvailable { return }
+            guard generation == savedGeneration, !hasUnsavedCredentialChanges,
+                  repairLogin || (earlyTarget == target && eligibleSession?.target == target),
+                  discovery.confirmedCandidate(for: target) == target,
+                  !report.online || hasBoundLoginPrompt(report, target: target) else {
+                lastLoginObservation = .notSubmitted(now())
+                engineStatus = "unconfirmed"
+                status = SharedCopy.t("status.awaitingProof.headline")
+                detail = SharedCopy.t("auto.awaitingProof.detail")
+                authenticationSummary = SharedCopy.t("guard.noSubmission")
+                return
+            }
+        }
         // Expiry can occur without a generation change while discovery is awaiting
         // its replies. Recheck physical permission immediately before submission.
         guard manualRound || admitAutomaticPhysicalRecovery() else { return }
         status = SharedCopy.t("status.loggingIn.headline"); detail = SharedCopy.t("status.loggingIn.detail")
         engineStatus = "loggingIn"
+        // An early retry starts a full new deadline and cannot grant another retry.
+        let canVerifySession = policy.cooldownRemaining(now: now()) == nil && earlyTarget == nil
+            && !repairLogin && !forced && generation == savedGeneration && !hasMultipleNetworkAttachments
         let previousSubmissionCooldown = policy.cooldownState
         let previousSubmissionPending = pendingRecoverySubmission
         policy.authenticationAttemptStarted(now: now())
         pendingRecoverySubmission = true
-        guard persistRecoveryJournal(requireWrite: true) else { refreshRecovery(); return }
+        guard persistRecoveryJournal(requireWrite: true) else {
+            // Nothing was sent. Restore any older, genuinely outstanding submission.
+            pendingRecoverySubmission = previousSubmissionPending
+            policy.restoreCooldownState(previousSubmissionCooldown)
+            lastLoginObservation = .notSubmitted(now())
+            engineStatus = "idle"
+            status = SharedCopy.t("workspace.panel.storagePaused")
+            detail = recoveryWriteMessage
+            authenticationSummary = SharedCopy.t("guard.noSubmission")
+            return
+        }
         // Consume one recovery round, including an optional unsent-candidate fallback below.
         // An explicit manual retry remains available, but a persistent site fault never loops logins.
+        verifiedSession = nil
         partialRecovery.noteAttempt()
         credentialOperation = operation
         var attempt = await client.attemptLogin(credentials: credentials, area: target,
@@ -3032,7 +3583,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         // Same round, still before any credential left the device: the teaching candidate was
         // unreachable or refused a challenge and the dormitory portal is confirmed → try it once.
         if attempt.submissionNotStarted,
-           target == .teaching, authenticationArea == .automatic, allowUnsentFallback {
+           earlyTarget == nil, !repairLogin, target == .teaching, authenticationArea == .automatic, allowUnsentFallback {
             let again = await client.discoverCampus(area: .dormitory)
             guard !Task.isCancelled, policy.owns(operation) else { return }
             let againRemembered = memoryVerdict(level: dormitoryMemoryLevel, discovery: again, ambiguous: memoryAmbiguous) == .authorized
@@ -3060,10 +3611,18 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
             rapidRecoveryDeadline = nil
             recoveryFullCheckPending = attempt.outcome == .success && probeMode == .complete
         }
+        if attempt.submissionNotStarted || attempt.diagnostic.map({ $0.stage != .submission }) == true {
+            lastLoginObservation = .notSubmitted(now())
+        } else {
+            lastLoginObservation = .finished(now(), attempt.outcome == .cancelled ? .uncertain : attempt.outcome)
+        }
         lastAttemptOutcome = attempt.outcome
         switch attempt.outcome {
         case .success:
-            let released = policy.recordSuccess(area: target, generation: generation, epoch: networkEpoch)
+            // A different saved account cannot inherit the repaired account's approval.
+            let confirmedGeneration = repairLogin && generation != savedGeneration ? nil : generation
+            let released = policy.recordSuccess(area: target, generation: confirmedGeneration, epoch: networkEpoch)
+            let acceptedAt = monotonicNow()
             policy.authenticationAccepted(now: now(), clearBlock: false, scope: authenticationScope)
             touchMemory(area: target, authenticated: true)
             if manualRound, currentIdentity != nil, lastLinkActive {
@@ -3091,6 +3650,12 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
                     policy.observeProbe(online: true)
                     failedRound = false
                     setOnline()
+                    if canVerifySession, verificationReport.completeBasePassed, policy.cooldownState.verified,
+                       let scope = authenticationScope, generation == savedGeneration {
+                        verifiedSession = VerifiedSession(context: currentCampusServiceContext, scope: scope,
+                            target: target, generation: savedGeneration, configuration: configurationRevision,
+                            acceptedAt: acceptedAt)
+                    }
                     if (verificationReport.websitesDeferred && verificationReport.completeBasePassed) || verificationReport.verdict != .partial {
                         if verificationReport.websitesDeferred && probeMode == .complete { recoveryFullCheckPending = true }
                         return
@@ -3184,7 +3749,7 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         guard !isolated || recoveryJournalURL != nil else { return true }
         guard !recoveryJournalBlocked, let url = recoveryJournalURL else {
             policy.suspendAuthentication(.security)
-            errorMessage = SharedCopy.t("error.recoveryJournalUnavailable")
+            reportRecordFailure(.recovery, "error.recoveryJournalUnavailable")
             return false
         }
         let journal = RecoveryJournal(generation: savedGeneration, holds: policy.holds.holds,
@@ -3195,11 +3760,17 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         do {
             try journal.write(url)
             lastRecoveryJournal = journal
+            if failingStores.remove(.recovery) != nil { recordAlerts.removeValue(forKey: .recovery) }
+            if recoveryWritePending {
+                if actionError == recoveryWriteMessage { actionError = nil }
+                recoveryWriteErrorCode = nil
+            }
             return true
         } catch {
             lastRecoveryJournal = nil
-            policy.suspendAuthentication(.security)
-            errorMessage = SharedCopy.t("error.recoveryJournalWriteFailed")
+            let code = (error as NSError).code
+            if recoveryWriteErrorCode != code { recoveryWriteErrorCode = code }
+            if actionError == nil { actionError = recoveryWriteMessage }
             return false
         }
     }
@@ -3217,28 +3788,114 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     private func refreshRecovery() {
         guard !isMaintaining else { return }
         persistRecoveryJournal()
-        automaticRecoveryPaused = pausedForAutomatic
-        holds = policy.holds.holds
+        let current = effectiveHolds
+        if holds != current { holds = current }
         updateWiFiRecoveryContext()
-        if isPreview { recoverySummary = "离线演示，不会在后台检测"; return }
-        let next = nextCheckAt.map { " · 下次 " + $0.formatted(date: .omitted, time: .standard) } ?? ""
-        if sessionReadOnly { recoverySummary = "本次启动仅检测，不会登录" }
-        else if sleeping { recoverySummary = SharedCopy.t("status.sleeping.detail") }
-        else if monitoringMode == .observe { recoverySummary = SharedCopy.t("mode.observe.detail") + next }
-        else if !autoReconnect { recoverySummary = SharedCopy.t("mode.manual.detail") }
-        else if pausedForAutomatic { recoverySummary = strongestHoldMessage }
-        else if !policy.available { recoverySummary = SharedCopy.t("status.noNetwork.detail") }
-        else if automaticCredentials == nil { recoverySummary = SharedCopy.t("auto.needsAccount.detail") }
-        else if isOnline { recoverySummary = SharedCopy.t("auto.onlineDetail") + next }
-        else if cooldownRemaining != nil { recoverySummary = SharedCopy.t("auto.coolingDown.detail") }
-        else if nextCheckAt != nil { recoverySummary = SharedCopy.t("auto.ready.detail") + next }
-        else { recoverySummary = SharedCopy.t(busy ? "status.checking.headline" : "status.idle.headline") }
     }
+
+    /// The menu displays a fixed local time without a per-second timer.
+    /// Derive it from the actual deadline, including after a wall-clock change.
+    var scheduledCheckTime: String? {
+        guard let deadline = nextCheckDeadline, !sleeping, !isMaintaining else { return nil }
+        let remaining = deadline - monotonicNow()
+        guard remaining.isFinite, remaining > 0 else { return nil }
+        return SharedCopy.f("connection.nextCheck", [
+            "time": now().addingTimeInterval(remaining).formatted(date: .omitted, time: .standard)
+        ])
+    }
+
+    var recoverySummary: String {
+        if isPreview { return "离线演示" }
+        if sessionReadOnly { return SharedCopy.t("workspace.panel.observe") }
+        if sleeping { return SharedCopy.t("status.sleeping.detail") }
+        if monitoringMode == .observe { return SharedCopy.t("mode.observe.detail") }
+        if !autoReconnect { return SharedCopy.t("mode.manual.detail") }
+        if pausedForAutomatic { return strongestHoldMessage }
+        if !policy.available { return SharedCopy.t("status.noNetwork.detail") }
+        if automaticCredentials == nil { return SharedCopy.t("auto.needsAccount.detail") }
+        if isOnline { return SharedCopy.t("auto.onlineDetail") }
+        if cooldownRemaining != nil { return SharedCopy.t("auto.coolingDown.detail") }
+        if nextCheckDeadline != nil { return SharedCopy.t("auto.ready.detail") }
+        return SharedCopy.t(busy ? "status.checking.headline" : "status.idle.headline")
+    }
+
+    private var eligibleSession: VerifiedSession? {
+        guard let session = verifiedSession, session.context == currentCampusServiceContext,
+              session.generation == savedGeneration, session.configuration == configurationRevision,
+              session.scope == authenticationScope, session.scope == policy.cooldownState.scope,
+              policy.cooldownState.verified, cooldownRemaining != nil, !hasMultipleNetworkAttachments,
+              !hasUnsavedCredentialChanges, policy.holds.holds.isEmpty, canCheckSession,
+              (0..<90).contains(monotonicNow() - session.acceptedAt) else { return nil }
+        return session
+    }
+
+    private func observeSessionLoss(_ result: InternetCheckReport, automatic: Bool) -> CampusArea? {
+        guard automatic, !result.wasCancelled, let session = eligibleSession,
+              !result.base.online || !partialRecovery.attempted else {
+            verifiedSession?.firstLoss = nil
+            return nil
+        }
+        let report = result.base
+        let endpoints = [report.appleResult, report.microsoftResult]
+        let hints = endpoints.compactMap(\.campusAreaHint)
+        // Some networks replace the HTTP test page while the HTTPS test fails.
+        let intercepted = hints.isEmpty && report.microsoftResult.state == .unexpectedResponse
+            && (report.appleResult.state == .tls || report.appleResult.state == .timeout)
+        guard endpoints.allSatisfy({ $0.state != .cancelled && $0.state != .notCompleted }),
+              hints.allSatisfy({ $0.rawValue == session.target.rawValue }),
+              intercepted || hasBoundLoginPrompt(report, target: session.target) else {
+            verifiedSession?.firstLoss = nil
+            return nil
+        }
+        let stamp = monotonicNow()
+        guard let first = session.firstLoss, (1...20).contains(stamp - first),
+              stamp - session.acceptedAt >= 10 else {
+            verifiedSession?.firstLoss = stamp
+            return nil
+        }
+        verifiedSession?.firstLoss = nil
+        return session.target
+    }
+
+    private var canCheckSession: Bool {
+        guard automaticLoginEnabled, canAuthenticate, policy.canRunAutomatic, !sleeping,
+              automaticCredentials != nil, requiresPhysicalBinding, authenticationRoute != nil,
+              networkRemembered || policy.currentNetworkAuthorized,
+              !pausedForAutomatic, !pendingRecoverySubmission,
+              !recoveryWritePending, !recoveryJournalBlocked, !needsLoginAfterRepair else { return false }
+        return true
+    }
+
+    private var canPromptlyRecheck: Bool {
+        guard cooldownRemaining == nil, canCheckSession,
+              let result = lastInternetCheck, !result.wasCancelled else { return false }
+        let report = result.base
+        let endpoints = [report.appleResult, report.microsoftResult]
+        guard endpoints.allSatisfy({ $0.state != .cancelled }),
+              Set(endpoints.compactMap(\.campusAreaHint)).count <= 1 else { return false }
+        if hasBoundLoginPrompt(report) { return true }
+        // Some captive networks replace the test page instead of redirecting.
+        // A bad response is not proof of a portal. Keep ordinary outages on backoff.
+        return !report.online && endpoints.allSatisfy { $0.state != .notCompleted }
+            && endpoints.contains { $0.state == .unexpectedResponse }
+    }
+
+    var promptConfirmationPending: Bool {
+        if verifiedSession?.firstLoss != nil, eligibleSession != nil { return true }
+        let failed = engineStatus == "confirming" && policy.consecutiveProbeFailures == 1
+        let partial = engineStatus == "online" && partialRecovery.needsConfirmation
+        return (failed || partial) && canPromptlyRecheck
+    }
+
     var recommendedCheckDelay: Int {
+        if verifiedSession?.firstLoss != nil, let session = eligibleSession {
+            return max(1, Int(ceil(session.acceptedAt + 10 - monotonicNow())))
+        }
+        if promptConfirmationPending { return 1 }
         if monitoringMode == .recover, !sessionReadOnly, probeMode == .quick,
            let deadline = sessionAuditDeadline, monotonicNow() >= deadline,
            partialRecovery.needsTransportConfirmation, policy.canRunAutomatic, !sleeping, !pausedForAutomatic { return 2 }
-        if let deadline = rapidRecoveryDeadline, now() < deadline, engineStatus == "idle" || engineStatus == "noNetwork",
+        if let deadline = rapidRecoveryDeadline, monotonicNow() < deadline, engineStatus == "idle" || engineStatus == "noNetwork",
            policy.canRunAutomatic, !sleeping { return 0 }
         if recoveryFullCheckPending, probeMode == .complete, monitoringMode == .recover, !sessionReadOnly, policy.canRunAutomatic, !sleeping,
            !pausedForAutomatic, !pendingRecoverySubmission { return 2 }
@@ -3251,12 +3908,12 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
     }
 
     private var canPrioritizeRecovery: Bool {
-        guard let deadline = rapidRecoveryDeadline, now() < deadline else { return false }
+        guard let deadline = rapidRecoveryDeadline, monotonicNow() < deadline else { return false }
         return monitoringMode == .recover && !sessionReadOnly && hasSavedCredentials && policy.canRunAutomatic
             && !sleeping && !pausedForAutomatic && !pendingRecoverySubmission && cooldownRemaining == nil
     }
     var prioritizingCampusRecovery: Bool {
-        (canPrioritizeRecovery && engineStatus != "needsTrust") || (recoveryFullCheckPending && probeMode == .complete)
+        promptConfirmationPending || (canPrioritizeRecovery && engineStatus != "needsTrust") || (recoveryFullCheckPending && probeMode == .complete)
     }
     private func clearPriorityRecovery() {
         rapidRecoveryDeadline = nil
@@ -3294,16 +3951,17 @@ enum AppMaintenanceState: Equatable { case running, stopping, ready }
         let now = date ?? self.now()
         // Path flapping and repetitive failures should not overwrite useful history.
         if deduplicate, context == nil, authentication == nil, let recent = events.first(where: { $0.message == message }), now.timeIntervalSince(recent.date) < 300 { return }
-        events.insert(ConnectionEvent(date: now, message: message, context: context, authentication: authentication), at: 0)
-        events = Array(events.prefix(300))
+        let event = ConnectionEvent(date: now, message: message, context: context, authentication: authentication)
+        events = [event] + events.prefix(EventLogFile.maximumCount - 1)
         guard !sessionReadOnly, let logURL else { return }
         do {
-            try JSONEncoder().encode(events).write(to: logURL, options: .atomic)
+            try eventFileEncoder.encode(events).write(to: logURL, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: logURL.path)
             #if os(iOS)
             try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: logURL.path)
             #endif
-        } catch { errorMessage = SharedCopy.t("error.writeFailed") }
+            failingStores.remove(.events)
+        } catch { reportRecordFailure(.events, "records.activities") }
     }
 }
 
@@ -3320,7 +3978,7 @@ private extension AppModel {
         let scope: PhysicalAuthenticationScope?
     }
     var diagnosticEnvironment: DiagnosticEnvironment {
-        guard diagnosticFreshness.current, !sleeping, !isMaintaining, !networkInformationRefreshing, manualSnapshotID == nil else { return .unknown }
+        guard diagnosticFreshness.current, !sleeping, !isMaintaining, !networkInformationRefreshing, manualSnapshot == nil else { return .unknown }
         let connection: DiagnosticEnvironment.Connection
         if !networkAvailable && !hasPhysicalConnection { connection = .none }
         else if connectedPhysicalLabels.count > 1 || currentDescriptors.count > 1 { connection = .multiple }
@@ -3328,33 +3986,27 @@ private extension AppModel {
         else if authenticationRoute?.descriptor?.kind == "ethernet" || interfaceSummary.contains("有线") { connection = .ethernet }
         else { connection = tunnelActive ? .tunnelHidden : .unknown }
         return .init(connection: connection,
-            systemProxy: diagnosticProxyKnown ? (systemProxyActive ? .on : .off) : .unknown,
+            systemProxy: systemProxyState.map { $0 ? .on : .off } ?? .unknown,
             tun: tunnelActive ? .detected : .notDetected, refreshing: false)
     }
     func diagnosticRecovery(area originalArea: CampusArea, generation: UInt64?, epoch: UInt64,
                             scope: PhysicalAuthenticationScope?, environment: DiagnosticEnvironment) -> DiagnosticRecovery {
-        let applicable = policy.holds.holds.filter { hold in
+        let applicable = effectiveHolds.filter { hold in
             originalArea == .automatic
                 ? hold.applies(to: .teaching, generation: generation, epoch: epoch) || hold.applies(to: .dormitory, generation: generation, epoch: epoch)
                 : hold.applies(to: originalArea, generation: generation, epoch: epoch)
         }
         let reasons = DiagnosticRecovery.Reason.allCases.filter { reason in applicable.contains { $0.reason.key == reason.rawValue } }
-        let paused: Bool
-        if monitoringMode != .recover || generation == nil { paused = false }
-        else if originalArea == .automatic {
-            paused = policy.holds.blocking(.teaching, generation: generation, epoch: epoch) != nil
-                && policy.holds.blocking(.dormitory, generation: generation, epoch: epoch) != nil
-        } else { paused = policy.holds.blocking(originalArea, generation: generation, epoch: epoch) != nil }
+        let paused = monitoringMode == .recover && generation != nil
+            && (recoveryWritePending || policy.holds.pause(for: originalArea, generation: generation, epoch: epoch) != nil)
         let cooldown = DiagnosticRecovery.seconds(policy.cooldownRemaining(now: now(), scope: scope))
         let fresh = !environment.refreshing
         let state: DiagnosticRecovery.State
         if monitoringMode != .recover { state = .off }
         else if generation == nil { state = .needsAccount }
         else if paused { state = .paused }
-        else if cooldown != nil { state = .coolingDown }
-        else if !fresh { state = .unknown }
-        else if !currentNetworkAuthorized { state = .needsTrust }
-        else { state = requiredCampusVerificationState == "confirmed" ? .ready : .awaitingProof }
+        else if !fresh || originalArea != area || epoch != networkEpoch || generation != savedGeneration { state = .unknown }
+        else { state = automaticRecoveryState }
         return .init(state: state, readOnly: sessionReadOnly, paused: paused,
             networkAvailable: fresh && networkAvailable, networkRemembered: fresh && networkRemembered,
             sessionTrusted: fresh && currentNetworkAuthorized, holdReasons: reasons, cooldownRemainingSeconds: cooldown)
@@ -3398,12 +4050,13 @@ private extension AppModel {
         health.append(sample, now: now())
         guard !sessionReadOnly, let healthURL else { return }
         do {
-            try JSONEncoder().encode(health).write(to: healthURL, options: .atomic)
+            try healthFileEncoder.encode(health).write(to: healthURL, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: healthURL.path)
             #if os(iOS)
             try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: healthURL.path)
             #endif
-        } catch { errorMessage = SharedCopy.t("error.writeFailed") }
+            failingStores.remove(.health)
+        } catch { reportRecordFailure(.health, "records.health.title") }
     }
     struct DiagnosticSettings: Encodable {
         let monitoringMode: String
@@ -3437,7 +4090,7 @@ private extension AppModel {
             issue: lastDiscovery?.issue.rawValue ?? "none")
         let physical = environment.refreshing ? nil : diagnosticPhysical
         let samples = currentHealth.samples.map(\.anonymizedForExport)
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
+        let version = AppBuildInfo.version
         let unknown = SharedCopy.t("diagnostic.updating")
         let connectionText: String
         switch environment.connection {
@@ -3448,6 +4101,11 @@ private extension AppModel {
         case .tunnelHidden: connectionText = SharedCopy.t("env.tunnel.detected")
         case .unknown: connectionText = unknown
         }
+        let websiteSummary = lastInternetCheck.map { report in
+            guard report.base.mode == .complete else { return SharedCopy.t("internet.quickSkips") }
+            guard !report.websitesDeferred else { return SharedCopy.t("env.internet.notChecked") }
+            return SharedCopy.f("diagnostic.websiteCount", ["passed": String(report.websitePassedCount), "total": String(report.includedCount)])
+        } ?? SharedCopy.t("connection.neverChecked")
         var lines = [SharedCopy.t("app.name") + " " + version,
             SharedCopy.t("diagnostic.field.state") + (environment.refreshing ? unknown : (websiteConfigurationChanged ? SharedCopy.t("internet.pending.title") : status)),
             SharedCopy.t("diagnostic.field.interface") + connectionText,
@@ -3456,7 +4114,7 @@ private extension AppModel {
             SharedCopy.t("diagnostic.field.results") + (environment.refreshing ? unknown : probeSummary),
             SharedCopy.t("diagnostic.field.mode") + monitoringMode.title,
             SharedCopy.t("records.passedCount").replacingOccurrences(of: "{passed}", with: String(samples.filter(\.online).count)).replacingOccurrences(of: "{total}", with: String(samples.count)),
-            SharedCopy.t("diagnostic.field.websites") + (environment.refreshing ? unknown : (lastInternetCheck.map { $0.base.mode == .complete ? SharedCopy.f("diagnostic.websiteCount", ["passed": String($0.websitePassedCount), "total": String($0.includedCount)]) : SharedCopy.t("internet.quickSkips") } ?? SharedCopy.t("connection.neverChecked"))),
+            SharedCopy.t("diagnostic.field.websites") + (environment.refreshing ? unknown : websiteSummary),
             "recovery state=\(recovery.state.rawValue) readOnly=\(recovery.readOnly) paused=\(recovery.paused) available=\(recovery.networkAvailable) remembered=\(recovery.networkRemembered) trusted=\(recovery.sessionTrusted)",
             "protection reasons=\(recovery.holdReasons.map(\.rawValue).joined(separator: ",")) cooldownSeconds=\(recovery.cooldownRemainingSeconds.map(String.init) ?? "-")",
             SharedCopy.t("diagnostic.field.checkedAt") + (environment.refreshing ? unknown : (lastCheckedAt?.formatted(date: .numeric, time: .standard) ?? SharedCopy.t("connection.neverChecked"))),
@@ -3465,6 +4123,7 @@ private extension AppModel {
         lines.append(wifiRecovery.diagnosticSummary)
         #endif
         if campus.issue != "none" { lines.append(SharedCopy.t("diagnostic.field.clues") + SharedCopy.t("campus.verify." + campus.issue + "Hint")) }
+        if let recoveryWriteErrorCode { lines.append("recovery.write.code=\(recoveryWriteErrorCode)") }
         if let lastAuthDiagnosticSummary { lines.append(SharedCopy.t("diagnostic.field.authenticationLast") + lastAuthDiagnosticSummary) }
         if !environment.refreshing, let lastRoutingDiagnostic { lines.append(SharedCopy.t("diagnostic.field.clues") + lastRoutingDiagnostic.summary) }
         if let physical {
@@ -3477,17 +4136,17 @@ private extension AppModel {
         for sample in failures {
             let appleTime = sample.appleMilliseconds.map { " \(Int($0.rounded())) ms" } ?? ""
             let microsoftTime = sample.microsoftMilliseconds.map { " \(Int($0.rounded())) ms" } ?? ""
-            lines.append("\(sample.date.formatted(date: .numeric, time: .standard)) · \((sample.completeResult == "partial" ? "partial" : sample.diagnosis.rawValue)) · Apple \(sample.appleState)\(appleTime) · Microsoft \(sample.microsoftState)\(microsoftTime)")
+            lines.append("\(sample.date.formatted(date: .numeric, time: .standard)) \((sample.completeResult == "partial" ? "partial" : sample.diagnosis.rawValue))，Apple \(sample.appleState)\(appleTime)，Microsoft \(sample.microsoftState)\(microsoftTime)")
         }
         let allowed = Set(SharedCopy.table.values)
-        let safeEvents = events.prefix(300).map { event in
+        let safeEvents = events.prefix(EventLogFile.maximumCount).map { event in
             ConnectionEvent(id: event.id, date: event.date,
                 message: event.context != nil ? SharedCopy.t("diagnostic.failureEvent")
                     : event.authentication != nil ? SharedCopy.t("diagnostic.field.authenticationEvent")
                     : allowed.contains(event.message) ? event.message : SharedCopy.t("diagnostic.legacyEvent"), context: event.context, authentication: event.authentication)
         }
         return .init(exportedAt: now(), appVersion: version,
-            build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "34", mode: monitoringMode.rawValue,
+            build: AppBuildInfo.build, mode: monitoringMode.rawValue,
             summary: lines.joined(separator: "\n"), measurement: SharedCopy.t("records.measurement"), samples: samples,
             physicalNetwork: physical, physicalCollectedAt: physical == nil ? nil : physicalCollectedAt,
             campusVerification: campus, environment: environment, recovery: recovery,

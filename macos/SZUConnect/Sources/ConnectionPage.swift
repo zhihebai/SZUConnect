@@ -1,19 +1,17 @@
+#if os(iOS)
 import SwiftUI
 
-/// Both connection summaries edit the same preference through their caller's binding.
-/// Selecting a mode only changes the next detection; it never starts a request.
 struct ProbeModeSelection: View {
     @Binding var selection: ConnectivityProbeMode
     let accessibilityIdentifier: String
 
     var body: some View {
         HStack(spacing: SharedTokens.spaceS) {
-            Picker("", selection: $selection) {
+            Picker(SharedCopy.t("probe.label"), selection: $selection) {
                 Text(SharedCopy.t("probe.quick.title")).tag(ConnectivityProbeMode.quick)
                 Text(SharedCopy.t("probe.complete.title")).tag(ConnectivityProbeMode.complete)
             }
-            .pickerStyle(.segmented).labelsHidden().frame(width: 190, alignment: .leading)
-            .accessibilityLabel(SharedCopy.t("probe.label"))
+            .pickerStyle(.segmented).labelsHidden().fixedSize()
             .accessibilityIdentifier(accessibilityIdentifier)
             InfoButton(topic: "probe")
         }
@@ -21,235 +19,108 @@ struct ProbeModeSelection: View {
     }
 }
 
-/// Status and recovery controls, followed by account, website and network settings.
-/// Supplemental help uses popovers; errors, pauses, unsaved changes and safety reasons remain visible.
 struct ConnectionPage: View {
     @EnvironmentObject private var model: AppModel
     let open: (DashboardDestination) -> Void
-    @Binding var focusRequest: DashboardFocusRequest?
-    @ObservedObject var networkDetails: NetworkDetailsPresentationState
-    @State private var newWebsite = ""
+    let page: AppPage
+    @Bindable var state: ConnectionPageState
+    var tourInProgress = false
+    var wide = false
     @State private var websitePresetFeedback = WebsitePresetFeedback()
     @State private var showPassword = false
-    @State private var forms = ConnectionFormDisclosureState()
     @State private var selectedWebsiteResult: String?
-    @State private var partialLoginConfirmation: AppModel.ForcedLoginConfirmation?
     @State private var identificationCopied = false
-    @State private var showingProxyAssistant = false
     private enum CredentialField: Hashable { case account, password }
     @FocusState private var credentialFocus: CredentialField?
     @FocusState private var websiteFocused: Bool
 
     var body: some View {
-        ScrollViewReader { reader in
-            PageScroll(title: "", maxWidth: SharedTokens.sizePanelMaxWidth) {
-                statusHero.tourTarget(.status).id("status")
-                if let error = model.manualNetworkReadError {
-                    Banner(tone: "warning", title: error).accessibilityIdentifier("network.manualReadError")
+        Group {
+            if page == .connection {
+                CurrentConnection { snapshot in
+                    ConnectionOverview(snapshot: snapshot, open: open, tourInProgress: tourInProgress,
+                        selected: Binding(
+                            get: { state.routeStop.flatMap(ConnectionRoute.Stop.init(rawValue:)) },
+                            set: { state.routeStop = $0?.rawValue }
+                        ), wide: wide)
                 }
-                #if os(macOS)
-                if model.campusDirectHelpSuggested { campusDirectRecommendation }
-                #endif
-                ConnectionSetupView(open: open, openNetworkSettings: { focusRequest = DashboardFocusRequest(section: "guard") })
-                recoveryCard.tourTarget(.recovery).id("guard")
-                accountCard.tourTarget(.account).id("account")
-                websitesCard.tourTarget(.websites).id("websites")
-                networkRow.tourTarget(.network).id("network")
-            }
-            .onChange(of: focusRequest) { _, request in focus(request, reader: reader) }
-            .onAppear { focus(focusRequest, reader: reader) }
+            } else { editor }
         }
-        .modifier(PartialLoginWarning(confirmation: $partialLoginConfirmation))
-        #if os(macOS)
-        .sheet(isPresented: $showingProxyAssistant) {
-            ProxyAssistantView(readOnly: model.sessionReadOnly || model.isPreview)
+        .onChange(of: model.networkRevision) { _, _ in
+            selectedWebsiteResult = nil
+            identificationCopied = false
         }
-        #endif
-        .onChange(of: networkDetails.expanded) { _, expanded in
-            if !expanded { showingProxyAssistant = false }
-        }
-        .onChange(of: model.networkRevision) { _, _ in showingProxyAssistant = false }
-        .onChange(of: model.tunnelActive) { _, _ in showingProxyAssistant = false }
+        .onChange(of: model.connectivityResultRevision) { _, _ in selectedWebsiteResult = nil }
         .onChange(of: model.isMaintaining) { _, maintaining in
-            if maintaining { showingProxyAssistant = false }
+            if maintaining { showPassword = false }
         }
         .onChange(of: model.customWebsiteTargets.count) { _, count in
             if count >= WebsiteTarget.maximumCount { websiteFocused = false }
         }
-        .onChange(of: model.hasSavedCredentials) { _, _ in credentialStateChanged() }
-        .onChange(of: model.hasUnsavedCredentialChanges) { _, _ in credentialStateChanged() }
+        .onChange(of: model.hasUnsavedCredentialChanges) { _, draft in
+            if !draft { showPassword = false }
+        }
+        .onAppear {
+            if page == .account && !model.sessionReadOnly {
+                credentialFocus = state.passwordFocused ? .password : .account
+            }
+            if page == .websites && model.canEditWebsiteTargets { websiteFocused = true }
+        }
+        .onChange(of: credentialFocus) { _, field in
+            if let field { state.passwordFocused = field == .password }
+        }
         .onDisappear {
             showPassword = false
             credentialFocus = nil
             websiteFocused = false
-            showingProxyAssistant = false
-            partialLoginConfirmation = nil
-            model.cancelPendingManualNetworkRead()
+            selectedWebsiteResult = nil
+            if page == .connection || page == .recovery { model.cancelPendingManualNetworkRead() }
         }
     }
 
-    private func openCampusDirectAssistant() {
-        guard !model.isMaintaining else { return }
-        showingProxyAssistant = true
-    }
-
-    #if os(macOS)
-    private var campusDirectRecommendation: some View {
-        Card(padding: SharedTokens.spaceM) {
-            HStack(spacing: SharedTokens.spaceS) {
-                AppIcon(name: "info", size: 18, color: .tone("warning"))
-                Text(SharedCopy.t("proxyAssistant.offline.title"))
-                    .font(AppFont.callout.weight(.semibold)).accessibilityAddTraits(.isHeader)
+    private var editor: some View {
+        PageScroll(maxWidth: page == .network ? SharedTokens.sizePanelMaxWidth : 610) {
+            if let message = model.manualNetworkReadError {
+                Banner(tone: "warning", title: message).accessibilityIdentifier("network.manualReadError")
             }
-            Text(SharedCopy.t(model.physicalNetworkIdentified ? "proxyAssistant.offline.detail" : "proxyAssistant.offline.unidentified"))
-                .font(AppFont.callout).foregroundStyle(Color.token("textSecondary"))
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("proxy.suggestion.detail")
-            ActionButton(title: SharedCopy.t("proxyAssistant.offline.action"), icon: "settings", action: openCampusDirectAssistant)
-                .accessibilityIdentifier("proxy.suggestion.open")
-        }
-    }
-    #endif
-
-    private func focus(_ request: DashboardFocusRequest?, reader: ScrollViewProxy) {
-        guard let request else { return }
-        Task { @MainActor in
-            guard focusRequest?.id == request.id else { return }
-            if request.section == "network" { networkDetails.reveal() }
-            forms.reveal(request.section)
-            await Task.yield()
-            guard focusRequest?.id == request.id else { return }
-            reader.scrollTo(request.section, anchor: .top)
-            if request.section == "account" { credentialFocus = .account }
-            if request.section == "websites" { websiteFocused = model.customWebsiteTargets.count < WebsiteTarget.maximumCount }
-            focusRequest = nil
+            switch page {
+            case .account:
+                accountEditor.tourTarget(.account)
+            case .recovery:
+                recoveryTools(model.presentation).tourTarget(.recovery)
+            case .websites:
+                websitesEditor.tourTarget(.websites)
+            case .network:
+                NetworkDetailsView(environmentExpanded: $state.environmentExpanded)
+                    .tourTarget(.network)
+                websiteSummary
+            default: EmptyView()
+            }
         }
     }
 
-    // MARK: status hero
-
-    private var statusHero: some View {
-        let p = model.presentation
-        return Card(padding: SharedTokens.spaceXl) {
-            HStack(alignment: .center, spacing: 16) {
-                ZStack {
-                    Circle().fill(Color.toneSurface(p.tone)).frame(width: 56, height: 56)
-                    if model.isForegroundBusy || model.systemPathIsChecking { ProgressView() }
-                    else { AppIcon(name: SharedTokens.tones[p.tone]?.icon ?? "info", size: 28, color: .tone(p.tone)) }
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 4) {
-                        Text(SharedCopy.t(p.headline)).font(AppFont.hero).accessibilityAddTraits(.updatesFrequently)
-                        InfoButton(topic: "status")
-                    }
-                    Text(SharedCopy.t(p.detail)).font(AppFont.callout).foregroundStyle(Color.token("textSecondary"))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 0)
-            }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) { heroActions(p) }
-                VStack(alignment: .leading, spacing: 8) { heroActions(p) }
-            }
-            if p.banner?.key == "banner.loginRejected" {
-                Banner(tone: "warning", title: SharedCopy.t("banner.loginRejected.title"),
-                       detail: SharedCopy.t("banner.loginRejected.detail"))
-            }
+    private var websiteSummary: some View {
+        VStack(alignment: .leading, spacing: 9) {
             Divider()
+            HStack(spacing: 8) {
+                Text(SharedCopy.t("internet.targets.title")).font(.headline)
+                InfoButton(topic: "websites")
+                Button(SharedCopy.t("workspace.manage")) { open(.websites) }
+                    .accessibilityIdentifier("network.websites")
+            }
+            Text(SharedCopy.f("internet.targets.summary", ["total": String(model.customWebsiteTargets.count),
+                  "enabled": String(model.selectedWebsiteCount)]))
+                .font(.callout).foregroundStyle(.secondary).accessibilityIdentifier("websites.summary")
             FlowLayout(spacing: 8) {
-                checkChip("Apple", endpoint: model.displayedConnectivity?.appleResult)
-                checkChip("Microsoft", endpoint: model.displayedConnectivity?.microsoftResult)
                 ForEach(model.customWebsiteTargets.filter(\.enabled)) { target in websiteChip(target) }
             }
-            VStack(alignment: .leading, spacing: SharedTokens.spaceS) {
-                probeFooterText.fixedSize(horizontal: false, vertical: true)
-                probeSelection
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
-    }
-
-    private var probeFooterText: some View {
-        Text(footerText).font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
-    }
-
-    private var probeSelection: some View {
-        ProbeModeSelection(
-            selection: Binding(get: { model.probeMode }, set: { model.setProbeMode($0) }),
-            accessibilityIdentifier: "connection.probeMode"
-        )
-    }
-
-    private var footerText: String {
-        var parts = [SharedCopy.t(model.systemPathIsLeading || model.systemPathIsChecking ? "env.systemProbe" : "env.physicalProbe"), model.connectionKindTitle]
-        if model.systemProxyActive { parts.append(SharedCopy.t("dashboard.proxy")) }
-        if model.tunnelActive { parts.append(SharedCopy.t("dashboard.tunnel")) }
-        if model.displayedConnectivity != nil,
-           let date = model.systemPathIsLeading ? model.systemConnectivityCheckedAt : model.lastCheckedAt {
-            let mode = model.displayedConnectivity?.mode ?? model.lastProbeMode
-            parts.append((mode?.title ?? "") + " " + date.formatted(date: .omitted, time: .standard))
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    /// One primary action, one quiet secondary: both come from the shared status presenter.
-    @ViewBuilder private func heroActions(_ p: StatusPresentation) -> some View {
-        if model.isForegroundBusy {
-            ActionButton(title: SharedCopy.t("action.cancel"), icon: "x", kind: .primary, isDefault: true) { model.cancelCurrentOperation() }
-        } else {
-            if let primary = p.primary { statusAction(primary, prominent: true) }
-            if let secondary = p.secondary { statusAction(secondary, prominent: false) }
-        }
-    }
-
-    @ViewBuilder private func statusAction(_ token: String, prominent: Bool) -> some View {
-        let kind: AppButtonKind = prominent ? .primary : .secondary
-        switch token {
-        case "check":
-            ActionButton(title: SharedCopy.t("action.check"), icon: "refresh", kind: kind, isDefault: prominent) { model.checkConnection() }
-        case "login":
-            ActionButton(title: SharedCopy.t("action.login"), icon: "log-in", kind: kind, isDefault: prominent) { model.connect() }
-        case "partialLogin":
-            ActionButton(title: SharedCopy.t("action.partialLogin"), icon: "log-in", kind: kind, isDefault: prominent) { model.connect() }
-        case "forceLogin":
-            ActionButton(title: SharedCopy.t("action.forceLogin"), icon: "log-in", kind: kind, isDefault: prominent) {
-                partialLoginConfirmation = model.forcedLoginConfirmation()
-            }
-        case "cancel":
-            ActionButton(title: SharedCopy.t("action.cancel"), icon: "x", kind: kind, isDefault: prominent) { model.cancelCurrentOperation() }
-        case "resume":
-            ActionButton(title: SharedCopy.t("action.resume"), icon: "play", kind: kind, isDefault: prominent) { model.resumeAutomaticRecovery() }
-        case "trust":
-            ActionButton(title: SharedCopy.t("setup.memory.action"), icon: "shield-check", kind: kind, isDefault: prominent) {
-                focusRequest = DashboardFocusRequest(section: "guard")
-            }
-        case "account":
-            ActionButton(title: SharedCopy.t("action.editAccount"), icon: "user", kind: kind, isDefault: prominent) { open(.account) }
-        case "area":
-            ActionButton(title: SharedCopy.t("account.areaTitle"), icon: "globe", kind: kind, isDefault: prominent) { open(.account) }
-                .accessibilityIdentifier("campus.selectArea")
-        case "network":
-            ActionButton(title: SharedCopy.t("action.viewNetwork"), icon: "globe", kind: kind, isDefault: prominent) { open(.network) }
-        default:
-            EmptyView()
-        }
-    }
-
-    private func checkChip(_ name: String, endpoint: ConnectivityEndpointResult?) -> some View {
-        let active = model.systemPathIsChecking || (model.isForegroundBusy && !model.isVerifyingMemory)
-        let success = endpoint?.succeeded == true
-        let notWaited = model.displayedConnectivity?.mode == .quick && endpoint?.state == .notCompleted
-        let tone = active ? "busy" : endpoint == nil ? "neutral" : success ? "success" : endpoint?.state == .notCompleted ? "neutral" : "warning"
-        let text = active ? SharedCopy.t("dashboard.checking")
-            : notWaited ? SharedCopy.t("dashboard.notWaited")
-            : (endpoint?.summary ?? SharedCopy.t("compat.result.notRun"))
-        return resultChip(name, text: text, tone: tone)
     }
 
     @ViewBuilder private func websiteChip(_ target: WebsiteTarget) -> some View {
         let result = model.lastInternetCheck?.websites.first(where: { $0.targetID == target.id })?.result
         let skipped = model.lastInternetCheck?.base.mode == .quick
-        let active = model.isForegroundBusy && !model.isVerifyingMemory
+        let active = model.showsConnectivityProgress
         let text = active ? SharedCopy.t("dashboard.checking") : result?.title ?? SharedCopy.t(skipped ? "dashboard.skipped" : "compat.result.notRun")
         let tone = active ? "busy" : result == nil ? "neutral" : result?.state == .accessible ? "success" : "warning"
         if let result, !active, !model.websiteConfigurationChanged {
@@ -291,73 +162,91 @@ struct ConnectionPage: View {
         .accessibilityElement(children: .combine)
     }
 
-    // MARK: auto recovery
-
-    private var recoveryCard: some View {
+    private func recoveryTools(_ p: StatusPresentation) -> some View {
+        let setup = ConnectionSetupProgress(networkAvailable: model.networkAvailable,
+            hasNetworkMemory: model.recoverySetupHasNetwork,
+            accountSaved: model.hasSavedCredentials && !model.hasUnsavedCredentialChanges,
+            automatic: model.autoReconnect)
         let readiness = model.readiness
-        let p = model.presentation
-        let recover = model.monitoringMode == .recover && !model.sessionReadOnly
-        let badge: (text: String, tone: String)? = recover ? (SharedCopy.t(readiness.title), readiness.tone) : nil
-        return DashboardSection(title: SharedCopy.t("dashboard.guard"), icon: "shield-check", info: "auto", badge: badge) {
+        let recover = model.autoReconnect && !model.sessionReadOnly
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 5) {
+                Text(SharedCopy.t("guard.modeTitle")).font(.headline)
+                InfoButton(topic: "auto")
+            }
             Picker(SharedCopy.t("guard.modeTitle"), selection: Binding(get: { model.monitoringMode }, set: { model.setMonitoringMode($0) })) {
                 ForEach(MonitoringMode.allCases) { Text($0.title).tag($0) }
-            }.pickerStyle(.segmented).labelsHidden().disabled(model.sessionReadOnly)
-            Text(SharedCopy.t("env.campusVerification." + model.campusVerificationDisplayState))
-                .font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
-                .fixedSize(horizontal: false, vertical: true)
-            if model.sessionReadOnly {
-                Text(SharedCopy.t("settings.readOnlyLaunch")).font(AppFont.caption).foregroundStyle(Color.tone("warning"))
-            } else if !recover {
-                Text(model.monitoringMode.caption).font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
-            } else {
-                if let target = model.authenticationTargetName {
-                    Text(SharedCopy.f("env.authenticationTarget", ["name": target]))
-                        .font(AppFont.callout).fontWeight(.semibold)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if model.tunnelActive && model.systemPhysicalLabel != nil && model.authenticationTargetName == nil {
-                    Text(SharedCopy.t("env.tunnelSeparate"))
-                        .font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
-                        .fixedSize(horizontal: false, vertical: true)
-                    #if os(macOS)
-                    Text(SharedCopy.t("env.campusPhysicalChannel"))
-                        .font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
-                        .fixedSize(horizontal: false, vertical: true)
-                    #endif
-                }
-                FlowLayout(spacing: 8) {
-                    ForEach(readiness.items) { item in
-                        ToneLabel(text: SharedCopy.t(item.key), tone: item.tone)
+            }.pickerStyle(.segmented).labelsHidden().fixedSize().disabled(model.sessionReadOnly)
+                .accessibilityIdentifier("recovery.mode")
+            if !recover && !model.sessionReadOnly {
+                Text(model.monitoringMode.caption).font(.callout).foregroundStyle(.secondary)
+            }
+            if !model.sessionReadOnly, setup.step != .ready {
+                ConnectionSetupView(progress: setup, open: open, expanded: $state.setupExpanded)
+            }
+            if recover {
+                FlowLayout(spacing: 12) {
+                    Text(SharedCopy.t(readiness.title)).font(.body.weight(.medium))
+                    if model.hasSavedCredentials { RecoveryToggle() }
+                    if model.autoLoginKey == "limited" && !model.pausedForAutomatic {
+                        ActionButton(title: SharedCopy.t("action.resume")) { model.resumeAutomaticRecovery() }
                     }
                 }
-                if model.networkRemembered, ["ready", "awaitingProof"].contains(model.autoLoginKey), model.memoryVerificationMessage == nil {
-                    Text(SharedCopy.t(model.campusVerificationHintKey))
-                        .font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
                 reasonBlock(p)
+                if model.entrySelectionNeeded {
+                    ActionButton(title: SharedCopy.t("account.areaTitle"), kind: .primary) { open(.account) }
+                        .accessibilityIdentifier("campus.selectArea")
+                }
             }
-            if model.physicalIdentificationNeeded {
-                physicalIdentificationNotice
+            Divider()
+            HStack(spacing: 5) {
+                Text(model.authenticationTargetName ?? model.connectionKindTitle).font(.headline)
+                    .fixedSize(horizontal: false, vertical: true)
+                InfoButton(topic: "memory")
             }
+            Text(SharedCopy.t("env.campusVerification." + model.campusVerificationDisplayState))
+                .font(.body).fixedSize(horizontal: false, vertical: true)
+            if model.sessionReadOnly {
+                Text(SharedCopy.t("settings.readOnlyLaunch")).font(.callout).foregroundStyle(.secondary)
+            } else if recover {
+                if model.tunnelActive && model.systemPhysicalLabel != nil && model.authenticationTargetName == nil {
+                    Text(SharedCopy.t("env.tunnelSeparate")).font(.callout).foregroundStyle(.secondary)
+                }
+                FlowLayout(spacing: 14) {
+                    ForEach(readiness.items) { item in
+                        Label(SharedCopy.t(item.key), systemImage: item.tone == "success" ? "checkmark" : "info.circle")
+                            .font(.callout).foregroundStyle(Color.tone(item.tone))
+                    }
+                }
+                if model.networkRemembered, ["ready", "awaitingProof"].contains(model.autoLoginKey),
+                   model.campusVerificationDisplayState != "confirmed", model.memoryVerificationMessage == nil {
+                    Text(SharedCopy.t(model.campusVerificationHintKey)).font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            if model.physicalIdentificationNeeded { physicalIdentificationNotice }
             if !model.sessionReadOnly {
-                if !model.networkRemembered {
-                    Text(SharedCopy.t(model.currentNetworkAuthorized ? "memory.sessionTrusted" : "memory.notRemembered"))
-                        .font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
-                        .fixedSize(horizontal: false, vertical: true)
+                if !model.networkRemembered, model.currentNetworkAuthorized {
+                    Text(SharedCopy.t("memory.sessionTrusted")).font(.callout).foregroundStyle(.secondary)
                 }
-                HStack(alignment: .top, spacing: SharedTokens.spaceS) {
-                    FlowLayout(spacing: SharedTokens.spaceS) { recoveryActions }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    InfoButton(topic: "memory")
+                if model.area != .teaching && !model.networkRemembered {
+                    Text(SharedCopy.t("workspace.trustNote")).font(.callout).foregroundStyle(.secondary)
                 }
+                FlowLayout(spacing: 10) { memoryActions }
                 if let message = model.memoryVerificationMessage {
-                    Text(message).font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
-                        .fixedSize(horizontal: false, vertical: true)
+                    Text(message).font(.callout).accessibilityAddTraits(.updatesFrequently)
                 }
                 if let hint = rememberHint {
-                    Text(hint).font(AppFont.caption).foregroundStyle(Color.token("textSecondary")).fixedSize(horizontal: false, vertical: true)
+                    Text(hint).font(.callout).foregroundStyle(.secondary)
                 }
+            }
+            Divider()
+            FlowLayout(spacing: 16) {
+                if setup.step != .account || !state.setupExpanded {
+                    Button(SharedCopy.t("account.title")) { open(.account) }.inlineAction()
+                        .accessibilityIdentifier("recovery.account")
+                }
+                Button(SharedCopy.t("memory.title")) { open(.memories) }.inlineAction()
+                    .accessibilityIdentifier("recovery.memories")
             }
         }
     }
@@ -409,40 +298,19 @@ struct ConnectionPage: View {
             Banner(tone: banner.tone, title: SharedCopy.t(banner.key + ".title"), detail: SharedCopy.t(banner.key + ".detail"))
         }
         if !model.proofWaitKey.isEmpty && !model.entrySelectionNeeded && !(model.networkRemembered && ["unconfirmed", "tunnel"].contains(model.proofWaitKey)) {
-            #if os(macOS)
-            Text(SharedCopy.t(model.proofWaitKey == "tunnel" ? "memory.wait.physicalChannel" : "memory.wait." + model.proofWaitKey))
-                .font(AppFont.caption).foregroundStyle(Color.tone("warning"))
-                .fixedSize(horizontal: false, vertical: true)
-            #else
             Text(SharedCopy.t("memory.wait." + model.proofWaitKey)).font(AppFont.caption).foregroundStyle(Color.tone("warning"))
                 .fixedSize(horizontal: false, vertical: true)
-            #endif
         }
         if model.cooldownRemaining != nil && !model.isOnline {
             Text(SharedCopy.t("auto.coolingDown.detail")).font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
         }
     }
 
-    @ViewBuilder private var recoveryActions: some View {
-        if model.monitoringMode == .recover && model.hasSavedCredentials {
-            if model.pausedForAutomatic {
-                ActionButton(title: SharedCopy.t("action.resume"), icon: "play") { model.resumeAutomaticRecovery() }
-            } else {
-                if model.autoLoginKey == "limited" {
-                    ActionButton(title: SharedCopy.t("action.resume"), icon: "play") { model.resumeAutomaticRecovery() }
-                }
-                ActionButton(title: SharedCopy.t("action.pause"), icon: "pause") { model.pauseAutomaticRecovery() }
-            }
-        }
-        if model.entrySelectionNeeded { statusAction("area", prominent: false) }
-        memoryActions
-    }
-
     @ViewBuilder private var memoryActions: some View {
-        if model.isVerifyingMemory {
+        if model.networkDecisionPending {
             ActionButton(title: SharedCopy.t("action.cancel"), icon: "x") { model.cancelCurrentOperation() }
         } else if model.physicalIdentificationNeeded {
-            EmptyView() // The local identification notice above offers an actionable explanation.
+            EmptyView()
         } else if model.sessionOnlyTrust {
             if model.currentNetworkAuthorized {
                 ActionButton(title: SharedCopy.t("action.revokeTrust"), kind: .plain) { model.revokeCurrentNetworkAuthorization() }
@@ -467,7 +335,7 @@ struct ConnectionPage: View {
                     .accessibilityIdentifier("memory.trustOnce")
             }
         }
-        if model.needsNetworkMemoryUpdate && !model.isVerifyingMemory {
+        if model.needsNetworkMemoryUpdate && !model.networkDecisionPending {
             ActionButton(title: SharedCopy.t("memory.forget"), kind: .plain) { model.forgetCurrentNetwork() }
         }
     }
@@ -476,7 +344,7 @@ struct ConnectionPage: View {
         guard !model.canVerifyAndRememberNetwork, !model.busy, model.shouldOfferRememberNetwork else { return nil }
         if !model.canTrustCurrentNetwork && model.networkAvailable { return model.trustUnavailableDetail }
         if model.hasMultipleNetworkAttachments && model.authenticationTargetName == nil { return SharedCopy.t("memory.hint.multiple") }
-        guard model.area == .teaching || model.autoLoginKey == "needsTrust" else { return nil }
+        guard model.networkAvailable, !model.physicalIdentificationNeeded else { return nil }
         switch model.rememberBlocker {
         case "": return nil
         case "unreadable": return SharedCopy.t("memory.unreadable")
@@ -486,59 +354,47 @@ struct ConnectionPage: View {
 
     // MARK: account
 
-    private var accountExpanded: Bool {
-        forms.accountExpanded(saved: model.hasSavedCredentials, hasDraft: model.hasUnsavedCredentialChanges)
-    }
-    private var accountExpansion: Binding<Bool> {
-        Binding(get: { accountExpanded }, set: { expanded in
-            forms.setAccountExpanded(expanded, saved: model.hasSavedCredentials, hasDraft: model.hasUnsavedCredentialChanges)
-            if !accountExpanded { showPassword = false; credentialFocus = nil }
-        })
-    }
-    private func credentialStateChanged() {
-        forms.credentialStateChanged(saved: model.hasSavedCredentials, hasDraft: model.hasUnsavedCredentialChanges)
-        if !accountExpanded { showPassword = false; credentialFocus = nil }
-    }
-    private var accountCard: some View {
-        Card(padding: SharedTokens.spaceM) {
-            HStack(alignment: .top, spacing: SharedTokens.spaceXs) {
-                DisclosureHeader(isExpanded: accountExpansion) {
-                    AppIcon(name: "user", size: 18, color: .token("accent"))
-                    Text(SharedCopy.t("account.title")).font(AppFont.headline).accessibilityAddTraits(.isHeader)
-                }.accessibilityIdentifier("account.disclosure")
+    private var accountEditor: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 5) {
+                Text(SharedCopy.t("workspace.onThisMac")).font(.headline)
                 InfoButton(topic: "account")
             }
-            if !accountExpanded {
-                Text(model.savedAccountHint.map { SharedCopy.f("account.saved", ["account": $0]) }
-                    ?? SharedCopy.t("dashboard.accountSaved"))
-                    .font(AppFont.callout).foregroundStyle(Color.token("textSecondary"))
-                    .accessibilityIdentifier("account.savedSummary")
-            } else {
-                accountEditor
-            }
-        }
-    }
-    private var accountEditor: some View {
-        VStack(alignment: .leading, spacing: SharedTokens.spaceM) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    accountInput.frame(minWidth: 150)
-                    passwordInput.frame(minWidth: 180)
-                }
-                VStack(alignment: .leading, spacing: 8) {
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 15) {
+                GridRow {
+                    Text(SharedCopy.t("account.accountLabel"))
                     accountInput
+                }
+                GridRow {
+                    Text(SharedCopy.t("account.passwordLabel"))
                     passwordInput
                 }
-            }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 12) {
-                    areaSelection
-                    Spacer(minLength: 0)
-                    accountDraftState
+                GridRow {
+                    Text(SharedCopy.t("account.areaTitle"))
+                    HStack(spacing: 4) {
+                        Picker(SharedCopy.t("account.areaTitle"), selection: $model.area) {
+                            ForEach(CampusArea.allCases) { Text($0.title).tag($0) }
+                        }
+                        .pickerStyle(.menu).labelsHidden().fixedSize()
+                        .accessibilityIdentifier("account.area").disabled(model.sessionReadOnly)
+                        InfoButton(topic: "area")
+                    }
                 }
-                VStack(alignment: .leading, spacing: 8) {
-                    areaSelection
-                    accountDraftState
+            }.controlSize(.large)
+            .frame(maxWidth: 425, alignment: .leading)
+            if model.area == .dormitory {
+                Text(SharedCopy.t("area.dormitory.detail")).font(.callout).foregroundStyle(Color.tone("warning"))
+            }
+            if model.sessionReadOnly {
+                Text(SharedCopy.t("settings.readOnlyLaunch")).font(.callout).foregroundStyle(.secondary)
+            } else {
+                accountDraftState
+                Divider()
+                Text(SharedCopy.t("account.saveNote")).font(.callout).foregroundStyle(.secondary)
+                Text(SharedCopy.t("workspace.accountNote")).font(.callout).foregroundStyle(.secondary)
+                if !model.hasUnsavedCredentialChanges && model.hasSavedCredentials && !tourInProgress {
+                    Button(SharedCopy.t("workspace.home")) { open(.home) }
+                        .accessibilityIdentifier("account.done")
                 }
             }
         }
@@ -547,6 +403,8 @@ struct ConnectionPage: View {
     private var accountInput: some View {
         TextField(SharedCopy.t("account.accountLabel"), text: $model.account, prompt: Text(SharedCopy.t("dashboard.accountPlaceholder")))
             .textContentType(.username).textFieldStyle(.roundedBorder).focused($credentialFocus, equals: .account)
+            .accessibilityLabel(SharedCopy.t("account.accountLabel"))
+            .accessibilityIdentifier("account.username")
             .disabled(model.sessionReadOnly)
     }
 
@@ -557,6 +415,8 @@ struct ConnectionPage: View {
                 else { SecureField(SharedCopy.t("account.passwordLabel"), text: $model.password) }
             }.textContentType(.password).textFieldStyle(.roundedBorder)
                 .focused($credentialFocus, equals: .password)
+                .accessibilityLabel(SharedCopy.t("account.passwordLabel"))
+                .accessibilityIdentifier("account.password")
                 .disabled(model.sessionReadOnly)
             Button { showPassword.toggle() } label: {
                 AppIcon(name: showPassword ? "eye-off" : "eye", size: 18)
@@ -565,58 +425,37 @@ struct ConnectionPage: View {
         }
     }
 
-    private var areaSelection: some View {
-        HStack(spacing: 8) {
-            Text(SharedCopy.t("account.areaTitle")).font(AppFont.callout)
-            Picker(SharedCopy.t("account.areaTitle"), selection: $model.area) {
-                ForEach(CampusArea.allCases) { Text($0.title).tag($0) }
-            }
-            .pickerStyle(.menu).labelsHidden().frame(width: 124, alignment: .leading)
-            .disabled(model.sessionReadOnly)
-            InfoButton(topic: "area")
-        }
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
     private var accountDraftState: some View {
-        HStack(spacing: 8) {
-            Text(SharedCopy.t(model.hasUnsavedCredentialChanges ? "account.unsaved" : model.hasSavedCredentials ? "dashboard.accountSaved" : "account.notSaved"))
-                .font(AppFont.caption)
-                .foregroundStyle(model.hasUnsavedCredentialChanges ? Color.tone("warning") : Color.token("textSecondary"))
-            if model.hasUnsavedCredentialChanges {
-                Button(SharedCopy.t("action.discard")) { model.revertCredentialDraft() }
+        FlowLayout(spacing: 12) {
+            if model.hasUnsavedCredentialChanges || !model.hasSavedCredentials {
                 Button(SharedCopy.t("action.saveAccount")) { model.saveCredentials() }
-                    .disabled(model.sessionReadOnly || !model.hasCompleteDraft)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!model.hasCompleteDraft)
+                    .accessibilityIdentifier("account.save")
+                if model.hasUnsavedCredentialChanges {
+                    Button(SharedCopy.t("action.discard")) { model.revertCredentialDraft() }
+                        .accessibilityIdentifier("account.discard")
+                }
+                Text(SharedCopy.t(model.hasUnsavedCredentialChanges ? "account.unsaved" : "account.notSaved"))
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                Label(SharedCopy.t("account.savedDone"), systemImage: "checkmark.circle")
+                    .foregroundStyle(Color.tone("success")).accessibilityIdentifier("account.saved")
             }
         }
-        .fixedSize(horizontal: true, vertical: false)
     }
 
-    // MARK: websites
-
-    private var websiteExpansion: Binding<Bool> {
-        Binding(get: { forms.websitesExpanded }, set: { expanded in
-            forms.setWebsitesExpanded(expanded)
-            if !expanded { websiteFocused = false }
-        })
-    }
-    private var websitesCard: some View {
-        Card(padding: SharedTokens.spaceM) {
-            HStack(alignment: .top, spacing: SharedTokens.spaceXs) {
-                DisclosureHeader(isExpanded: websiteExpansion) {
-                    AppIcon(name: "globe", size: 18, color: .token("accent"))
-                    Text(SharedCopy.t("internet.targets.title")).font(AppFont.headline).accessibilityAddTraits(.isHeader)
-                }.accessibilityIdentifier("websites.disclosure")
-                InfoButton(topic: "websites")
-            }
-            Text(SharedCopy.f("internet.targets.summary", ["total": String(model.customWebsiteTargets.count), "enabled": String(model.selectedWebsiteCount)]))
-                .font(AppFont.callout).foregroundStyle(Color.token("textSecondary"))
-                .accessibilityIdentifier("websites.summary")
-            if forms.websitesExpanded { websitesEditor }
-        }
-    }
     private var websitesEditor: some View {
         VStack(alignment: .leading, spacing: SharedTokens.spaceM) {
+            HStack(spacing: 4) {
+                Text(SharedCopy.f("internet.targets.summary", ["total": String(model.customWebsiteTargets.count),
+                      "enabled": String(model.selectedWebsiteCount)]))
+                    .font(.headline).accessibilityIdentifier("websites.summary")
+                InfoButton(topic: "websites")
+            }
+            if model.sessionReadOnly {
+                Text(SharedCopy.t("settings.readOnlyLaunch")).font(.callout).foregroundStyle(.secondary)
+            }
             if model.probeMode == .quick && model.selectedWebsiteCount > 0 {
                 Text(SharedCopy.t("internet.quickSkips")).font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
             }
@@ -628,9 +467,6 @@ struct ConnectionPage: View {
                             .help(target.url)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    #if os(macOS)
-                    .toggleStyle(.checkbox)
-                    #endif
                     .disabled(!model.canEditWebsiteTargets)
                     Button { model.removeWebsite(target.id) } label: {
                         AppIcon(name: "x", size: 16).frame(width: 32, height: 32).contentShape(Rectangle())
@@ -640,12 +476,14 @@ struct ConnectionPage: View {
             }
             if model.customWebsiteTargets.count < WebsiteTarget.maximumCount {
                 HStack(spacing: 8) {
-                    TextField(SharedCopy.t("internet.addLabel"), text: $newWebsite,
+                    TextField(SharedCopy.t("internet.addLabel"), text: $state.newWebsite,
                               prompt: Text(SharedCopy.t("internet.addPlaceholder")).foregroundColor(Color.token("textSecondary")))
                         .foregroundStyle(Color.token("textPrimary"))
-                        .textFieldStyle(.roundedBorder).focused($websiteFocused).onSubmit(addWebsite)
+                        .accessibilityLabel(SharedCopy.t("internet.addLabel"))
+                        .accessibilityIdentifier("websites.input")
+                        .textFieldStyle(.roundedBorder).focused($websiteFocused).onSubmit(addWebsite).disabled(model.sessionReadOnly)
                     ActionButton(title: SharedCopy.t("internet.add"), icon: "plus", action: addWebsite)
-                        .disabled(newWebsite.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !model.canEditWebsiteTargets)
+                        .disabled(state.newWebsite.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !model.canEditWebsiteTargets)
                 }
             }
             websitePresetButtons
@@ -670,6 +508,8 @@ struct ConnectionPage: View {
                     .font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
                     .fixedSize(horizontal: false, vertical: true)
             }
+            Button(SharedCopy.t("action.viewNetwork")) { open(.network) }
+                .accessibilityIdentifier("websites.results")
             if let error = model.websiteConfigurationError {
                 Text(error).font(AppFont.caption).foregroundStyle(Color.tone("danger"))
             }
@@ -679,13 +519,8 @@ struct ConnectionPage: View {
     private var websitePresetButtons: some View {
         VStack(alignment: .leading, spacing: SharedTokens.spaceS) {
             Text(SharedCopy.t("internet.presets.title")).font(AppFont.callout.weight(.medium))
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: SharedTokens.spaceS) {
-                    ForEach(WebsitePresetPresentation.items) { preset in websitePresetButton(preset) }
-                }.fixedSize(horizontal: true, vertical: false)
-                VStack(alignment: .leading, spacing: SharedTokens.spaceS) {
-                    ForEach(WebsitePresetPresentation.items) { preset in websitePresetButton(preset) }
-                }
+            FlowLayout(spacing: SharedTokens.spaceS) {
+                ForEach(WebsitePresetPresentation.items) { preset in websitePresetButton(preset) }
             }
             Text(SharedCopy.t("internet.presets.detail"))
                 .font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
@@ -701,8 +536,7 @@ struct ConnectionPage: View {
     private func websitePresetButton(_ preset: WebsitePresetPresentation.Item) -> some View {
         let added = model.hasWebsitePreset(key: preset.key)
         return ActionButton(title: SharedCopy.t(preset.titleKey(added: added)), icon: added ? "check" : "plus") {
-            // Presets are saved unchecked. This path deliberately leaves the
-            // manually typed draft, probe mode and current results alone.
+            // Presets start unchecked and leave the typed URL intact.
             let saved = model.addWebsitePreset(key: preset.key)
             websitePresetFeedback.record(key: preset.key, succeeded: saved)
         }
@@ -712,69 +546,10 @@ struct ConnectionPage: View {
     }
 
     private func addWebsite() {
-        if model.addWebsite(newWebsite) { newWebsite = "" }
+        if model.canEditWebsiteTargets && model.addWebsite(state.newWebsite) { state.newWebsite = "" }
     }
 
-    // MARK: network environment
-
-    private var networkRow: some View {
-        Card(padding: SharedTokens.spaceM) {
-            HStack(alignment: .top, spacing: SharedTokens.spaceXs) {
-                DisclosureHeader(isExpanded: $networkDetails.expanded) {
-                    AppIcon(name: "globe", size: 18, color: .token("accent"))
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: SharedTokens.spaceS) { networkHeading }
-                        VStack(alignment: .leading, spacing: SharedTokens.spaceXs) { networkHeading }
-                    }
-                }
-                .accessibilityIdentifier("network.disclosure")
-                InfoButton(topic: "network")
-            }
-            if networkDetails.expanded {
-                Divider()
-                NetworkDetailsView(openProxyAssistant: openCampusDirectAssistant)
-            }
-        }
-    }
-
-    @ViewBuilder private var networkHeading: some View {
-        Text(SharedCopy.t("dashboard.network")).font(AppFont.headline)
-        Text(networkSummary).font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private var networkSummary: String {
-        var parts = [model.connectionKindTitle]
-        if model.systemProxyActive { parts.append(SharedCopy.t("dashboard.proxy")) }
-        if model.tunnelActive { parts.append(SharedCopy.t("dashboard.tunnel")) }
-        return parts.joined(separator: " · ")
-    }
 }
-
-private struct DashboardSection<Content: View>: View {
-    let title: String
-    let icon: String
-    var info: String? = nil
-    var badge: (text: String, tone: String)? = nil
-    @ViewBuilder var content: Content
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                AppIcon(name: icon, size: 18, color: .token("accent"))
-                Text(title).font(AppFont.headline).accessibilityAddTraits(.isHeader)
-                if let info { InfoButton(topic: info) }
-                Spacer(minLength: 8)
-                if let badge { ToneLabel(text: badge.text, tone: badge.tone) }
-            }
-            content
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-        .background(Color.token("surface"), in: RoundedRectangle(cornerRadius: SharedTokens.radiusLarge, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: SharedTokens.radiusLarge, style: .continuous).strokeBorder(Color.token("border")))
-    }
-}
-
 
 private struct WebsiteResultDetails: View {
     let name: String
@@ -847,3 +622,4 @@ struct PartialLoginWarning: ViewModifier {
         }
     }
 }
+#endif

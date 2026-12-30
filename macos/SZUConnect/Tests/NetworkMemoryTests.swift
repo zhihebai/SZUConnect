@@ -80,6 +80,30 @@ struct NetworkMemoryTests {
         let first = store.remember(desc(gateway), area: "dormitory", proofTeaching: true, proofDormitory: true, now: now, newID: identifier(1))
         check(first != nil && store.count == 1, "reliable descriptor remembered")
         check(store.match(desc(gateway), now: now).level == .strong, "same network matches strongly")
+        let live = store.fingerprints(of: [desc(gateway)])
+        check(store.matchAny(live, now: now).record == first && store.matchingIDs(live, now: now) == [identifier(1)],
+              "prepared features resolve the same record and visible IDs")
+        check(store.matchAny(live, now: now, exclude: [identifier(1)]).level == .none,
+              "revocation takes effect without recapturing descriptors")
+        check(store.matchAny(live, now: now.addingTimeInterval(NetworkMemory.expiry + 1)).level == .none,
+              "prepared features never extend record lifetime")
+        var replacement = NetworkMemory(salt: "ffeeddccbbaa99887766554433221100")
+        _ = replacement.remember(desc(gateway), area: "teaching", proofTeaching: true, proofDormitory: false,
+                                 now: now, newID: identifier(3))
+        check(replacement.matchAny(live, now: now).level == .none && replacement.matchingIDs(live, now: now).isEmpty,
+              "prepared features cannot cross store keys")
+        var modified = store
+        _ = modified.remember(desc(gateway), area: "teaching", proofTeaching: true, proofDormitory: false,
+                              now: now, newID: identifier(3))
+        check(modified.matchAny(live, now: now).area == "teaching"
+              && modified.matchAny(live, now: now, requireDormitoryProof: true).level == .none,
+              "scope changes take effect with the same prepared features")
+        let conflict = desc("b8:27:eb:44:55:66")
+        for pair in [[conflict, desc(gateway)], [desc(gateway), conflict], [conflict, desc(nil, nil)]] {
+            let candidate = store.fingerprints(of: pair)
+            check(store.matchAny(candidate, now: now).level == (pair.contains(desc(gateway)) ? .strong : .conflict),
+                  "conflict suppresses weak matches without hiding a strong match")
+        }
         let again = store.remember(desc(gateway, "172.30.16.1", "172.30.16.0/20"), area: "dormitory", proofTeaching: true,
                                    proofDormitory: true, now: now.addingTimeInterval(10), newID: identifier(2))
         check(again == first && store.count == 1, "same gateway hardware refreshes the record instead of duplicating")

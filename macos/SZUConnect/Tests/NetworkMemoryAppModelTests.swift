@@ -377,6 +377,8 @@ struct NetworkMemoryAppModelTests {
                 authenticationRoute: wrongRoute, requiresPhysicalBinding: true)
             check(model.currentRememberedNetworkID == nil, "A route bound to another descriptor cannot borrow the current display marker")
             model.receivePath(usable: true, interfaces: "Fixture interface", identity: identity, descriptors: [descriptor], sessionOnlyTrust: true)
+            check(model.memoryInstructionKey == "memory.hint.sessionOnly",
+                  "A session-only attachment never points to a missing permanent memory action")
             check(model.currentRememberedNetworkID == nil, "Session-only identity never appears as a current permanent memory")
             attach(model)
             check(try Data(contentsOf: store) == original, "Display-only marker changes preserve the exact stored network-memory bytes")
@@ -703,11 +705,11 @@ struct NetworkMemoryAppModelTests {
             let service = MemoryConnectionService()
             let model = fixture(store: store, service: service, recoveryStore: journalURL, credentials: true)
             model.area = .dormitory; model.setMonitoringMode(.recover)
-            check(model.automaticRecoveryPaused && model.holds == [hold], "\(reason.key): fixture restores the existing hold")
+            check(model.pausedForAutomatic && model.holds == [hold], "\(reason.key): fixture restores the existing hold")
             await service.configure(report: offline, replies: [both])
             model.verifyAndRememberCurrentNetwork(); try await finish(model)
             check(model.networkRemembered && model.currentNetworkAuthorized, "\(reason.key): explicit memory setup may still complete")
-            check(model.holds == [hold] && model.automaticRecoveryPaused && model.cooldownRemaining == 90,
+            check(model.holds == [hold] && model.pausedForAutomatic && model.cooldownRemaining == 90,
                   "\(reason.key): remembering preserves the hold and full submission cooldown")
             await model.runAutomaticCycle(); await model.runAutomaticCycle()
             check(await service.snapshot().logins == 0 && model.holds == [hold],
@@ -731,7 +733,10 @@ struct NetworkMemoryAppModelTests {
             check(model.networkRemembered && model.holds == [hold] && model.autoLoginKey == "limited",
                   "Teaching memory setup does not clear a partial authentication hold")
             model.resumeAutomaticRecovery()
-            check(model.holds.isEmpty, "Only the explicit resume action clears the partial hold")
+            check(model.holds == [hold] && model.autoLoginKey == "limited",
+                  "Continue cannot clear a password refusal on only one entry")
+            model.password = "fixture-corrected"
+            check(model.saveCredentials() && model.holds.isEmpty, "Saving a corrected password clears the partial hold")
         }
 
         // Failed revocation writes suppress eligibility throughout this process even if the old
@@ -918,6 +923,8 @@ struct NetworkMemoryAppModelTests {
             let root = try folder(); defer { try? FileManager.default.removeItem(at: root) }
             let service = MemoryConnectionService()
             let model = fixture(store: root.appendingPathComponent("network-memory.json"), service: service, credentials: true)
+            check(model.presentation.headline == "status.idle.headline" && model.presentation.primary == "check",
+                  "The first usable attachment offers a first check without claiming a change")
             model.setProbeMode(.complete)
             model.checkConnection(); try await finish(model)
             let checkedAt = model.lastCheckedAt

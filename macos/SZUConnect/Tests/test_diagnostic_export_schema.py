@@ -149,6 +149,11 @@ class MacDiagnosticSchemaTests(unittest.TestCase):
             with self.subTest(omitted=key):
                 value = modern_report(); del value[key]; self.valid(value)
 
+    def test_dual_interface_separators(self):
+        for label in ("Wi-Fi、有线", "有线、Wi-Fi", "Wi-Fi · 有线", "有线 · Wi-Fi"):
+            self.valid(self.mutate(["samples", 0, "interface"], label))
+        self.invalid(self.mutate(["samples", 0, "interface"], "Wi-Fi en0、有线 en5"))
+
     def test_all_known_enums(self):
         for name in ["wifi", "ethernet", "multiple", "tunnelHidden", "none", "unknown"]:
             with self.subTest(connection=name): self.valid(self.mutate(["environment", "connection"], name))

@@ -1,86 +1,48 @@
+#if os(iOS)
 import SwiftUI
-#if os(macOS)
-import AppKit
-#endif
 
 /// Setup follows live state and uses the ordinary controls. Wi-Fi association is optional.
 struct ConnectionSetupView: View {
     @EnvironmentObject private var model: AppModel
+    let progress: ConnectionSetupProgress
     let open: (DashboardDestination) -> Void
-    var openNetworkSettings: () -> Void = {}
-    @State private var expanded = true
+    @Binding var expanded: Bool
 
-    private var hasMemory: Bool { model.recoverySetupHasNetwork }
-    private var accountSaved: Bool { model.hasSavedCredentials && !model.hasUnsavedCredentialChanges }
-    private var automatic: Bool { model.monitoringMode == .recover }
-    private var step: ConnectionSetupStep {
-        .next(networkAvailable: model.networkAvailable, hasNetworkMemory: hasMemory,
-              accountSaved: accountSaved, automatic: automatic)
+    private var step: ConnectionSetupStep { progress.step }
+    private var instruction: String? {
+        guard step == .memory else { return "setup." + step.rawValue + ".body" }
+        // Details of blocked or ongoing actions already appear beside the controls.
+        guard let key = model.memoryInstructionKey, ["setup.memory.body", "memory.hint.sessionOnly"].contains(key) else { return nil }
+        return key
     }
-    private var complete: Int { [hasMemory, accountSaved, automatic].filter { $0 }.count }
-    #if os(macOS)
-    private var usingWiredRoute: Bool { model.usingWiredCampusRoute }
-    #endif
 
     var body: some View {
-        if !model.sessionReadOnly {
-            Card(padding: SharedTokens.spaceM) {
-                if step == .ready {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 8) { readyContent }
-                        VStack(alignment: .leading, spacing: 8) { readyContent }
-                    }
-                } else {
-                    DisclosureGroup(isExpanded: $expanded) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(SharedCopy.t("setup." + step.rawValue + ".body"))
-                                .font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
-                                .fixedSize(horizontal: false, vertical: true)
-                            ViewThatFits(in: .horizontal) {
-                                HStack(spacing: 8) { setupActions }
-                                VStack(alignment: .leading, spacing: 8) { setupActions }
-                            }
-                        }.padding(.top, 6)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Text(SharedCopy.t("setup.title")).font(AppFont.callout.weight(.semibold))
-                            Spacer(minLength: 0)
-                            Text(SharedCopy.f("setup.progress", ["count": String(complete)]))
-                                .font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
-                        }
-                    }
-                    .disclosureGroupStyle(FullRowDisclosureStyle())
+        DisclosureGroup(isExpanded: $expanded) {
+            VStack(alignment: .leading, spacing: SharedTokens.spaceXs) {
+                if let instruction {
+                    Text(SharedCopy.t(instruction))
+                        .font(AppFont.callout).foregroundStyle(Color.token("textSecondary"))
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+                FlowLayout { setupActions }
             }
-            .accessibilityIdentifier("setup.checklist")
+        } label: {
+            HStack(spacing: SharedTokens.spaceS) {
+                Text(SharedCopy.t("setup.title")).font(AppFont.callout.weight(.semibold))
+                Text(SharedCopy.f("setup.progress", ["count": String(progress.completedCount)]))
+                    .font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
+            }
         }
-    }
-
-    @ViewBuilder private var readyContent: some View {
-        Label {
-            Text(SharedCopy.t("setup.ready")).font(AppFont.caption)
-        } icon: { AppIcon(name: "check", size: 14, color: .token("success")) }
-        #if os(macOS)
-        if !usingWiredRoute {
-            WiFiSetupShortcut(controller: model.wifiRecovery, open: { open(.wifiRecovery) })
-        }
-        #endif
+        .disclosureGroupStyle(FullRowDisclosureStyle())
+        .accessibilityIdentifier("setup.checklist")
     }
 
     @ViewBuilder private var setupActions: some View {
         switch step {
         case .network:
-            #if os(macOS)
-            ActionButton(title: SharedCopy.t("setup.network.action"), icon: "signal") {
-                guard !model.isPreview,
-                      let url = URL(string: "x-apple.systempreferences:com.apple.wifi-settings-extension"),
-                      NSWorkspace.shared.open(url) else { open(.help); return }
-            }
-            #else
             EmptyView()
-            #endif
         case .memory:
-            ActionButton(title: SharedCopy.t("setup.memory.action"), icon: "bookmark", action: openNetworkSettings)
+            EmptyView() // Verification and one-time trust are directly below the instructions.
         case .account:
             ActionButton(title: SharedCopy.t("setup.account.action"), icon: "user") { open(.account) }
         case .recovery:
@@ -88,7 +50,9 @@ struct ConnectionSetupView: View {
                 .disabled(model.busy)
         case .ready: EmptyView()
         }
-        ActionButton(title: SharedCopy.t("setup.steps"), kind: .plain) { open(.help) }
+        Button(SharedCopy.t("setup.steps")) { open(.quickStart) }
+            .buttonStyle(.plain).foregroundStyle(Color.token("accent")).frame(minHeight: 28)
+            .accessibilityIdentifier("setup.quickStart")
     }
 }
 
@@ -121,22 +85,6 @@ struct QuickStartHelpView: View {
         .accessibilityIdentifier("help.quickStart")
     }
 }
-
-#if os(macOS)
-private struct WiFiSetupShortcut: View {
-    @ObservedObject var controller: WiFiRecoveryController
-    let open: () -> Void
-    var body: some View {
-        let needsTarget = controller.autoJoinEnabled
-            && (controller.setupIssue == .noKnownNetworks || controller.setupIssue == .noSelection)
-        Button(SharedCopy.t(needsTarget ? "wifiRecovery.selectionRequired.action"
-            : controller.autoJoinEnabled ? "setup.wifi.manage" : "setup.wifi.optional"), action: open)
-            .font(AppFont.caption).buttonStyle(.plain)
-            .foregroundStyle(needsTarget ? Color.tone("warning") : Color.token("accent"))
-            .accessibilityIdentifier("setup.wifi")
-    }
-}
-#endif
 
 struct TourAnchorPreference: PreferenceKey {
     static var defaultValue: [TourTarget: Anchor<CGRect>] = [:]
@@ -249,10 +197,11 @@ struct OnboardingView: View {
             if model.busy { return SharedCopy.t("guide.login.running") }
             return SharedCopy.t(model.isOnline ? "guide.login.online" : "guide.login.waiting")
         case .memory:
-            return SharedCopy.t(model.recoverySetupHasNetwork ? "guide.memory.saved" : "guide.memory.waiting")
+            return SharedCopy.t(model.memoryInstructionKey ?? "guide.memory.waiting")
         case .recovery:
             return SharedCopy.f("guide.recovery.mode", ["mode": model.monitoringMode.title])
         default: return nil
         }
     }
 }
+#endif

@@ -1,17 +1,8 @@
 import Foundation
 import Combine
-#if canImport(CFNetwork)
-import CFNetwork
-#endif
 
 // Read-only proxy facts and the shared compatibility diagnosis (shared/fixtures/proxy-environment-cases.json,
 // compat-diagnosis-cases.json). The app never changes proxy, VPN, DNS or routes.
-struct ProxySnapshot: Equatable {
-    var readable = false
-    var http = false, https = false, socks = false, pac = false, autoDiscovery = false
-    var exceptions: [String] = []
-}
-
 struct ProxySummary: Equatable {
     var state: String         // unknown | off | on
     var kinds: [String]       // http https socks pac autoDiscovery
@@ -92,24 +83,6 @@ enum ProxyRules {
         return ProxySummary(state: "on", kinds: kinds, campusBypass: covered == campusHosts.count ? "all" : (covered > 0 ? "partial" : "none"))
     }
 
-    /// macOS/iOS system proxy of the current network service (read-only).
-    static func readSystem() -> ProxySnapshot {
-        #if canImport(CFNetwork)
-        guard let unmanaged = CFNetworkCopySystemProxySettings(),
-              let settings = unmanaged.takeRetainedValue() as NSDictionary as? [String: Any] else { return ProxySnapshot() }
-        func enabled(_ key: String) -> Bool { (settings[key] as? NSNumber)?.boolValue ?? false }
-        var snapshot = ProxySnapshot(readable: true)
-        snapshot.http = enabled("HTTPEnable")
-        snapshot.https = enabled("HTTPSEnable")
-        snapshot.socks = enabled("SOCKSEnable")
-        snapshot.pac = enabled("ProxyAutoConfigEnable")
-        snapshot.autoDiscovery = enabled("ProxyAutoDiscoveryEnable")
-        snapshot.exceptions = settings["ExceptionsList"] as? [String] ?? []
-        return snapshot
-        #else
-        return ProxySnapshot()
-        #endif
-    }
 }
 
 struct CompatInput: Equatable {

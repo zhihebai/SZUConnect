@@ -67,8 +67,7 @@ def cpp_string(text):
     return '"' + "".join(out) + '"'
 
 
-def load_icons():
-    folder = SHARED / "icons"
+def load_icons(folder=SHARED / "icons"):
     icons = {}
     if not folder.exists():
         return icons
@@ -175,7 +174,7 @@ def generate():
     lines += ["    ]", "}", ""]
     files[MAC_OUT / "SharedCopy.swift"] = "\n".join(lines)
 
-    colors = tokens["color"]
+    colors = {**tokens["color"], **tokens.get("appleColor", {})}
     lines = [f"// {HEADER}", "import SwiftUI", "#if os(macOS)", "import AppKit", "#else", "import UIKit", "#endif", "",
              "/// Shared design tokens (shared/design-tokens.json).", "enum SharedTokens {",
              "    struct RGBA: Equatable, Sendable { let r: Double; let g: Double; let b: Double; let a: Double }",
@@ -208,12 +207,24 @@ def generate():
     if icons:
         lines = [f"// {HEADER}", "import Foundation", "",
                  "/// Normalized 24x24 stroke icon paths (absolute M/L/C/Z only) from shared/icons/*.svg.",
-                 "enum SharedIcons {", "    static let paths: [String: String] = ["]
+                 "enum SharedIcons {", "    private static let common: [String: String] = ["]
         for name in sorted(icon_aliases):
             lines.append(f"        {swift_string(name)}: {swift_string(icon_aliases[name])},")
-        lines += ["    ]", "}", ""]
+        lines.append("    ]")
+        mac_icons = load_icons(SHARED / "icons" / "macos")
+        if mac_icons:
+            if icon_aliases.keys() & mac_icons.keys():
+                raise SystemExit("macOS icons cannot shadow shared icons")
+            lines += ["    #if os(macOS)", "    static let paths = common.merging(["]
+            for name, data in mac_icons.items():
+                lines.append(f"        {swift_string(name)}: {swift_string(data)},")
+            lines += ["    ]) { original, _ in original }", "    #else", "    static let paths = common", "    #endif"]
+        else:
+            lines.append("    static let paths = common")
+        lines += ["}", ""]
         files[MAC_OUT / "SharedIcons.swift"] = "\n".join(lines)
 
+    colors = tokens["color"]
     # ---------------- C++ ----------------
     files[WIN_OUT / "shared_copy.hpp"] = "\n".join([
         f"// {HEADER}", "#pragma once", "#include <string>", "#include <string_view>", "#include <utility>", "#include <vector>", "",
@@ -231,10 +242,13 @@ def generate():
         *[f"    {{{cpp_string(entry['key'])}, {cpp_string(entry['url'])}}}," for entry in website_presets],
         "};",
         "}  // namespace szu::links", ""])
+    # Only emit entries with a Windows translation. An empty translation is valid.
+    win_keys = [key for key, value in sorted(flat.items())
+                if not isinstance(value, dict) or "windows" in value]
     lines = [f"// {HEADER}", '#include "shared_copy.hpp"', "#include <algorithm>", "#include <array>", "",
              "namespace szu::copy {", "namespace {", "struct Entry { std::string_view key; std::string_view value; };",
-             f"constexpr std::array<Entry, {len(flat)}> kEntries = {{{{"]
-    for key in sorted(flat):
+             f"constexpr std::array<Entry, {len(win_keys)}> kEntries = {{{{"]
+    for key in win_keys:
         lines.append(f"    Entry{{{cpp_string(key)}, {cpp_string(platform_copy(flat[key], 'windows'))}}},")
     lines += ["}};", "const Entry* find(std::string_view key) {",
               "    auto it = std::lower_bound(kEntries.begin(), kEntries.end(), key,",

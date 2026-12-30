@@ -2,13 +2,15 @@
 import AppKit
 
 /// Window ownership is separate from visibility: minimizing or hiding an app does not close it.
-struct DockWindowState {
+struct DockWindowState: Equatable {
     var isOpen: Bool
     var isVisible: Bool
     var isMiniaturized: Bool
     var appIsHidden: Bool
 
-    var needsDock: Bool { isOpen && (isVisible || isMiniaturized || appIsHidden) }
+    var hasSheet = false
+
+    var needsDock: Bool { isOpen && (isVisible || isMiniaturized || appIsHidden || hasSheet) }
 }
 
 enum DockVisibilityDecision {
@@ -23,6 +25,7 @@ final class DockVisibilityController {
     private final class TrackedWindow {
         weak var window: NSWindow?
         var open = true
+        var lastState: DockWindowState?
         init(_ window: NSWindow) { self.window = window }
     }
 
@@ -30,6 +33,7 @@ final class DockVisibilityController {
     private var tracked: [ObjectIdentifier: TrackedWindow] = [:]
     private var observers: [NSObjectProtocol] = []
     private var permissionOwners = Set<ObjectIdentifier>()
+    private var modalActive = false
     private var scheduled = false
     private var started = false
     private var startupSettled = false
@@ -53,15 +57,14 @@ final class DockVisibilityController {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    if let window = note.object as? NSWindow, self.isUserWindow(window),
-                       window.isVisible || window.isMiniaturized {
+                    if note.name == NSWindow.didUpdateNotification {
+                        guard let window = note.object as? NSWindow, self.updateNeedsSync(window) else { return }
+                    } else if let window = note.object as? NSWindow, self.isUserWindow(window),
+                              window.isVisible || window.isMiniaturized {
                         let visibleReopen = note.name == NSWindow.didBecomeKeyNotification
                             || note.name == NSWindow.didBecomeMainNotification
                             || note.name == NSWindow.didDeminiaturizeNotification
-                        if self.tracked[ObjectIdentifier(window)] == nil || visibleReopen { self.track(window) }
-                        if window.identifier?.rawValue == "SZUConnect.dashboard" {
-                            self.presentingUserWindow = false
-                        }
+                        if self.item(for: window) == nil || visibleReopen { self.track(window) }
                     }
                     self.scheduleSynchronization()
                 }
@@ -70,8 +73,8 @@ final class DockVisibilityController {
         observers.append(center.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] note in
             MainActor.assumeIsolated {
                 guard let self, let window = note.object as? NSWindow else { return }
-                self.tracked[ObjectIdentifier(window)]?.open = false
-                if window.identifier?.rawValue == "SZUConnect.dashboard" { self.presentingUserWindow = false }
+                self.item(for: window)?.open = false
+                if self.isUserWindow(window) { self.presentingUserWindow = false }
                 self.scheduleSynchronization()
             }
         })
@@ -103,10 +106,34 @@ final class DockVisibilityController {
         synchronize()
     }
 
+    private func item(for window: NSWindow) -> TrackedWindow? {
+        guard let item = tracked[ObjectIdentifier(window)], item.window === window else { return nil }
+        return item
+    }
+
     func track(_ window: NSWindow) {
-        let id = ObjectIdentifier(window)
-        if let prior = tracked[id], prior.window === window { prior.open = true }
-        else { tracked[id] = TrackedWindow(window) }
+        if let prior = item(for: window) {
+            prior.open = true
+            return
+        }
+        tracked[ObjectIdentifier(window)] = TrackedWindow(window)
+    }
+
+    private func state(_ window: NSWindow, open: Bool) -> DockWindowState {
+        DockWindowState(isOpen: open, isVisible: window.isVisible, isMiniaturized: window.isMiniaturized,
+                        appIsHidden: application.isHidden, hasSheet: window.attachedSheet != nil)
+    }
+
+    // Scrolling and typing can each trigger didUpdate. A full scan is only
+    // needed after an actual window transition or a change in modal state.
+    private func updateNeedsSync(_ window: NSWindow) -> Bool {
+        let modalChanged = modalActive != (application.modalWindow != nil)
+        guard let value = item(for: window) else {
+            return modalChanged || ((window.isVisible || window.isMiniaturized) && isUserWindow(window))
+        }
+        let current = state(window, open: value.open)
+        return modalChanged || value.lastState != current
+            || (presentingUserWindow && value.open && current.isVisible)
     }
 
     /// Explicit user actions may reveal a window; routine state refreshes cannot call this.
@@ -131,16 +158,18 @@ final class DockVisibilityController {
         tracked = tracked.filter { $0.value.window != nil }
         // Retain auxiliary dialogs, but exclude status-item panels and AppKit's menu windows.
         for window in application.windows where isUserWindow(window) && window.isVisible {
-            if tracked[ObjectIdentifier(window)] == nil { track(window) }
+            if item(for: window) == nil { track(window) }
         }
+        modalActive = application.modalWindow != nil
         let windows = tracked.values.compactMap { item -> DockWindowState? in
             guard let window = item.window else { return nil }
-            return DockWindowState(isOpen: item.open, isVisible: window.isVisible,
-                                   isMiniaturized: window.isMiniaturized, appIsHidden: application.isHidden)
+            let current = state(window, open: item.open)
+            item.lastState = current
+            if presentingUserWindow, item.open, current.isVisible, isUserWindow(window) { presentingUserWindow = false }
+            return current
         }
-        let sheetActive = tracked.values.contains { $0.open && $0.window?.attachedSheet != nil }
         apply(DockVisibilityDecision.policy(alwaysShow: alwaysShow, windows: windows,
-              interacting: application.modalWindow != nil || sheetActive || !permissionOwners.isEmpty || presentingUserWindow))
+              interacting: modalActive || !permissionOwners.isEmpty || presentingUserWindow))
     }
 
     private func isUserWindow(_ window: NSWindow) -> Bool {

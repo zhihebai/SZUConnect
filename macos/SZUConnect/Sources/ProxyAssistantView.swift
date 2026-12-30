@@ -6,8 +6,8 @@ import UniformTypeIdentifiers
 
 @MainActor @Observable
 final class ProxyAssistantModel {
-    enum Client: String, CaseIterable, Identifiable { case verge, v2rayn, party, generic, mihomo, singbox; var id: String { rawValue } }
-    var client: Client?
+    enum Client: String, CaseIterable, Identifiable { case verge, v2rayn, party, generic, file; var id: String { rawValue } }
+    var client: Client = .verge
     var format = ProxyAssistantFormat.clashScript
     var preview: ProxyAssistantPreview?
     var feedback: String?
@@ -69,14 +69,9 @@ struct ProxyAssistantView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var model: ProxyAssistantModel
     @StateObject private var runner = CompatibilityRunner()
-    @State private var proxy = ProxyRules.summarize(ProxyRules.readSystem())
+    @State private var proxy: ProxySummary?
     @State private var toolToken: AppModel.CampusDirectToolToken?
-    @State private var advanced = false
-    @State private var choosingClient = false
-    @State private var contentHeight: CGFloat = 0
-    @State private var headerHeight: CGFloat = 0
-    @State private var tunSteps = false
-    @State private var manualRules = false
+    @State private var showInfo = false
     @State private var copied: String?
     @State private var confirmation: Confirmation?
     private enum Confirmation: String, Identifiable { case restore, discard; var id: String { rawValue } }
@@ -84,101 +79,105 @@ struct ProxyAssistantView: View {
         self.readOnly = readOnly
         _model = State(initialValue: ProxyAssistantModel(readOnly: readOnly))
     }
-    private var fileEditorVisible: Bool {
-        !choosingClient && advanced && (model.client == .mihomo || model.client == .singbox || model.client == .verge)
-    }
+
+    private var canEdit: Bool { !readOnly && !app.busy && !app.isMaintaining && !model.selecting && !runner.running }
+
     var body: some View {
-        VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(SharedCopy.t("proxyAssistant.title")).font(AppFont.title.weight(.semibold))
-                Spacer()
-                Button(action: close) { AppIcon(name: "x", size: 16).frame(width: 32, height: 32).contentShape(Rectangle()) }
-                    .buttonStyle(.plain).help(SharedCopy.t("proxyAssistantMac.close"))
-                    .accessibilityLabel(SharedCopy.t("proxyAssistantMac.close"))
-                    .accessibilityIdentifier("proxyAssistant.close")
-            }.padding(SharedTokens.spaceL)
-                .background(GeometryReader { geometry in
-                    Color.clear.preference(key: ProxyAssistantHeaderHeightKey.self, value: geometry.size.height)
-                })
-            Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: SharedTokens.spaceL) {
-                    Text(SharedCopy.t("proxyAssistant.intro"))
-                    clientSelection
-                    if let client = model.client, !choosingClient, client != .mihomo && client != .singbox {
-                        VStack(alignment: .leading, spacing: SharedTokens.spaceM) {
-                            Text(SharedCopy.t("proxyAssistant.stepsTitle")).font(AppFont.headline)
-                                .accessibilityAddTraits(.isHeader)
-                            clientInstructions(client)
-                            if client == .verge {
-                                DisclosureGroup(isExpanded: $tunSteps) {
-                                    Text(SharedCopy.t("proxyAssistant.verge.tunDetail"))
-                                        .foregroundStyle(Color.token("textSecondary"))
-                                } label: {
-                                    Text(SharedCopy.t("proxyAssistant.verge.tunSteps"))
-                                        .accessibilityIdentifier("proxyAssistant.tunSteps")
-                                }.disclosureGroupStyle(FullRowDisclosureStyle())
-                            }
-                        }.accessibilityIdentifier("proxyAssistant.steps")
-                    }
-                    DisclosureGroup(isExpanded: $advanced) {
-                        VStack(alignment: .leading, spacing: SharedTokens.spaceM) {
-                            clientButton(.mihomo)
-                            clientButton(.singbox)
-                            if fileEditorVisible { advancedOptions }
-                            if fileEditorVisible && model.format != .singBox {
-                                DisclosureGroup(isExpanded: $manualRules) {
-                                    Text(SharedCopy.t("compat.rules.detail")).foregroundStyle(Color.token("textSecondary"))
-                                    Text(ProxyRules.rulesText).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                                    Button(SharedCopy.t(copied == "rules" ? "compat.rules.copied" : "compat.rules.copy")) {
-                                        Clipboard.copy(ProxyRules.rulesText); copied = "rules"
-                                    }.accessibilityIdentifier("proxyAssistant.copyRules")
-                                } label: {
-                                    Text(SharedCopy.t("proxyAssistant.manualRules"))
-                                        .accessibilityIdentifier("proxyAssistant.manualRules")
-                                }.disclosureGroupStyle(FullRowDisclosureStyle())
-                            }
-                            if fileEditorVisible && !model.hasBackup { backupControls }
-                        }.padding(.top, SharedTokens.spaceS)
-                    } label: {
-                        Text(SharedCopy.t("proxyAssistant.advanced"))
-                            .accessibilityIdentifier("proxyAssistant.advanced")
-                    }.disclosureGroupStyle(FullRowDisclosureStyle())
-                    if let feedback = model.feedback {
-                        Text(SharedCopy.t(feedback)).foregroundStyle(Color.token(feedback.contains(".error.") ? "warning" : "textPrimary"))
-                            .accessibilityIdentifier("proxyAssistant.feedback")
-                    }
-                    Card(padding: SharedTokens.spaceM) {
-                        HStack(spacing: SharedTokens.spaceS) {
-                            Text(SharedCopy.t("proxyAssistant.checkTitle")).font(AppFont.headline)
-                                .accessibilityAddTraits(.isHeader)
-                            InfoButton(topic: "addressResolution")
-                        }
-                        diagnosisControls
-                    }.accessibilityIdentifier("proxyAssistant.checkSection")
-                    if model.hasBackup { backupControls }
-                    if readOnly { Text(SharedCopy.t("proxyAssistantMac.readonly")).font(AppFont.caption) }
+                Text(SharedCopy.t("workspace.panel.bypass")).panelFont(13, weight: .semibold).accessibilityAddTraits(.isHeader)
+                Button { showInfo.toggle() } label: {
+                    Image(systemName: "info.circle").frame(width: 22, height: 22)
                 }
-                .font(AppFont.callout).fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading).padding(SharedTokens.spaceL)
-                .background(GeometryReader { geometry in
-                    Color.clear.preference(key: ProxyAssistantContentHeightKey.self, value: geometry.size.height)
-                })
+                .buttonStyle(FlatControl())
+                .accessibilityLabel(SharedCopy.t("workspace.panel.comparison"))
+                .accessibilityIdentifier("proxyAssistant.info")
+                .popover(isPresented: $showInfo) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(SharedCopy.t("workspace.panel.comparisonInfo"))
+                        Text(SharedCopy.t("workspace.panel.comparisonDirect")).foregroundStyle(Color.panelMuted)
+                        if model.client == .verge {
+                            Text(SharedCopy.t("proxyAssistant.verge.tunSteps"))
+                                .panelFont(12, weight: .semibold).padding(.top, 4)
+                            Text(SharedCopy.t("proxyAssistant.verge.tunDetail")).textSelection(.enabled)
+                        }
+                    }
+                    .panelFont().foregroundStyle(Color.panelInk).lineSpacing(2)
+                    .frame(width: 248, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                    .padding(14)
+                    .onExitCommand { showInfo = false }
+                }
+                Spacer()
+                SmallSymbol(symbol: .close, title: SharedCopy.t("action.close"), size: 11, action: close)
+                    .accessibilityIdentifier("proxyAssistant.close")
+            }
+            let proxied = app.systemProxyActive || app.tunnelActive
+            Text(SharedCopy.t(proxied ? "workspace.panel.directNeeded" : "workspace.panel.directNotNeeded"))
+                .foregroundStyle(proxied ? Color.token("panelOrange") : Color.panelMuted).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 7) {
+                Text(SharedCopy.t("workspace.panel.client")).foregroundStyle(Color.panelMuted)
+                let title: (ProxyAssistantModel.Client) -> String = { client in
+                    client == .file ? SharedCopy.t("workspace.panel.file") : SharedCopy.t("proxyAssistant.format." + client.rawValue)
+                }
+                PanelMenuButton(SharedCopy.t("workspace.panel.client"), .choice(title(model.client)),
+                                options: PanelOption.choices(ProxyAssistantModel.Client.allCases, selected: model.client,
+                                                             label: title, select: select))
+                    .fixedSize().disabled(model.selecting)
+                .accessibilityIdentifier("proxyAssistant.client")
+            }
+            VStack(spacing: 0) {
+                PanelScroll(limit: 365) {
+                    VStack(alignment: .leading, spacing: 9) {
+                        if model.client == .file { fileOptions }
+                        else { steps }
+                        if let feedback = model.feedback {
+                            Text(SharedCopy.t(feedback)).fixedSize(horizontal: false, vertical: true)
+                                .accessibilityIdentifier("proxyAssistant.feedback")
+                        }
+                        if let input = runner.input {
+                            let results = ProxyAssistantCheckPresentation(campusDirect: input.campusDirect, campusSystem: input.campusSystem,
+                                                                        publicDirect: input.publicDirect, publicSystem: input.publicSystem)
+                            ProxyAssistantCheckTable(results: results)
+                            if let verdict = runner.verdict {
+                                Text(SharedCopy.t(results.adviceKey(for: verdict.verdict)))
+                                    .accessibilityIdentifier("proxyAssistant.test.advice")
+                            }
+                        }
+                        if readOnly { Text(SharedCopy.t("proxyAssistantMac.readonly")).foregroundStyle(Color.panelMuted).panelFont(11) }
+                    }
+                    .fixedSize(horizontal: false, vertical: true).lineSpacing(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }.id(model.client)
+            }
+            // Reserve room for the three steps and the tallest inline rules preview.
+            // The sheet can still grow for results, feedback and larger text.
+            .frame(minHeight: 226, alignment: .topLeading)
+            .panelSwitch(trigger: model.client)
+            footer
+        }
+        .buttonStyle(PanelButtonStyle())
+        .panelFont().foregroundStyle(Color.panelInk)
+        .padding(.horizontal, 18).padding(.top, 14).padding(.bottom, 16)
+        .frame(width: 416).background(Color.token("panelSolid"))
+        .interactiveDismissDisabled(showInfo || runner.running)
+        .onExitCommand {
+            if showInfo { showInfo = false }
+            else if runner.running { cancelDiagnosis() }
+            else { close() }
+        }
+        .task {
+            guard !app.isPreview && app.userInterfaceDefaults != nil else { return }
+            proxy = ProxyRules.summarize(ProxySnapshot.readSystem())
+            while !Task.isCancelled && !app.isMaintaining {
+                do { try await Task.sleep(for: .seconds(5), tolerance: .milliseconds(200)) } catch { return }
+                let latest = ProxyRules.summarize(ProxySnapshot.readSystem())
+                guard latest == proxy else { close(); return }
             }
         }
-        .frame(minWidth: 440, idealWidth: 500, maxWidth: 560)
-        .frame(height: ProxyAssistantLayout.sheetHeight(content: contentHeight, header: headerHeight,
-            screen: NSScreen.main?.visibleFrame.height ?? 760))
-        .onPreferenceChange(ProxyAssistantContentHeightKey.self) { contentHeight = $0 }
-        .onPreferenceChange(ProxyAssistantHeaderHeightKey.self) { headerHeight = $0 }
-        .background(Color.token("background"))
-        .onExitCommand(perform: close)
-        .task {
-            while !Task.isCancelled && !app.isMaintaining {
-                let latest = ProxyRules.summarize(ProxyRules.readSystem())
-                guard latest == proxy else { close(); return }
-                do { try await Task.sleep(for: .seconds(5)) } catch { return }
-            }
+        .task(id: copied) {
+            guard copied != nil else { return }
+            do { try await Task.sleep(for: .seconds(1.5)) } catch { return }
+            if !Task.isCancelled { copied = nil }
         }
         .onChange(of: runner.running) { wasRunning, running in
             guard wasRunning, !running, let token = toolToken else { return }
@@ -191,206 +190,184 @@ struct ProxyAssistantView: View {
         .onChange(of: app.tunnelActive) { _, _ in close() }
         .onChange(of: app.isMaintaining) { _, maintaining in if maintaining { close() } }
         .onDisappear { model.invalidate(); cancelDiagnosis() }
-        .sheet(item: $confirmation) { action in
-            AppConfirmationSheet(title: SharedCopy.t(action == .restore ? "proxyAssistant.restoreTitle" : "proxyAssistant.discardTitle"), height: 270,
-                                 closeIdentifier: "proxyAssistant.confirm.close", close: { confirmation = nil }) {
-                Text(SharedCopy.t(action == .restore ? "proxyAssistant.restoreDetail" : "proxyAssistant.discardDetail"))
-                    .fixedSize(horizontal: false, vertical: true)
-            } actions: {
-                Button(SharedCopy.t("action.cancel")) { confirmation = nil }.keyboardShortcut(.cancelAction)
-                Button(SharedCopy.t(action == .restore ? "proxyAssistant.restore" : "proxyAssistant.discardTitle")) {
-                    cancelDiagnosis()
-                    if action == .restore { model.restore() } else { model.discard() }
-                    confirmation = nil
-                }.buttonStyle(.borderedProminent)
+        .alert(SharedCopy.t(confirmation == .restore ? "proxyAssistant.restoreTitle" : "proxyAssistant.discardTitle"),
+               isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }), presenting: confirmation) { action in
+            Button(SharedCopy.t("action.cancel"), role: .cancel) {}
+            Button(SharedCopy.t(action == .restore ? "proxyAssistant.restore" : "proxyAssistant.discardTitle"), role: .destructive) {
+                guard canEdit && model.hasBackup else { return }
+                cancelDiagnosis()
+                if action == .restore { model.restore() } else { model.discard() }
+            }
+        } message: { action in
+            Text(SharedCopy.t(action == .restore ? "proxyAssistant.restoreDetail" : "proxyAssistant.discardDetail"))
+        }
+    }
+
+    private var rules: String {
+        switch model.client {
+        case .v2rayn: ProxyAssistantConfig.v2raynRules
+        case .generic: ProxyAssistantConfig.domain + "\n" + ProxyAssistantConfig.address
+        default: ProxyAssistantConfig.rules.joined(separator: "\n")
+        }
+    }
+
+    @ViewBuilder private var steps: some View {
+        let client = model.client
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(1...3, id: \.self) { index in
+                let line = SharedCopy.t("proxyAssistant." + client.rawValue + ".step" + String(index))
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text(String(index)).foregroundStyle(Color.panelMuted).monospacedDigit().frame(width: 14)
+                    Text(line.hasPrefix(String(index) + ". ") ? String(line.dropFirst(3)) : line)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }.accessibilityIdentifier("proxyAssistant.steps")
+        if client == .v2rayn {
+            ScrollView {
+                Text(verbatim: rules).font(.system(size: 11, design: .monospaced)).textSelection(.enabled).padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(height: 104).panelField(radius: 6)
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                let generic = client == .generic
+                let address = generic ? "172.30.255.42" : ProxyAssistantConfig.address
+                copyLine(generic ? ProxyAssistantConfig.domain : ProxyAssistantConfig.rules[0], value: ProxyAssistantConfig.domain,
+                         key: "domain", title: SharedCopy.t("workspace.panel.copyDomain"))
+                copyLine(generic ? address : ProxyAssistantConfig.rules[1], value: address,
+                         key: "address", title: generic ? SharedCopy.t("workspace.panel.copyIP") : SharedCopy.t("workspace.panel.copyRange"))
+            }
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .background(Color.token("panelField"), in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5).allowsHitTesting(false))
+        }
+    }
+    private func copyLine(_ line: String, value: String, key: String, title: String) -> some View {
+        ProxyRuleLine(line: line, title: title, key: key, copied: copied == key) {
+            Clipboard.copy(value)
+            copied = key
+        }
+    }
+
+    @ViewBuilder private var fileOptions: some View {
+        let title: (ProxyAssistantFormat) -> String = { value in
+            switch value {
+            case .clashScript: SharedCopy.t("proxyAssistantMac.format.script")
+            case .mihomo: SharedCopy.t("proxyAssistant.format.mihomo")
+            case .singBox: SharedCopy.t("proxyAssistant.format.singbox")
+            }
+        }
+        HStack(spacing: 7) {
+            Text(SharedCopy.t("workspace.panel.format")).foregroundStyle(Color.panelMuted)
+            PanelMenuButton(SharedCopy.t("workspace.panel.format"), .choice(title(model.format)),
+                            options: PanelOption.choices(ProxyAssistantFormat.allCases, selected: model.format, label: title) { v in
+                if model.format != v { model.invalidate(); model.format = v; copied = nil }
+            })
+            .fixedSize().disabled(model.selecting)
+        }
+        if model.format == .clashScript {
+            ForEach(["proxyAssistant.script.step1", "proxyAssistant.script.step2", "proxyAssistant.script.step3"], id: \.self) { Text(SharedCopy.t($0)) }
+            copyButton(SharedCopy.t("workspace.panel.copyScript"), value: ProxyAssistantConfig.script, key: "script")
+            Text(SharedCopy.t("proxyAssistant.scriptFile")).panelFont(11).foregroundStyle(Color.panelMuted)
+        } else {
+            Text(SharedCopy.t("proxyAssistant.guide." + (model.format == .mihomo ? "mihomo" : "singbox")))
+            if model.format == .mihomo {
+                Text(SharedCopy.t("proxyAssistantMac.formatLimit")).panelFont(11).foregroundStyle(Color.panelMuted)
+            }
+        }
+        if model.format != .singBox {
+            DisclosureGroup(SharedCopy.t("workspace.panel.manualRules")) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(SharedCopy.t("compat.rules.detail"))
+                    Text(ProxyRules.rulesText).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                    copyButton(SharedCopy.t("workspace.panel.copyRules"), value: ProxyRules.rulesText, key: "yaml")
+                }.padding(.top, 6)
+            }
+        }
+        if !model.hasBackup && !readOnly {
+            Text(SharedCopy.t("proxyAssistant.backup")).panelFont(11).foregroundStyle(Color.panelMuted)
+        }
+        if let preview = model.preview {
+            Text(SharedCopy.f("proxyAssistant.file", ["name": preview.url.lastPathComponent])).textSelection(.enabled)
+            if !preview.patch.changes.isEmpty {
+                Text(SharedCopy.t("proxyAssistant.preview")).fontWeight(.medium)
+                ForEach(preview.patch.changes, id: \.self) { change in
+                    Text(SharedCopy.t("proxyAssistant.change." + change))
+                }
+            }
+        }
+        if model.hasBackup {
+            Text(SharedCopy.t("proxyAssistantMac.backupLocal")).panelFont(11).foregroundStyle(Color.panelMuted)
+            HStack {
+                Button(SharedCopy.t("workspace.panel.restore")) { confirmation = .restore }.accessibilityIdentifier("proxyAssistant.restore")
+                Button(SharedCopy.t("proxyAssistant.discard")) { confirmation = .discard }.accessibilityIdentifier("proxyAssistant.discard")
+            }.disabled(!canEdit)
+        }
+    }
+
+    private var footer: some View {
+        HStack(spacing: 7) {
+            if runner.running {
+                ProgressView().controlSize(.small)
+                    .accessibilityLabel(SharedCopy.t("status.checking.headline"))
+            }
+            Spacer(minLength: 0)
+            if model.client == .file {
+                if let preview = model.preview {
+                    Button(SharedCopy.t("workspace.panel.discard")) { model.invalidate() }
+                    if !preview.patch.changes.isEmpty {
+                        Button(SharedCopy.t("workspace.panel.apply")) {
+                            cancelDiagnosis()
+                            model.save()
+                        }
+                        .buttonStyle(PanelButtonStyle(prominent: true))
+                        .disabled(!canEdit || model.hasBackup).accessibilityIdentifier("proxyAssistant.save")
+                    }
+                } else if !model.hasBackup {
+                    Button(SharedCopy.t("workspace.panel.choose")) { cancelDiagnosis(); model.selectFile() }
+                        .disabled(!canEdit).accessibilityIdentifier("proxyAssistant.select")
+                }
+            } else {
+                Button(runner.running ? SharedCopy.t("workspace.panel.stop") : SharedCopy.t("workspace.panel.check")) {
+                    if runner.running { cancelDiagnosis() } else { runDiagnosis() }
+                }
+                .keyboardShortcut(runner.running && !showInfo ? .cancelAction : nil)
+                .disabled(!runner.running && (app.busy || app.isMaintaining))
+                .help(SharedCopy.t("proxyAssistant.testDetail"))
+                .accessibilityIdentifier("proxyAssistant.test")
+                copyButton(SharedCopy.t("workspace.panel.copyRules"), value: rules, key: "all")
+                    .accessibilityIdentifier("proxyAssistant.copyRules")
+            }
+            if model.preview == nil {
+                Button(SharedCopy.t("action.done"), action: close)
+                    .buttonStyle(PanelButtonStyle(prominent: true)).keyboardShortcut(.defaultAction)
             }
         }
     }
 
-    @ViewBuilder private var clientSelection: some View {
-        if let client = model.client, !choosingClient {
-            ProxyAssistantSelectedClientRow(title: SharedCopy.t("proxyAssistant.format." + client.rawValue)) {
-                choosingClient = true
-            }
-        } else {
-            VStack(alignment: .leading, spacing: SharedTokens.spaceS) {
-                Text(SharedCopy.t("proxyAssistant.client")).font(AppFont.headline)
-                    .accessibilityAddTraits(.isHeader)
-                VStack(spacing: 0) {
-                    clientButton(.verge)
-                    Divider()
-                    clientButton(.v2rayn)
-                    Divider()
-                    clientButton(.party)
-                    Divider()
-                    clientButton(.generic)
-                }
-                .background(Color.token("surfaceMuted"), in: RoundedRectangle(cornerRadius: SharedTokens.radiusMedium))
-            }
+    private func copyButton(_ title: String, value: String, key: String) -> some View {
+        Button {
+            Clipboard.copy(value)
+            copied = key
+        } label: {
+            PanelCopyLabel(title: title, copied: copied == key)
         }
     }
-    private func clientButton(_ client: ProxyAssistantModel.Client) -> some View {
-        Button { selectClient(client) } label: {
-            HStack(spacing: SharedTokens.spaceS) {
-                Text(SharedCopy.t("proxyAssistant.format." + client.rawValue))
-                    .font(AppFont.callout.weight(model.client == client ? .semibold : .regular))
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-                AppIcon(name: model.client == client ? "check" : "chevron-right", size: 16,
-                        color: model.client == client ? .token("accent") : .token("textSecondary"))
-            }
-            .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
-            .padding(.horizontal, SharedTokens.spaceM)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).accessibilityIdentifier("proxyAssistant.client." + client.rawValue)
-        .accessibilityAddTraits(model.client == client ? .isSelected : [])
-    }
-    private func selectClient(_ client: ProxyAssistantModel.Client) {
-        choosingClient = false
+
+    private func select(_ client: ProxyAssistantModel.Client) {
         guard client != model.client else { return }
-        model.invalidate(); cancelDiagnosis()
-        advanced = client == .mihomo || client == .singbox; tunSteps = false
-        manualRules = false; copied = nil; confirmation = nil
+        model.invalidate()
+        cancelDiagnosis()
+        copied = nil
+        confirmation = nil
         model.client = client
-        model.format = client == .mihomo ? .mihomo : client == .singbox ? .singBox : .clashScript
     }
-    @ViewBuilder private func clientInstructions(_ client: ProxyAssistantModel.Client) -> some View {
-        if client == .generic {
-            Text(SharedCopy.t("proxyAssistant.generic.scope")).foregroundStyle(Color.token("textSecondary"))
-            Card {
-                Text(SharedCopy.t("proxyAssistant.generic.step1"))
-                Text(SharedCopy.t("proxyAssistant.generic.step2"))
-                fixedTargets(generic: true)
-                Text(SharedCopy.t("proxyAssistant.generic.step3"))
-            }
-            Text(SharedCopy.t("proxyAssistant.generic.limit")).font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
-        } else if client == .v2rayn {
-            Text(SharedCopy.t("proxyAssistant.v2rayn.scope")).foregroundStyle(Color.token("textSecondary"))
-            Card {
-                Text(SharedCopy.t("proxyAssistant.v2rayn.step1"))
-                Button(SharedCopy.t(copied == "v2rayn" ? "action.copied" : "proxyAssistant.v2rayn.copy")) {
-                    Clipboard.copy(ProxyAssistantConfig.v2raynRules); copied = "v2rayn"
-                }.accessibilityIdentifier("proxyAssistant.v2rayn.copyRules")
-                Text(SharedCopy.t("proxyAssistant.v2rayn.step2"))
-                Text(SharedCopy.t("proxyAssistant.v2rayn.step3"))
-            }
-            Text(SharedCopy.t("proxyAssistant.v2rayn.limit")).font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
-        } else if client == .verge || client == .party {
-            Card {
-                if client == .party { Text(SharedCopy.t("proxyAssistant.party.scope")).foregroundStyle(Color.token("textSecondary")) }
-                Text(SharedCopy.t("proxyAssistant." + client.rawValue + ".step1"))
-                Text(SharedCopy.t("proxyAssistant." + client.rawValue + ".step2"))
-                fixedTargets(generic: false)
-                Text(SharedCopy.t("proxyAssistant." + client.rawValue + ".step3"))
-            }
-        }
-        if client == .verge || client == .v2rayn || client == .party || client == .generic {
-            Text(SharedCopy.t("proxyAssistant.ruleMode")).font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
-        }
-    }
-    private func fixedTargets(generic: Bool) -> some View {
-        VStack(alignment: .leading, spacing: SharedTokens.spaceS) {
-            ProxyAssistantTargetRow(text: SharedCopy.t(generic ? "proxyAssistant.generic.domain" : "proxyAssistant.verge.domain"),
-                buttonTitle: SharedCopy.t(copied == "domain" ? "action.copied" : "proxyAssistant.generic.copyDomain"),
-                copied: copied == "domain", identifier: "proxyAssistant.copyDomain") {
-                    Clipboard.copy(ProxyAssistantConfig.domain); copied = "domain"
-                }
-            ProxyAssistantTargetRow(text: SharedCopy.t(generic ? "proxyAssistant.generic.address" : "proxyAssistant.verge.address"),
-                buttonTitle: SharedCopy.t(copied == "address" ? "action.copied" : generic ? "proxyAssistant.generic.copyAddress" : "proxyAssistant.party.copyAddress"),
-                copied: copied == "address", identifier: "proxyAssistant.copyAddress") {
-                    Clipboard.copy(generic ? "172.30.255.42" : ProxyAssistantConfig.address); copied = "address"
-                }
-        }
-    }
-    private var advancedOptions: some View {
-        VStack(alignment: .leading, spacing: SharedTokens.spaceM) {
-            if model.format == .clashScript {
-                Text(SharedCopy.t("proxyAssistant.script.step1"))
-                Text(SharedCopy.t("proxyAssistant.script.step2"))
-                Text(SharedCopy.t("proxyAssistant.script.step3"))
-                Button(SharedCopy.t(copied == "script" ? "action.copied" : "proxyAssistant.copy")) {
-                    Clipboard.copy(ProxyAssistantConfig.script); copied = "script"
-                }.accessibilityIdentifier("proxyAssistant.copyScript")
-                Text(SharedCopy.t("proxyAssistant.copyDetail")).font(AppFont.caption)
-                Text(SharedCopy.t("proxyAssistant.scriptFile")).font(AppFont.caption)
-            } else {
-                Text(SharedCopy.t("proxyAssistant.guide." + (model.format == .mihomo ? "mihomo" : "singbox")))
-                Text(SharedCopy.t("proxyAssistantMac.formatLimit")).font(AppFont.caption)
-            }
-            Text(SharedCopy.t("proxyAssistant.scope")).font(AppFont.caption)
-            Button(SharedCopy.t("proxyAssistant.select")) { cancelDiagnosis(); model.selectFile() }
-                .disabled(readOnly || app.busy || app.isMaintaining || model.selecting || model.hasBackup).accessibilityIdentifier("proxyAssistant.select")
-            if let preview = model.preview {
-                Text(SharedCopy.f("proxyAssistant.file", ["name": preview.url.lastPathComponent])).textSelection(.enabled)
-                Text(SharedCopy.t("proxyAssistantMac.previewPrivacy")).font(AppFont.caption)
-                if !preview.patch.changes.isEmpty {
-                    Text(SharedCopy.t("proxyAssistant.preview")).font(AppFont.callout.weight(.semibold))
-                    ForEach(preview.patch.changes, id: \.self) { change in
-                        Label(SharedCopy.t("proxyAssistant.change." + change), systemImage: "checkmark")
-                    }
-                    Button(SharedCopy.t("proxyAssistant.save")) { cancelDiagnosis(); model.save() }
-                        .disabled(readOnly || app.busy || app.isMaintaining || model.hasBackup).buttonStyle(.borderedProminent).accessibilityIdentifier("proxyAssistant.save")
-                }
-            }
-            Text(SharedCopy.t("proxyAssistant.reload." + (model.format == .clashScript ? "verge" : model.format == .mihomo ? "mihomo" : "singbox")))
-                .font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
-        }.padding(.top, SharedTokens.spaceS)
-    }
-    private var backupControls: some View {
-        VStack(alignment: .leading, spacing: SharedTokens.spaceS) {
-            Text(SharedCopy.t("proxyAssistant.backup")).font(AppFont.caption)
-            Text(SharedCopy.t("proxyAssistantMac.backupLocal")).font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
-            if model.hasBackup {
-                Button(SharedCopy.t("proxyAssistant.restore")) { confirmation = .restore }
-                    .disabled(readOnly || app.busy || app.isMaintaining).accessibilityIdentifier("proxyAssistant.restore")
-                Button(SharedCopy.t("proxyAssistant.discard")) { confirmation = .discard }
-                    .disabled(readOnly || app.busy || app.isMaintaining).accessibilityIdentifier("proxyAssistant.discard")
-            }
-        }
-    }
-    private var diagnosisControls: some View {
-        VStack(alignment: .leading, spacing: SharedTokens.spaceS) {
-            Button(SharedCopy.t(runner.running ? "action.stopDiagnosis" : "proxyAssistant.test")) {
-                if runner.running { cancelDiagnosis() } else { model.invalidate(); runDiagnosis() }
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(!runner.running && (app.busy || app.isMaintaining))
-            .accessibilityIdentifier("proxyAssistant.test")
-            Text(SharedCopy.t("proxyAssistant.testDetail")).font(AppFont.caption).foregroundStyle(Color.token("textSecondary"))
-            if runner.running {
-                HStack(spacing: SharedTokens.spaceS) {
-                    ProgressView()
-                    Text(SharedCopy.t("proxyAssistant.testRunning"))
-                }.accessibilityIdentifier("proxyAssistant.test.feedback")
-            } else if runner.input != nil {
-                diagnosisResult
-            }
-        }
-    }
-    private var diagnosisResult: some View {
-        VStack(alignment: .leading, spacing: SharedTokens.spaceM) {
-            if let input = runner.input {
-                let results = ProxyAssistantCheckPresentation(campusDirect: input.campusDirect, campusSystem: input.campusSystem,
-                    publicDirect: input.publicDirect, publicSystem: input.publicSystem)
-                ProxyAssistantCheckTable(results: results)
-                if let verdict = runner.verdict {
-                    Text(SharedCopy.t("compat.verdict.\(verdict.verdict).detail"))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("proxyAssistant.test.advice")
-                }
-                if results.hasSingleTimeout {
-                    Text(SharedCopy.t("proxyAssistant.singleTimeoutHint"))
-                        .foregroundStyle(Color.token("textSecondary")).fixedSize(horizontal: false, vertical: true)
-                }
-            }
-        }
-    }
+
     private func runDiagnosis() {
         guard !runner.running, !app.busy, !app.isMaintaining else { return }
-        proxy = ProxyRules.summarize(ProxyRules.readSystem())
+        if !app.isPreview { proxy = ProxyRules.summarize(ProxySnapshot.readSystem()) }
         toolToken = app.beginCampusDirectToolCheck()
-        runner.run(proxy: proxy.state, tunnel: app.tunnelActive ? "detected" : "notDetected",
+        runner.run(proxy: proxy?.state ?? app.systemProxyKey, tunnel: app.tunnelActive ? "detected" : "notDetected",
                    preview: app.isPreview, physicalCheck: app.campusDirectProbe())
     }
     private func cancelDiagnosis() {
@@ -398,15 +375,11 @@ struct ProxyAssistantView: View {
         runner.reset()
         app.cancelCampusDirectToolChecks()
     }
-    private func close() { model.invalidate(); cancelDiagnosis(); confirmation = nil; dismiss() }
-}
-
-private struct ProxyAssistantContentHeightKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
-}
-private struct ProxyAssistantHeaderHeightKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+    private func close() {
+        model.invalidate()
+        cancelDiagnosis()
+        confirmation = nil
+        dismiss()
+    }
 }
 #endif

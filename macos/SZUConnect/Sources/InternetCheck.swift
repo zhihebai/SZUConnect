@@ -102,6 +102,13 @@ enum InternetCheckVerdict: String, CaseIterable, Sendable {
 /// The base result remains the connectivity fact. Recovery evidence may request a bounded
 /// attempt, but websites never supply campus identity or override authentication guards.
 struct InternetCheckReport: Sendable {
+    /// A displayed check and the confirmation it authorizes expire together.
+    static let lifetime: TimeInterval = 300
+    static func expired(_ date: Date, now: Date) -> Bool {
+        let age = now.timeIntervalSince(date)
+        return !age.isFinite || age < 0 || age >= lifetime
+    }
+
     let base: ConnectivityReport
     let websites: [WebsiteCheckResult]
     /// Configured enabled count, retained even when quick mode skips all targets.

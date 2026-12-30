@@ -92,7 +92,8 @@ private actor LatencySleeper {
 
 @MainActor private final class LatencyClock {
     var date = Date(timeIntervalSince1970: 1_800_000_000)
-    func advance(_ seconds: TimeInterval) { date.addTimeInterval(seconds) }
+    var elapsed: TimeInterval = 0
+    func advance(_ seconds: TimeInterval) { date.addTimeInterval(seconds); elapsed += seconds }
 }
 
 @main @MainActor
@@ -139,7 +140,7 @@ struct RecoveryLatencyAppModelTests {
         let clock = LatencyClock()
         var wait: (@Sendable (Int) async throws -> Void)?
         if let sleeper { wait = { @Sendable seconds in try await sleeper.sleep(seconds) } }
-        let model = AppModel(client: service, isolated: true, readOnly: readOnly, now: { clock.date },
+        let model = AppModel(client: service, isolated: true, readOnly: readOnly, now: { clock.date }, monotonicNow: { clock.elapsed },
             recoveryStore: recoveryStore,
             isolatedCredentials: Credentials(account: "latency-fixture", password: "latency-fixture-password"),
             websiteChecker: checker, initialWebsiteTargets: [WebsiteTarget(id: "latency-website", url: "https://example.com")],
@@ -157,8 +158,85 @@ struct RecoveryLatencyAppModelTests {
         return url
     }
 
+    private static func checkReenabledLogin(constrained: Bool) async {
+        let sleeper = LatencySleeper()
+        let (model, service, _, clock) = fixture(complete: false, transition: false, sleeper: sleeper)
+        defer { model.setMonitoringMode(.manual) }
+        model.receivePath(usable: true, interfaces: "Wi-Fi en0", constrained: constrained,
+                          identity: wifiIdentity, descriptors: [wifi])
+        await service.configure(reports: [offline, online])
+        guard await waitUntil("initial monitoring wait", { await sleeper.pending().count == 1 }),
+              let first = await sleeper.pending().first else { return }
+        model.setAutomaticLogin(false, keepChecking: true)
+        clock.advance(TimeInterval(first.seconds))
+        await sleeper.releaseFirst()
+        guard await waitUntil("paused background check", {
+            let state = await service.snapshot()
+            let waits = await sleeper.pending()
+            return state.modes.count == 1 && waits.count == 1 && !model.busy
+        }), let paused = await sleeper.pending().first else { return }
+        let interval = constrained ? 120 : 60
+        check(!model.automaticLoginEnabled && paused.seconds == interval &&
+              model.nextCheckAt == clock.date.addingTimeInterval(TimeInterval(interval)),
+              "Pausing login keeps the \(interval)-second monitoring plan")
+
+        model.setAutomaticLogin(true, keepChecking: true)
+        guard await waitUntil("replace the paused monitoring wait", {
+            let waits = await sleeper.pending()
+            return waits.count == 1 && waits.first?.id != paused.id
+        }), let resumed = await sleeper.pending().first else { return }
+        check(model.automaticLoginEnabled && (0...2).contains(resumed.seconds) &&
+              model.nextCheckAt == clock.date.addingTimeInterval(TimeInterval(resumed.seconds)),
+              "Enabling login schedules a check within two seconds instead of waiting \(interval) seconds")
+        clock.advance(TimeInterval(resumed.seconds))
+        await sleeper.releaseFirst()
+        guard await waitUntil("resumed connectivity check", {
+            let state = await service.snapshot()
+            let waits = await sleeper.pending()
+            return state.modes.count >= 2 && !model.busy && waits.count == 1
+        }) else { return }
+        let state = await service.snapshot()
+        check(state.modes.count == 2 && state.attempts.isEmpty && model.isOnline,
+              "One fresh successful check after re-enabling login avoids credentials and duplicate probes")
+    }
+
+    // A pause can end on either side of an asynchronous probe completion.
+    private static func checkResumeDuringProbe() async {
+        let sleeper = LatencySleeper()
+        let (model, service, _, clock) = fixture(complete: false, transition: false, sleeper: sleeper)
+        defer { model.setMonitoringMode(.manual) }
+        await service.configure(reports: [offline, offline, offline, online], discoveries: [campus], replies: [accepted])
+        guard await waitUntil("initial wait", { await sleeper.pending().count == 1 }),
+              let first = await sleeper.pending().first else { return }
+        model.setAutomaticLogin(false, keepChecking: true)
+        await service.pauseNext(.probe)
+        clock.advance(TimeInterval(first.seconds))
+        await sleeper.releaseFirst()
+        guard await waitUntil("paused probe in flight", { await service.waiting(.probe) }) else { return }
+        model.setAutomaticLogin(true, keepChecking: true)
+        model.setAutomaticLogin(true, keepChecking: true)
+        let waiting = await sleeper.pending()
+        check(model.busy && waiting.isEmpty, "Resuming never creates a competing loop during a probe")
+        await service.release(.probe)
+        for (index, delay) in [2, 5].enumerated() {
+            guard await waitUntil("next monitoring wait", { await sleeper.pending().count == 1 }),
+                  let next = await sleeper.pending().first else { return }
+            let state = await service.snapshot()
+            check(state.modes.count == index + 1 && state.attempts.isEmpty && next.seconds == delay,
+                  "The paused check cannot authorize login or shorten the two-failure threshold")
+            clock.advance(TimeInterval(next.seconds))
+            await sleeper.releaseFirst()
+        }
+        guard await waitUntil("recovered", { await sleeper.pending().count == 1 }) else { return }
+        let final = await service.snapshot()
+        check(final.attempts == [.teaching] && model.isOnline && final.modes.count == 4,
+              "Two fresh failures allow exactly one login followed by verification")
+    }
+
     static func main() async throws {
         setbuf(stdout, nil)
+        await checkResumeDuringProbe()
+        for constrained in [false, true] { await checkReenabledLogin(constrained: constrained) }
         // The complete, interface-bound success on A must not delay fresh recovery on B.
         do {
             let root = try folder(); defer { try? FileManager.default.removeItem(at: root) }
@@ -169,7 +247,7 @@ struct RecoveryLatencyAppModelTests {
             try NetworkMemoryFile.write(memory.encoded(), to: store)
             let service = LatencyService(); let clock = LatencyClock()
             let journal = root.appendingPathComponent("recovery.json")
-            let model = AppModel(client: service, isolated: true, now: { clock.date }, recoveryStore: journal,
+            let model = AppModel(client: service, isolated: true, now: { clock.date }, monotonicNow: { clock.elapsed }, recoveryStore: journal,
                 isolatedCredentials: Credentials(account: "fixture", password: "fixture-password"), memoryStore: store)
             model.area = .teaching; model.setMonitoringMode(.recover)
             func attach(_ wireless: Bool, identity: String? = nil, ip: String = "192.0.2.7", tunnel: Bool = true) {
@@ -194,17 +272,26 @@ struct RecoveryLatencyAppModelTests {
             attach(false)
             check(model.cooldownRemaining == 90, "Unsent B preflight leaves A deadline unchanged")
             attach(true)
+            let previous = await service.snapshot()
             await service.configure(reports: [offline, offline, online], discoveries: [campus], replies: [accepted])
             await model.runAutomaticCycle()
-            check(await service.snapshot().attempts.count == 2 && model.recommendedCheckDelay == 1,
+            let firstFailure = await service.snapshot()
+            check(firstFailure.attempts == previous.attempts && firstFailure.modes == previous.modes + [.quick],
+                  "Initial quick failure on the new primary does not submit or reuse the previous attempt")
+            check(firstFailure.attempts.count == 2 && model.recommendedCheckDelay == 1,
                   "New Wi-Fi gets one-second confirmation while still requiring two fresh failures")
             await model.runAutomaticCycle()
             check(await service.snapshot().attempts.count == 3 && model.isOnline,
                   "Reverified remembered Wi-Fi authenticates exactly once without inheriting the wired wait")
-            check(await service.snapshot().modes.suffix(3) == [.quick, .quick, .complete],
-                  "Even quick preference verifies accepted physical authentication with both complete base endpoints")
+            let recovered = await service.snapshot()
+            check(recovered.modes == firstFailure.modes + [.complete, .complete]
+                  && recovered.attempts == firstFailure.attempts + [.teaching],
+                  "An immediate two-endpoint recheck precedes the sole new submission and its two-endpoint confirmation")
+            check(model.probeMode == .quick && model.lastInternetCheck?.completeBasePassed == true
+                  && model.cooldownRemaining == 90,
+                  "Bound verification proves both endpoints without changing the quick preference or its protection")
             let restoredService = LatencyService()
-            let restored = AppModel(client: restoredService, isolated: true, now: { clock.date }, recoveryStore: journal,
+            let restored = AppModel(client: restoredService, isolated: true, now: { clock.date }, monotonicNow: { clock.elapsed }, recoveryStore: journal,
                 isolatedCredentials: Credentials(account: "fixture", password: "fixture-password"), memoryStore: store)
             restored.area = .teaching; restored.setMonitoringMode(.recover)
             let restoredRoute = CampusPhysicalRoute(interfaceName: "en12", interfaceIndex: 12,
@@ -239,7 +326,7 @@ struct RecoveryLatencyAppModelTests {
         }
         for outcome in [LoginOutcome.success, .uncertain, .cancelled, .security, .rejected] {
             let service = LatencyService(); let clock = LatencyClock()
-            let model = AppModel(client: service, isolated: true, now: { clock.date },
+            let model = AppModel(client: service, isolated: true, now: { clock.date }, monotonicNow: { clock.elapsed },
                 isolatedCredentials: Credentials(account: "fixture", password: "fixture-password"))
             model.area = .teaching
             func attach(_ wireless: Bool) {
@@ -307,6 +394,9 @@ struct RecoveryLatencyAppModelTests {
             check(await checker.count() == 1, "Initial stable attachment still checks selected websites")
             let (model, retry, _, clock) = fixture(complete: false)
             await retry.configure(reports: [offline]); await model.runAutomaticCycle()
+            clock.date.addTimeInterval(3_600)
+            check(model.recommendedCheckDelay == 1, "A forward wall clock correction cannot prematurely expire recovery")
+            clock.date.addTimeInterval(-7_200)
             clock.advance(44); attachWifi(model)
             check(model.recommendedCheckDelay == 1, "Unchanged path observation preserves the remaining recovery window")
             clock.advance(1)
@@ -374,6 +464,11 @@ struct RecoveryLatencyAppModelTests {
             check(await service.snapshot().modes == [.complete, .complete], "\(reason.key) hold preserves normal complete diagnostics")
             check(model.recommendedCheckDelay == 60, "\(reason.key) hold retains sixty-second checking cadence")
             check(model.holds == [hold], "Fast path never removes the \(reason.key) hold")
+            if reason != .userPaused {
+                model.setAutomaticLogin(false, keepChecking: true)
+                model.setAutomaticLogin(true, keepChecking: true)
+                check(model.holds == [hold], "The login switch preserves the \(reason.key) hold")
+            }
         }
         do {
             let root = try folder(); defer { try? FileManager.default.removeItem(at: root) }
@@ -385,6 +480,9 @@ struct RecoveryLatencyAppModelTests {
             check(model.cooldownRemaining == 42, "Fresh path never shortens an existing submission cooldown")
             check(await service.snapshot().attempts.isEmpty, "Cooldown blocks credentials despite a fresh recovery window")
             check(await service.snapshot().modes == [.complete, .complete], "Cooldown keeps normal diagnostics outside fast recovery")
+            model.setAutomaticLogin(false, keepChecking: true)
+            model.setAutomaticLogin(true, keepChecking: true)
+            check(model.cooldownRemaining == 42, "The login switch preserves the submission cooldown")
         }
         do {
             let root = try folder(); defer { try? FileManager.default.removeItem(at: root) }

@@ -12,6 +12,12 @@ struct NetworkIdentityTests {
             passed += 1
             print("PASS: \(name)")
         }
+        let allBytes = Array(UInt8.min...UInt8.max)
+        check(NetworkHex.string(allBytes) == allBytes.map { String(format: "%02x", $0) }.joined(),
+              "All byte values preserve the existing lower-case zero-padded representation")
+        check(NetworkHex.string([UInt8]()).isEmpty && NetworkHex.string(allBytes[6...10]) == "060708090a",
+              "A nonzero-based byte slice and an empty sequence preserve their exact length")
+
         let baseline: [String: [String]] = [
             "interfaces": ["fixture-en0", "fixture-en1"],
             "services": ["fixture-service-A", "fixture-service-B"],
@@ -159,6 +165,64 @@ struct NetworkIdentityTests {
         check(Snapshot.memoryDescriptors(for: Selection(service: "missing", interface: "fixture-en0", viaTunnel: true),
               byService: memoryByService).isEmpty, "Missing selected service evidence grants no memory eligibility")
         #if os(macOS)
+        do {
+            let key = "State:/Network/Global/IPv4"
+            let primary = ["PrimaryService": "a", "PrimaryInterface": "fixture-wifi"]
+            let wifiKey = "State:/Network/Service/a/IPv4"
+            let wiredKey = "State:/Network/Service/b/IPv4"
+            let wiredLink = "State:/Network/Interface/fixture-wire/Link"
+            let fixture: [String: Any] = [
+                key: primary,
+                wifiKey: ["InterfaceName": "fixture-wifi", "Router": "192.0.2.1"],
+                wiredKey: ["InterfaceName": "fixture-wire", "Router": "198.51.100.1"],
+                "State:/Network/Service/a/DNS": ["ServerAddresses": ["192.0.2.53"]],
+                "State:/Network/Service/b/DNS": ["ServerAddresses": ["198.51.100.53"]],
+                "State:/Network/Interface/fixture-wifi/Link": ["Active": true],
+                wiredLink: ["Active": true]
+            ]
+            let original = NetworkServiceSnapshot(values: fixture)
+            let kinds: Set<String> = ["fixture-wifi", "fixture-wire"]
+            check(original.entries.count == 2 && original.global["PrimaryService"] as? String == "a",
+                  "Only two IPv4 entries and the matching global record are admitted")
+            check(original.entries["a"]?.dns["ServerAddresses"] as? [String] == ["192.0.2.53"]
+                  && original.entries["b"]?.dns["ServerAddresses"] as? [String] == ["198.51.100.53"],
+                  "Each service retains its own DNS, independent of dictionary order")
+            check(original.entries["b"]?.state.linkActive == true && original.entries["b"]?.state.router == "198.51.100.1",
+                  "Link and router evidence belong to the same physical service")
+            func compare(_ values: [String: Any]) -> Bool {
+                let latest = NetworkServiceSnapshot(values: values)
+                let forward = latest.hasSameAttachments(as: original, physical: kinds)
+                let reverse = original.hasSameAttachments(as: latest, physical: kinds)
+                check(forward == reverse, "A newly connected or lost link rejects both directions")
+                return forward
+            }
+            check(compare(fixture.filter { !$0.key.hasSuffix("/DNS") }),
+                  "A second attachment-only read does not rely on cached DNS")
+            for field in [key, wifiKey, wiredKey, wiredLink] {
+                var changed = fixture
+                changed.removeValue(forKey: field)
+                check(!compare(changed), "Missing primary, service or link invalidates composite trust")
+            }
+            var changed = fixture
+            changed[key] = ["PrimaryService": "b", "PrimaryInterface": "fixture-wire"]
+            check(!compare(changed), "A changed primary blocks the mixed snapshot")
+            changed = fixture
+            changed[wiredKey] = ["InterfaceName": "fixture-wire", "Router": "198.51.100.254"]
+            check(!compare(changed), "A changed IPv4 record invalidates the original attachment")
+            changed = fixture
+            changed[wiredLink] = ["Active": false]
+            check(!compare(changed), "An inactive link cannot inherit trust through a stale IPv4 record")
+            let spurious = ["State:/Network/Service//IPv4", "State:/Network/Service/a/b/IPv4",
+                "State:/Network/Service/fake/DNS", "Setup:/Network/Service/x/IPv4", "State:/Network/Service/f/IPv6"]
+            for key in spurious {
+                let extra = fixture.merging([key: fixture[wifiKey]!]) { _, new in new }
+                check(NetworkServiceSnapshot(values: extra).entries.count == 2,
+                      "Malformed or unrelated records cannot fabricate services")
+            }
+            let empty = NetworkServiceSnapshot(values: [:])
+            check(!empty.hasSameAttachments(as: empty, physical: kinds), "Two missing snapshots do not provide proof")
+        }
+
         typealias Routes = TunnelRouteSnapshot
         let aliasedInterfaces: [Routes.Interface] = [
             .init(name: "fixture-en0", up: true, running: true),
@@ -349,7 +413,7 @@ struct NetworkIdentityTests {
         let defaultWiFi = v4(index: 8, gateway: socketV4([198, 51, 100, 1]))
         let wiredDefault = PhysicalDefault(interface: "fixture-en5", gateway: "192.0.2.1")
         func defaults(_ routes: [Routes.Route], interfaces: [UInt16: Routes.Interface] = defaultInterfaces) -> [PhysicalDefault] {
-            Routes.physicalIPv4Defaults(routes: routes, interfaces: interfaces, physicalInterfaces: physical)
+            Routes.classify(routes: routes, interfaces: interfaces, physicalInterfaces: physical).physicalDefaults
         }
         check(defaults([defaultWired]) == [wiredDefault],
               "An active unscoped physical IPv4 default retains its decoded gateway")
@@ -395,6 +459,12 @@ struct NetworkIdentityTests {
         check(snapshotWithScoped.boundPhysicalDefaults == [
             PhysicalDefault(interface: "fixture-en0", gateway: "198.51.100.1"), wiredDefault],
               "Interface-bound candidates retain verified scoped and unscoped physical defaults")
+        let duplicateScope = v4(flags: RTF_UP | RTF_GATEWAY | RTF_IFSCOPE, index: 9,
+            gateway: socketV4([192, 0, 2, 1]))
+        let overlappingDefaults = Routes.classify(routes: [scopedWiFiDefault, duplicateScope, defaultWired, scopedWiFiDefault] + split,
+            interfaces: defaultInterfaces, physicalInterfaces: physical)
+        check(overlappingDefaults == snapshotWithScoped,
+              "An identical scoped gateway deduplicates without hiding the independent primary")
         check(snapshotWithScoped.identityComponents == snapshotWithDefault.identityComponents,
               "A physical scoped default cannot become virtual tunnel evidence")
         for flags: Int32 in [RTF_GATEWAY | RTF_IFSCOPE, RTF_UP | RTF_IFSCOPE,

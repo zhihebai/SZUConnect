@@ -12,13 +12,13 @@
 
 Apple 平台应用内附 `AutoSZUWeb-LICENSE.txt`，源文件位于 `macos/SZUConnect/Resources/`。分发相关代码或实质部分时，应保留上游版权及完整许可。
 
-macOS 与 Windows 均在应用内附带项目和第三方完整许可，可在“设置 → 关于 → 开源许可”中离线展开阅读、复制。
+macOS 与 Windows 均在应用内附带项目和第三方完整许可，可[离线阅读、复制](docs/INSTALLATION.md#开源许可)。
 
 ## 系统框架与开发工具
 
 Apple 平台使用系统框架，Windows 使用 Windows SDK 和 MSVC 运行库，均按各自的供应商条款使用。
 
-校园直连在 macOS 上调用系统 libcurl，在 Windows 上静态链接 libcurl，来源与许可见下文。图标由本项目的几何图形生成器生成。
+校园直连在 macOS 上调用系统 libcurl，在 Windows 上静态链接 libcurl，来源与许可见下文。macOS 应用图标由项目内的 SVG 母版生成，菜单栏和托盘图标由项目内的绘图代码生成。
 
 ## AutoSZUWeb MIT 许可全文
 

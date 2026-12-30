@@ -16,6 +16,7 @@ struct MemoryRecord: Equatable, Identifiable, Sendable {
     var id: String
     var created: TimeInterval
     var verified: TimeInterval
+    var validThrough: TimeInterval { verified + NetworkMemory.expiry }
     var area: String                    // dormitory | teaching | "" (verified/accepted entry preference; not location)
     var proofTeaching: Bool
     var proofDormitory: Bool
@@ -43,7 +44,7 @@ struct NetworkMemory: Sendable {
 
     static func randomHex(bytes: Int = 16) -> String {
         var generator = SystemRandomNumberGenerator()
-        return (0..<bytes).map { _ in String(format: "%02x", UInt8.random(in: 0...255, using: &generator)) }.joined()
+        return NetworkHex.string((0..<bytes).map { _ in UInt8.random(in: 0...255, using: &generator) })
     }
 
     // MARK: hashing and comparison
@@ -54,7 +55,7 @@ struct NetworkMemory: Sendable {
         for label in Self.labels {
             guard let value = descriptor.raw[label], !value.isEmpty else { continue }
             let code = HMAC<SHA256>.authenticationCode(for: Data((label + "\u{1F}" + value).utf8), using: key)
-            out[label] = code.prefix(16).map { String(format: "%02x", $0) }.joined()
+            out[label] = NetworkHex.string(code.prefix(16))
         }
         return out
     }
@@ -76,29 +77,42 @@ struct NetworkMemory: Sendable {
         switch level { case .strong: 3; case .medium: 2; case .weak: 1; default: 0 }
     }
 
+    /// Only deterministic, keyed features may be reused for a live snapshot.
+    /// Permission, proof scope, expiry and revocations are evaluated on every read.
+    struct Fingerprints: Sendable {
+        fileprivate let salt: String
+        fileprivate let values: [[String: String]]
+    }
+
+    func fingerprints(of descriptors: [NetworkDescriptor]) -> Fingerprints {
+        Fingerprints(salt: salt, values: hasSalt ? descriptors.compactMap {
+            $0.raw.isEmpty ? nil : hashed($0)
+        } : [])
+    }
+
     func match(_ descriptor: NetworkDescriptor, now: Date, exclude: Set<String> = [], requireDormitoryProof: Bool = false) -> Match {
-        guard hasSalt, !descriptor.raw.isEmpty else { return Match() }
-        let current = hashed(descriptor)
-        var best = Match()
-        var conflict = false
-        for record in records {
-            if exclude.contains(record.id) || record.verified + Self.expiry < now.timeIntervalSince1970 { continue }
-            if requireDormitoryProof && !(record.proofTeaching && record.proofDormitory) { continue }
-            let level = Self.compare(stored: record.features, current: current)
-            if level == .conflict { conflict = true; continue }
-            if Self.rank(level) > Self.rank(best.level) { best = Match(level: level, record: record.id, area: record.area) }
-        }
-        if Self.rank(best.level) < 2 && conflict { return Match(level: .conflict) }
-        return best
+        matchAny([descriptor], now: now, exclude: exclude, requireDormitoryProof: requireDormitoryProof)
     }
 
     func matchAny(_ descriptors: [NetworkDescriptor], now: Date, exclude: Set<String> = [], requireDormitoryProof: Bool = false) -> Match {
+        guard !records.isEmpty else { return Match() }
+        return matchAny(fingerprints(of: descriptors), now: now, exclude: exclude, requireDormitoryProof: requireDormitoryProof)
+    }
+
+    func matchAny(_ fingerprints: Fingerprints, now: Date, exclude: Set<String> = [], requireDormitoryProof: Bool = false) -> Match {
+        guard hasSalt, salt == fingerprints.salt else { return Match() }
         var best = Match()
         var conflict = false
-        for descriptor in descriptors {
-            let found = match(descriptor, now: now, exclude: exclude, requireDormitoryProof: requireDormitoryProof)
-            if found.level == .conflict { conflict = true; continue }
-            if Self.rank(found.level) > Self.rank(best.level) { best = found }
+        for current in fingerprints.values {
+            for record in records {
+                if exclude.contains(record.id) || record.validThrough < now.timeIntervalSince1970 { continue }
+                if requireDormitoryProof && !(record.proofTeaching && record.proofDormitory) { continue }
+                let level = Self.compare(stored: record.features, current: current)
+                if level == .conflict { conflict = true; continue }
+                guard Self.rank(level) > Self.rank(best.level) else { continue }
+                best = Match(level: level, record: record.id, area: record.area)
+                if level == .strong { return best }
+            }
         }
         if Self.rank(best.level) < 2 && conflict { return Match(level: .conflict) }
         return best
@@ -106,11 +120,14 @@ struct NetworkMemory: Sendable {
 
     /// Records that represent the current network (medium or strong).
     func matchingIDs(_ descriptors: [NetworkDescriptor], now: Date) -> [String] {
+        matchingIDs(fingerprints(of: descriptors), now: now)
+    }
+
+    func matchingIDs(_ fingerprints: Fingerprints, now: Date) -> [String] {
         var ids: [String] = []
-        guard hasSalt else { return ids }
-        for descriptor in descriptors where !descriptor.raw.isEmpty {
-            let current = hashed(descriptor)
-            for record in records where record.verified + Self.expiry >= now.timeIntervalSince1970 {
+        guard hasSalt, salt == fingerprints.salt else { return ids }
+        for current in fingerprints.values {
+            for record in records where record.validThrough >= now.timeIntervalSince1970 {
                 let level = Self.compare(stored: record.features, current: current)
                 if (level == .medium || level == .strong) && !ids.contains(record.id) { ids.append(record.id) }
             }
@@ -135,7 +152,7 @@ struct NetworkMemory: Sendable {
         guard hasSalt, descriptor.isReliable else { return [] }
         let current = hashed(descriptor)
         let candidates = records.filter { record in
-            guard record.verified + Self.expiry >= now.timeIntervalSince1970 else { return false }
+            guard record.validThrough >= now.timeIntervalSince1970 else { return false }
             let level = Self.compare(stored: record.features, current: current)
             return level == .medium || level == .strong
         }
@@ -150,7 +167,7 @@ struct NetworkMemory: Sendable {
     }
 
     private mutating func prune(now: Date) {
-        records.removeAll { $0.verified + Self.expiry < now.timeIntervalSince1970 }
+        records.removeAll { $0.validThrough < now.timeIntervalSince1970 }
         while records.count > Self.limit, let oldest = records.enumerated().min(by: { $0.element.verified < $1.element.verified })?.offset {
             records.remove(at: oldest)
         }

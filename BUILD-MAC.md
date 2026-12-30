@@ -27,9 +27,10 @@ bash Scripts/compile-local-mac.sh
 
 完整许可由工程直接引用根目录 `LICENSE`、`macos/SZUConnect/Resources/AutoSZUWeb-LICENSE.txt` 和 `docs/licenses/curl-COPYING.txt`，在应用内离线展开阅读、复制。更新许可后重新生成工程并检查分发包资源。macOS 调用系统 libcurl，无需打包 Windows 静态 libcurl 及其运行库。
 
-单项测试见 `Tests/run-*.sh`。以下回归覆盖受限解析、定期核验、配置事务及帮助呈现，均使用假服务或临时数据，不改系统网络：
+单项测试见 `Tests/run-*.sh`。以下回归覆盖受限解析、定期核验、配置事务、菜单栏浮窗及动效，均使用假服务或临时数据，不改系统网络：
 
 ```sh
+bash Tests/run-panel-model.sh
 bash Tests/run-bounded-resolution.sh
 bash Tests/run-automatic-campus-verification.sh
 bash Tests/run-proxy-assistant.sh
@@ -50,9 +51,7 @@ python3 Tests/test_dmg_layout.py
 ## 只读与离线预览
 
 - `--observe-only`：检测真实网络，不读取钥匙串或请求 Wi-Fi 权限，也不提交账号密码、写入正式数据；主题可临时切换，退出后失效。
-- `--offline-preview`：使用隔离演示状态，不执行真实认证或网络恢复。
-
-HTML 预览需要 Node.js、Playwright 和 Chromium。设置 `SZU_PREVIEW_BROWSER_CHANNEL=chrome` 可使用已安装的 Chrome。预览使用独立临时浏览器配置，不读取个人登录状态。
+- `--offline-preview` 使用隔离演示状态，不执行真实认证或网络恢复。通过可执行文件启动时，预览与正式实例各自持有单实例锁。预览不读取或保存正式窗口尺寸。
 
 ## 分发
 

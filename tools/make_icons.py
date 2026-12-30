@@ -1,21 +1,8 @@
 #!/usr/bin/env python3
-"""Reproducible brand, tray and menu-bar icons for SZUConnect (original artwork).
+"""Generate SZUConnect icons with Pillow and Node.js sharp (override via SZU_SHARP).
 
-    python3 tools/make_icons.py          # regenerate every raster from the SVG masters
-
-Masters (written here from the geometry below, then rasterised):
-  shared/icon/app-icon.svg          1024 master (macOS style, transparent margin)
-  shared/icon/app-icon-small.svg    heavier strokes for 16–32 px
-  shared/icon/app-icon-full.svg     full-bleed opaque square (iOS 1024, Windows)
-  shared/icon/tray-<state>-<theme>.svg, shared/icon/menubar-<state>.svg
-Outputs:
-  shared/icon/app-icon-1024.png, shared/icon/SZUConnect.icns
-  macos/SZUConnect/Assets.xcassets/AppIcon.appiconset/*.png
-  macos/SZUConnect/Assets.xcassets/MenuBar-<state>.imageset (template images)
-  macos/SZUConnect/Assets.xcassets/AppIconDisplay.imageset (in-app display of the app icon)
-  windows/SZUConnect/resources/icons/app.ico, tray-<state>-<light|dark>.ico
-Rasteriser: sharp/librsvg through node (path via SZU_SHARP or the default npm-global path).
-ICO/ICNS containers are written by this script (no extra tools). Deterministic output.
+The macOS app reads shared/icon/app-icon.svg and app-icon-small.svg as masters.
+By default, also generate the iOS, Windows and tray artwork from geometry.
 """
 import argparse
 import io
@@ -26,8 +13,9 @@ import pathlib
 import struct
 import subprocess
 import tempfile
+import zlib
 
-from PIL import Image
+from PIL import Image, PngImagePlugin
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 ICON = ROOT / "shared" / "icon"
@@ -38,11 +26,6 @@ STATES = ["idle", "online", "attention", "paused", "busy"]
 TILE = "#18397A"          # deep ink blue tile
 DOT = "#8DB4FF"           # the signal source, one step lighter than the accent
 BADGE = {"online": "#2EA043", "attention": "#D9A02B", "paused": "#D64545", "busy": "#4C82F0"}
-
-
-def polar(cx, cy, r, deg):
-    a = math.radians(deg)
-    return cx + r * math.cos(a), cy + r * math.sin(a)
 
 
 def connection_mark(color, small=False, dot_color=None):
@@ -76,27 +59,23 @@ def connection_mark(color, small=False, dot_color=None):
             f'<circle cx="{cx}" cy="{cy:.2f}" r="{dot_r}" fill="{dot}"/>')
 
 
-def app_svg(variant):
-    color = TILE
-    if variant == "full":
-        body = f'<rect width="1024" height="1024" fill="{color}"/>'
+def platform_app_svg(platform):
+    """Keep the iOS and Windows artwork independent of the macOS SVG masters."""
+    if platform == "ios":
+        body = f'<rect width="1024" height="1024" fill="{TILE}"/>'
+    elif platform == "windows":
+        body = f'<rect x="64" y="64" width="896" height="896" rx="200" fill="{TILE}"/>'
     else:
-        inset, radius = (100, 185) if variant == "master" else (64, 200)
-        size = 1024 - 2 * inset
-        body = f'<rect x="{inset}" y="{inset}" width="{size}" height="{size}" rx="{radius}" fill="{color}"/>'
+        raise ValueError(platform)
     return ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">'
             '<!-- SZUConnect original artwork: Wi-Fi arcs over a cable cradle on an ink-blue tile. -->'
-            + body + connection_mark("#FFFFFF", variant == "small", DOT) + '</svg>')
+            + body + connection_mark("#FFFFFF", platform == "windows", DOT) + '</svg>')
 
 
-def glyph(state, color, size=32, template=False):
-    """Status glyph for the Windows tray (colour badge) and the macOS menu bar (template image).
-
-    It is the same Wi-Fi fan as the app icon; the state is carried by a badge shape, never by colour
-    alone: none = online, ! = needs attention, pause bars = paused, open ring = busy, dimmed fan = idle.
-    In the template variant the fan is cut away around the badge so it stays legible on any menu bar."""
+def glyph(state, color, size=32):
+    """Windows notification area icon with a separate status badge."""
     s = float(size)
-    w = s * (0.100 if template else 0.105)
+    w = s * 0.105
     cx, cy = s * 0.5, s * 0.70
     r_out, r_in, dot = s * 0.40, s * 0.245, s * 0.075
     half = math.radians(47)
@@ -105,30 +84,20 @@ def glyph(state, color, size=32, template=False):
         return (f'M{cx - r * math.sin(half):.2f} {cy - r * math.cos(half):.2f} '
                 f'A{r:.2f} {r:.2f} 0 0 1 {cx + r * math.sin(half):.2f} {cy - r * math.cos(half):.2f}')
 
-    has_badge = state != "idle" and not (template and state == "online") and not (state == "online" and template)
-    if state == "online" and not template:
-        has_badge = True
-    rb = s * (0.205 if template else 0.22)
+    has_badge = state != "idle"
+    rb = s * 0.22
     bx, by = s * 0.775, s * 0.775
     opacity = 0.55 if state == "idle" else 1
-    defs, group_open, group_close = "", "", ""
-    if template and has_badge:
-        defs = (f'<defs><mask id="cut" maskUnits="userSpaceOnUse" x="0" y="0" width="{s}" height="{s}">'
-                f'<rect width="{s}" height="{s}" fill="#fff"/><circle cx="{bx:.2f}" cy="{by:.2f}" r="{rb + s * 0.075:.2f}" fill="#000"/></mask></defs>')
-        group_open, group_close = '<g mask="url(#cut)">', '</g>'
-    fan = (f'{group_open}<g fill="none" stroke="{color}" stroke-width="{w:.2f}" stroke-linecap="round" opacity="{opacity}">'
+    fan = (f'<g fill="none" stroke="{color}" stroke-width="{w:.2f}" stroke-linecap="round" opacity="{opacity}">'
            f'<path d="{arc(r_out)}"/><path d="{arc(r_in)}"/></g>'
-           f'<circle cx="{cx:.2f}" cy="{cy:.2f}" r="{dot:.2f}" fill="{color}" opacity="{opacity}"/>{group_close}')
+           f'<circle cx="{cx:.2f}" cy="{cy:.2f}" r="{dot:.2f}" fill="{color}" opacity="{opacity}"/>')
     badge = ""
     if has_badge:
-        sw = s * 0.085 if template else rb * 0.30
-        ink = color if template else "#FFFFFF"
-        if template:
-            badge += f'<circle cx="{bx:.2f}" cy="{by:.2f}" r="{rb:.2f}" fill="none" stroke="{color}" stroke-width="{s * 0.07:.2f}"/>'
-        else:
-            badge += (f'<circle cx="{bx:.2f}" cy="{by:.2f}" r="{rb:.2f}" fill="{BADGE[state]}" '
-                      f'stroke="{"#202020" if color == "#FFFFFF" else "#F3F3F3"}" stroke-width="{s * 0.05:.2f}"/>')
-        k = rb * (0.62 if template else 0.58)
+        sw = rb * 0.30
+        ink = "#FFFFFF"
+        badge += (f'<circle cx="{bx:.2f}" cy="{by:.2f}" r="{rb:.2f}" fill="{BADGE[state]}" '
+                  f'stroke="{"#202020" if color == "#FFFFFF" else "#F3F3F3"}" stroke-width="{s * 0.05:.2f}"/>')
+        k = rb * 0.58
         common = f'stroke="{ink}" stroke-width="{sw:.2f}" stroke-linecap="round" stroke-linejoin="round" fill="none"'
         if state == "online":
             badge += f'<path d="M{bx - k * 0.85:.2f} {by + k * 0.05:.2f} L{bx - k * 0.2:.2f} {by + k * 0.62:.2f} L{bx + k * 0.9:.2f} {by - k * 0.55:.2f}" {common}/>'
@@ -142,7 +111,7 @@ def glyph(state, color, size=32, template=False):
             rr = k * 0.95
             badge += (f'<path d="M{bx:.2f} {by - rr:.2f} A{rr:.2f} {rr:.2f} 0 1 1 {bx - rr * 0.95:.2f} {by + rr * 0.32:.2f}" {common}/>')
     return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" width="{size}" height="{size}">'
-            f'<!-- SZUConnect status glyph ({state}), original artwork -->' + defs + fan + badge + '</svg>')
+            f'<!-- SZUConnect status glyph ({state}), original artwork -->' + fan + badge + '</svg>')
 
 
 def render(jobs):
@@ -170,17 +139,6 @@ def png_bytes(image):
     return buffer.getvalue()
 
 
-def dib(image):
-    w, h = image.size
-    rows = []
-    pixels = image.tobytes("raw", "BGRA")
-    for y in range(h - 1, -1, -1):
-        rows.append(pixels[y * w * 4:(y + 1) * w * 4])
-    mask_row = ((w + 31) // 32) * 4
-    header = struct.pack("<IiiHHIIiiII", 40, w, h * 2, 1, 32, 0, len(pixels) + mask_row * h, 0, 0, 0, 0)
-    return header + b"".join(rows) + b"\x00" * (mask_row * h)
-
-
 def write_ico(path, images):
     # Windows 11 decodes PNG icon entries at every size, including tray sizes.
     blobs = [png_bytes(img) for img in images]
@@ -193,92 +151,97 @@ def write_ico(path, images):
     path.write_bytes(out + b"".join(blobs))
 
 
+def mac_png_bytes(image):
+    """Keep the original PNG encoding even with Pillow wheels that bundle zlib-ng."""
+    chunks = PngImagePlugin.getchunks(image, optimize=True)
+    filtered = zlib.decompress(b"".join(data for kind, data, _ in chunks if kind == b"IDAT"))
+    encoder = zlib.compressobj(level=9, memLevel=9, strategy=zlib.Z_FILTERED)
+    packed = encoder.compress(filtered) + encoder.flush()
+    output = io.BytesIO()
+    output.write(b"\x89PNG\r\n\x1a\n")
+    for kind, data, _ in chunks:
+        if kind != b"IDAT":
+            PngImagePlugin.putchunk(output, kind, data)
+        elif packed:
+            for offset in range(0, len(packed), 65536):
+                PngImagePlugin.putchunk(output, kind, packed[offset:offset + 65536])
+            packed = b""
+    return output.getvalue()
+
+
 def write_icns(path, by_size):
     types = [("icp4", 16), ("icp5", 32), ("icp6", 64), ("ic07", 128), ("ic08", 256), ("ic09", 512), ("ic10", 1024),
              ("ic11", 32), ("ic12", 64), ("ic13", 256), ("ic14", 512)]
     body = b""
     for kind, size in types:
-        data = png_bytes(by_size[size])
+        data = by_size[size]
         body += kind.encode("ascii") + struct.pack(">I", len(data) + 8) + data
     path.write_bytes(b"icns" + struct.pack(">I", len(body) + 8) + body)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--windows-only", action="store_true", help="Regenerate only Windows ICO containers")
-    options = parser.parse_args()
-    if options.windows_only:
-        WIN_ICONS.mkdir(parents=True, exist_ok=True)
-        sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256]
-        write_ico(WIN_ICONS / "app.ico", render([(app_svg("small"), size) for size in sizes]))
-        for state in STATES:
-            for theme, color in (("light", "#1B1B1B"), ("dark", "#FFFFFF")):
-                write_ico(WIN_ICONS / f"tray-{state}-{theme}.ico",
-                          render([(glyph(state, color), size) for size in sizes[:7]]))
-        print("Windows icons written: all sizes retained, lossless PNG entries")
-        return
-    ICON.mkdir(parents=True, exist_ok=True)
+def write_macos_icons():
+    master = (ICON / "app-icon.svg").read_text("utf-8")
+    small = (ICON / "app-icon-small.svg").read_text("utf-8")
+    appicon = MAC_ASSETS / "AppIcon.appiconset"
+    display = MAC_ASSETS / "AppIconDisplay.imageset"
+    paths = {appicon / f"mac-{size}@{scale}x.png": size * scale
+             for size in (16, 32, 128, 256, 512) for scale in (1, 2)}
+    for scale, suffix in enumerate(("", "@2x", "@3x"), start=1):
+        paths[display / f"app-icon-display{suffix}.png"] = 64 * scale
+    paths[ICON / "app-icon-1024.png"] = 1024
+    sizes = sorted(set(paths.values()))
+    images = render([(small if size <= 32 else master, size) for size in sizes])
+    rasters = {size: mac_png_bytes(image) for size, image in zip(sizes, images)}
+    appicon.mkdir(parents=True, exist_ok=True)
+    display.mkdir(parents=True, exist_ok=True)
+    for path, size in paths.items():
+        path.write_bytes(rasters[size])
+    write_icns(ICON / "SZUConnect.icns", rasters)
+
+
+def write_windows_icons():
     WIN_ICONS.mkdir(parents=True, exist_ok=True)
-    masters = {"app-icon.svg": app_svg("master"), "app-icon-small.svg": app_svg("small"), "app-icon-full.svg": app_svg("full")}
+    sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256]
+    tray_sizes = sizes[:7]
+    jobs = [(platform_app_svg("windows"), size) for size in sizes]
+    trays = {}
     for state in STATES:
         for theme, color in (("light", "#1B1B1B"), ("dark", "#FFFFFF")):
-            masters[f"tray-{state}-{theme}.svg"] = glyph(state, color)
-        masters[f"menubar-{state}.svg"] = glyph(state, "#000000", size=36, template=True)
-    for name, svg in masters.items():
-        (ICON / name).write_text(svg + "\n", "utf-8")
-
-    mac_sizes = [16, 32, 64, 128, 256, 512, 1024]
-    jobs = [(masters["app-icon-small.svg"] if s <= 32 else masters["app-icon.svg"], s) for s in mac_sizes]
-    win_sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256]
-    jobs += [(masters["app-icon-small.svg"], s) for s in win_sizes]  # Windows favours the bolder variant at every size
-    jobs += [(masters["app-icon-full.svg"], 1024)]
-    tray_sizes = [16, 20, 24, 32, 40, 48, 64]
-    tray_keys = [(state, theme) for state in STATES for theme in ("light", "dark")]
-    for state, theme in tray_keys:
-        jobs += [(masters[f"tray-{state}-{theme}.svg"], s) for s in tray_sizes]
-    for state in STATES:
-        jobs += [(masters[f"menubar-{state}.svg"], 18), (masters[f"menubar-{state}.svg"], 36)]
-    display_sizes = (64, 128, 192)  # AppIconDisplay: the icon shown inside the app (About sheet)
-    jobs += [(masters["app-icon.svg"], s) for s in display_sizes]
+            svg = glyph(state, color)
+            trays[f"tray-{state}-{theme}"] = svg
+            jobs.extend((svg, size) for size in tray_sizes)
     images = render(jobs)
-    cursor = 0
-    mac = dict(zip(mac_sizes, images[cursor:cursor + len(mac_sizes)])); cursor += len(mac_sizes)
-    win = images[cursor:cursor + len(win_sizes)]; cursor += len(win_sizes)
-    ios = images[cursor]; cursor += 1
+    write_ico(WIN_ICONS / "app.ico", images[:len(sizes)])
+    for index, name in enumerate(trays):
+        start = len(sizes) + index * len(tray_sizes)
+        write_ico(WIN_ICONS / f"{name}.ico", images[start:start + len(tray_sizes)])
+    return trays
 
-    mac[1024].save(ICON / "app-icon-1024.png", optimize=True)
-    write_icns(ICON / "SZUConnect.icns", mac)
-    appicon = MAC_ASSETS / "AppIcon.appiconset"
-    names = {"mac-16@1x.png": 16, "mac-16@2x.png": 32, "mac-32@1x.png": 32, "mac-32@2x.png": 64, "mac-128@1x.png": 128,
-             "mac-128@2x.png": 256, "mac-256@1x.png": 256, "mac-256@2x.png": 512, "mac-512@1x.png": 512, "mac-512@2x.png": 1024}
-    for name, size in names.items():
-        mac[size].save(appicon / name, optimize=True)
-    ios.convert("RGB").save(appicon / "ios-1024.png", optimize=True)  # iOS icons must be opaque
-    write_ico(WIN_ICONS / "app.ico", win)
-    for state, theme in tray_keys:
-        write_ico(WIN_ICONS / f"tray-{state}-{theme}.ico", images[cursor:cursor + len(tray_sizes)])
-        cursor += len(tray_sizes)
-    for state in STATES:
-        folder = MAC_ASSETS / f"MenuBar-{state}.imageset"
-        folder.mkdir(exist_ok=True)
-        images[cursor].save(folder / f"menubar-{state}.png", optimize=True)
-        images[cursor + 1].save(folder / f"menubar-{state}@2x.png", optimize=True)
-        cursor += 2
-        (folder / "Contents.json").write_text(json.dumps({
-            "images": [{"idiom": "universal", "filename": f"menubar-{state}.png", "scale": "1x"},
-                       {"idiom": "universal", "filename": f"menubar-{state}@2x.png", "scale": "2x"}],
-            "info": {"author": "xcode", "version": 1},
-            "properties": {"template-rendering-intent": "template"}}, indent=2) + "\n")
-    display = MAC_ASSETS / "AppIconDisplay.imageset"
-    display.mkdir(exist_ok=True)
-    entries = []
-    for scale, size in zip(("1x", "2x", "3x"), display_sizes):
-        name = "app-icon-display.png" if scale == "1x" else f"app-icon-display@{scale}.png"
-        images[cursor].save(display / name, optimize=True)
-        cursor += 1
-        entries.append({"idiom": "universal", "filename": name, "scale": scale})
-    (display / "Contents.json").write_text(json.dumps({"images": entries, "info": {"author": "xcode", "version": 1}}, indent=2) + "\n")
-    print("icons written:", len(images), "rasters")
+
+def write_other_assets(trays):
+    ios = platform_app_svg("ios")
+    for name, svg in trays.items():
+        (ICON / f"{name}.svg").write_text(svg + "\n", "utf-8")
+    (ICON / "app-icon-full.svg").write_text(ios + "\n", "utf-8")
+    image, = render([(ios, 1024)])
+    image.convert("RGB").save(MAC_ASSETS / "AppIcon.appiconset/ios-1024.png", optimize=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--macos-only", action="store_true", help="Regenerate only macOS app and in-app icons")
+    scope.add_argument("--windows-only", action="store_true", help="Regenerate only Windows ICO containers")
+    options = parser.parse_args()
+    if not options.windows_only:
+        write_macos_icons()
+        print("macOS app icons written")
+    if not options.macos_only:
+        trays = write_windows_icons()
+        print("Windows icons written: all sizes retained, lossless PNG entries")
+        if not options.windows_only:
+            write_other_assets(trays)
+            print("iOS and tray artwork written")
 
 
 if __name__ == "__main__":

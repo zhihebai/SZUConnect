@@ -9,6 +9,16 @@ import Foundation
             if (try? result()) != true { failures.append(note) }
         }
         let one = "01234567", two = "89abcdef", three = "23456789"
+        do {
+            var observed = NetworkLabels()
+            let composed = "Caf\u{e9}", decomposed = "Cafe\u{301}"
+            _ = observed.updateAutomatic(id: one, displayName: composed, kind: .wifi, ssid: composed)
+            _ = observed.updateAutomatic(id: two, displayName: decomposed, kind: .wifi, ssid: decomposed)
+            expect(observed.preserveMergedMetadata(survivor: one, sources: [two]) == .conflict,
+                   "distinct SSID bytes do not merge when names look the same")
+            expect(observed.updateAutomatic(id: one, displayName: composed, kind: .wifi, ssid: decomposed),
+                   "observed SSID bytes change even when the display name is unchanged")
+        }
         var labels = NetworkLabels()
         expect(labels.displayName(for: one) == "未命名的校园网络", "legacy record must not invent a name")
         expect(labels.updateAutomatic(id: one, displayName: "SZU-Campus", kind: .wifi, ssid: "SZU-Campus"), "create observed wifi")

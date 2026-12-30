@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import CFNetwork
 import CryptoKit
 #if os(macOS)
 import SystemConfiguration
@@ -26,10 +27,79 @@ struct NetworkIdentity: Equatable, Sendable {
               let primaryService = canonical["primaryService"], !primaryService.isEmpty,
               let primaryInterface = canonical["primaryInterface"], !primaryInterface.isEmpty else { return nil }
         guard let data = try? JSONSerialization.data(withJSONObject: canonical, options: [.sortedKeys]) else { return nil }
-        return NetworkIdentity(fingerprint: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
+        return NetworkIdentity(fingerprint: NetworkHex.string(SHA256.hash(data: data)),
             permitsBriefInterruption: !(canonical["attachment"] ?? []).isEmpty)
     }
 }
+
+#if os(macOS)
+/// One dynamic-store read. Keep service-specific DNS and interface-specific link
+/// records associated with their IPv4 service. Never share this across captures.
+struct NetworkServiceSnapshot {
+    struct Entry {
+        let interface: String
+        let ipv4: [String: Any]
+        let link: [String: Any]
+        let dns: [String: Any]
+
+        var state: NetworkContinuitySnapshot.ServiceState {
+            let router = ipv4["Router"] as? String
+            return .init(interface: interface, hasRouter: router?.isEmpty == false,
+                         linkActive: link["Active"] as? Bool == true, router: router)
+        }
+    }
+
+    let global: [String: Any]
+    let entries: [String: Entry]
+    private static let primaryKey = "State:/Network/Global/IPv4"
+    private static let prefix = "State:/Network/Service/"
+
+    static func read(_ store: SCDynamicStore, includeDNS: Bool = true) -> Self? {
+        var patterns = [prefix + "[^/]+/IPv4", NetworkLinkRecords.pattern]
+        if includeDNS { patterns.append(prefix + "[^/]+/DNS") }
+        guard let values = SCDynamicStoreCopyMultiple(store, [primaryKey] as CFArray,
+            patterns as CFArray) as? [String: Any] else { return nil }
+        return Self(values: values)
+    }
+
+    init(values: [String: Any]) {
+        global = values[Self.primaryKey] as? [String: Any] ?? [:]
+        var services = [String: Entry]()
+        for (key, value) in values where key.hasSuffix("/IPv4") && key.hasPrefix(Self.prefix) {
+            let parts = key.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 5, !parts[3].isEmpty,
+                  let ipv4 = value as? [String: Any], let name = ipv4["InterfaceName"] as? String,
+                  !name.isEmpty, !name.contains("/") else { continue }
+            let id = String(parts[3])
+            services[id] = Entry(interface: name, ipv4: ipv4,
+                link: NetworkLinkRecords.link(name, in: values) ?? [:],
+                dns: values[Self.prefix + id + "/DNS"] as? [String: Any] ?? [:])
+        }
+        entries = services
+    }
+
+    /// A change to the primary or any live attachment invalidates composite trust.
+    /// A stale interface's old router alone is not proof of a live link.
+    func hasSameAttachments(as other: Self, physical: Set<String>) -> Bool {
+        guard let primary = global["PrimaryService"] as? String, !primary.isEmpty,
+              let interface = global["PrimaryInterface"] as? String, !interface.isEmpty,
+              primary == other.global["PrimaryService"] as? String,
+              interface == other.global["PrimaryInterface"] as? String else { return false }
+        func live(_ entry: Entry) -> Bool {
+            guard physical.contains(entry.interface) else { return false }
+            let state = entry.state
+            return state.linkActive && state.hasRouter
+        }
+        var count = 0
+        for (id, entry) in entries where live(entry) {
+            guard let current = other.entries[id], live(current),
+                  NSDictionary(dictionary: entry.ipv4).isEqual(to: current.ipv4) else { return false }
+            count += 1
+        }
+        return count > 0 && count == other.entries.values.lazy.filter(live).count
+    }
+}
+#endif
 
 struct NetworkContinuitySnapshot: Sendable {
     let identity: NetworkIdentity?
@@ -59,6 +129,19 @@ struct NetworkContinuitySnapshot: Sendable {
         let label: NetworkObservedLabel
     }
     var wifiLabelAttachments: [WiFiLabelAttachment] = []
+    /// Service IDs and interface names must both match. This metadata can never select a route.
+    struct ServiceLabel: Sendable {
+        let interface: String
+        let descriptor: NetworkDescriptor
+        let label: NetworkObservedLabel
+    }
+    var serviceLabels: [String: ServiceLabel] = [:]
+
+    func label(for route: CampusPhysicalRoute) -> NetworkObservedLabel? {
+        guard let item = serviceLabels[route.serviceID], item.interface == route.interfaceName,
+              item.descriptor == route.descriptor else { return nil }
+        return item.label
+    }
 
     /// One system network service as published in the dynamic store; only what selection needs.
     struct ServiceState: Equatable, Sendable {
@@ -102,7 +185,7 @@ struct NetworkContinuitySnapshot: Sendable {
         }
         // Service order is a preference, not proof of a VPN's physical egress.
         // Several candidates need independent physical-default evidence and composite trust.
-        let candidates = services.keys.sorted().filter(eligible)
+        let candidates = services.keys.filter(eligible)
         if routingTunnel, candidates.count > 1, physicalInterfaces.contains(primaryInterface),
            let state = services[primaryService], eligible(primaryService), state.interface == primaryInterface,
            let router = state.router, !router.isEmpty {
@@ -211,27 +294,10 @@ struct NetworkContinuitySnapshot: Sendable {
         for interface in path.availableInterfaces where interface.type == .wifi || interface.type == .wiredEthernet {
             kinds[interface.name] = interface.type == .wifi ? "Wi-Fi" : "有线"
         }
-        let global = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? [String: Any] ?? [:]
-        let values = SCDynamicStoreCopyMultiple(store, nil,
-            ["State:/Network/Service/.*/IPv4"] as CFArray) as? [String: Any] ?? [:]
-        var states: [String: ServiceState] = [:]
-        var details: [String: [String: Any]] = [:]
-        var links: [String: Bool] = [:]
-        for (key, value) in values {
-            // Keys look like State:/Network/Service/<service id>/IPv4.
-            let parts = key.split(separator: "/")
-            guard parts.count == 5, let item = value as? [String: Any],
-                  let name = item["InterfaceName"] as? String, !name.isEmpty else { continue }
-            let id = String(parts[3])
-            if links[name] == nil {
-                let link = SCDynamicStoreCopyValue(store, "State:/Network/Interface/\(name)/Link" as CFString) as? [String: Any]
-                links[name] = link?["Active"] as? Bool == true
-            }
-            states[id] = ServiceState(interface: name,
-                hasRouter: !((item["Router"] as? String) ?? "").isEmpty, linkActive: links[name] == true,
-                router: item["Router"] as? String)
-            details[id] = item
-        }
+        guard let snapshot = NetworkServiceSnapshot.read(store) else { return .init(identity: nil, linkActive: false) }
+        let global = snapshot.global
+        let states = snapshot.entries.mapValues(\.state)
+        let details = snapshot.entries.mapValues(\.ipv4)
         // A tunnel can hide the physical interface from NWPath; SystemConfiguration still knows its type.
         let hidden = Set(states.values.map { $0.interface }).subtracting(kinds.keys)
         if !hidden.isEmpty {
@@ -252,21 +318,27 @@ struct NetworkContinuitySnapshot: Sendable {
             let dhcp = SCDynamicStoreCopyDHCPInfo(store, id as CFString)
                 .flatMap { DHCPInfoGetOptionData($0, 54) as Data? }
                 .flatMap { $0.count == 4 ? $0.map { String($0) }.joined(separator: ".") : nil }
-            let dns = SCDynamicStoreCopyValue(store, "State:/Network/Service/\(id)/DNS" as CFString) as? [String: Any]
+            let dns = snapshot.entries[id]?.dns
             descriptorsByService[id] = makeDescriptor(kind: kind == "Wi-Fi" ? "wifi" : "ethernet", ipv4: item, dhcpServer: dhcp,
                                               dnsServers: dns?["ServerAddresses"] as? [String] ?? [],
                                               searchDomain: (dns?["DomainName"] as? String) ?? (dns?["SearchDomains"] as? [String])?.first)
         }
-        let wifiLabelAttachments: [WiFiLabelAttachment] = descriptorsByService.keys.sorted().compactMap { id in
-            guard let descriptor = descriptorsByService[id], descriptor.kind == "wifi", descriptor.isReliable,
-                  let state = states[id], state.linkActive else { return nil }
-            let label = NetworkObservedLabel.capture(interface: state.interface, kind: .wifi, serviceID: id)
-            guard label.ssid != nil else { return nil }
-            // Do not attach a newly read SSID to IPv4 metadata that changed during collection.
-            guard let original = details[id],
-                  let current = SCDynamicStoreCopyValue(store, "State:/Network/Service/\(id)/IPv4" as CFString) as? [String: Any],
-                  NSDictionary(dictionary: original).isEqual(to: current) else { return nil }
-            return WiFiLabelAttachment(descriptor: descriptor, label: label)
+        var serviceLabels: [String: ServiceLabel] = [:]
+        var wifiLabelAttachments: [WiFiLabelAttachment] = []
+        for id in descriptorsByService.keys.sorted() {
+            guard let descriptor = descriptorsByService[id], descriptor.isReliable,
+                  let state = states[id], state.linkActive else { continue }
+            let label = NetworkObservedLabel.capture(interface: state.interface,
+                kind: descriptor.kind == "wifi" ? .wifi : .ethernet, serviceID: id)
+            // Keep label collection on the snapshot worker. Never attach a newly read SSID
+            // to an IPv4 service that changed while CoreWLAN was reading the name.
+            if label.ssid != nil {
+                guard let original = details[id],
+                      let current = SCDynamicStoreCopyValue(store, "State:/Network/Service/\(id)/IPv4" as CFString) as? [String: Any],
+                      NSDictionary(dictionary: original).isEqual(to: current) else { continue }
+                wifiLabelAttachments.append(WiFiLabelAttachment(descriptor: descriptor, label: label))
+            }
+            serviceLabels[id] = ServiceLabel(interface: state.interface, descriptor: descriptor, label: label)
         }
         guard let selection = selectPhysicalService(primaryService: primaryService, primaryInterface: primaryInterface,
                                                     serviceOrder: [],
@@ -281,10 +353,10 @@ struct NetworkContinuitySnapshot: Sendable {
                             : activePhysical.count > 1
                             ? SharedCopy.t("env.identification.multiple")
                             : SharedCopy.t("env.identification.unavailable"),
-                         descriptors: [], wifiLabelAttachments: wifiLabelAttachments)
+                         descriptors: [], wifiLabelAttachments: wifiLabelAttachments, serviceLabels: serviceLabels)
         }
         let tunnel = selection.viaTunnel || routedThroughOther || routedThroughTunnel
-        let active = links[selection.interface] == true
+        let active = states[selection.service]?.linkActive == true
         // Some macOS versions add a router/attachment signature. It strengthens evidence
         // when present; public interface, service and route fields remain the baseline.
         var signatures: [String] = []
@@ -315,26 +387,8 @@ struct NetworkContinuitySnapshot: Sendable {
             }
             // Recheck the associated services and selected primary after collecting all metadata.
             // A mixed snapshot during Wi-Fi/cable switching must never acquire session authority.
-            let latestGlobal = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? [String: Any]
-            let latestValues = SCDynamicStoreCopyMultiple(store, nil,
-                ["State:/Network/Service/.*/IPv4"] as CFArray) as? [String: Any]
-            var latestLive: [String: [String: Any]] = [:]
-            for (key, value) in latestValues ?? [:] {
-                let parts = key.split(separator: "/")
-                guard parts.count == 5, let current = value as? [String: Any],
-                      let name = current["InterfaceName"] as? String, physical.contains(name),
-                      !((current["Router"] as? String) ?? "").isEmpty else { continue }
-                let link = SCDynamicStoreCopyValue(store, "State:/Network/Interface/\(name)/Link" as CFString) as? [String: Any]
-                if link?["Active"] as? Bool == true { latestLive[String(parts[3])] = current }
-            }
-            let originalLive = states.filter { physical.contains($0.value.interface) && $0.value.hasRouter && $0.value.linkActive }
-            let stable = latestGlobal?["PrimaryService"] as? String == primaryService
-                && latestGlobal?["PrimaryInterface"] as? String == primaryInterface
-                && Set(latestLive.keys) == Set(originalLive.keys)
-                && originalLive.keys.allSatisfy { id in
-                    guard let original = details[id], let current = latestLive[id] else { return false }
-                    return NSDictionary(dictionary: original).isEqual(to: current)
-                }
+            let latest = NetworkServiceSnapshot.read(store, includeDNS: false)
+            let stable = latest?.hasSameAttachments(as: snapshot, physical: physical) == true
                 && TunnelRouteSnapshot.capture(physicalInterfaces: physical) == routes
             if !stable { unavailableReason = SharedCopy.t("env.identification.changed") }
         }
@@ -345,9 +399,8 @@ struct NetworkContinuitySnapshot: Sendable {
                      connectedPhysicalLabels: physicalLabels, sessionOnlyTrust: selection.requiresCompositeTrust,
                      hasUsablePhysicalLink: active, trustUnavailableReason: unavailableReason,
                      descriptors: identity == nil ? [] : memoryDescriptors(for: selection, byService: descriptorsByService),
-                     label: identity == nil || selection.requiresCompositeTrust ? nil : NetworkObservedLabel.capture(interface: selection.interface,
-                        kind: kind == "Wi-Fi" ? .wifi : .ethernet, serviceID: selection.service),
-                     wifiLabelAttachments: wifiLabelAttachments)
+                     label: identity == nil || selection.requiresCompositeTrust ? nil : serviceLabels[selection.service]?.label,
+                     wifiLabelAttachments: wifiLabelAttachments, serviceLabels: serviceLabels)
         #else
         // iOS does not expose the same system configuration APIs without additional access.
         // Retain conservative per-notification permission rather than inventing Wi-Fi identity.
@@ -386,7 +439,14 @@ struct NetworkContinuitySnapshot: Sendable {
     #endif
 }
 
-/// Everything AppModel needs from one NWPath update, captured off the main actor.
+extension ProxySnapshot {
+    static func readSystem() -> Self {
+        guard let unmanaged = CFNetworkCopySystemProxySettings() else { return Self() }
+        return parse(unmanaged.takeRetainedValue() as NSDictionary as? [String: Any])
+    }
+}
+
+/// Value snapshot of one NWPath update, including display-only network metadata.
 struct PathObservation: Sendable {
     let usable: Bool
     let interfaces: String
@@ -396,6 +456,14 @@ struct PathObservation: Sendable {
     var physicalDiagnostics: CampusPhysicalNetwork.CandidateDiagnostics? = nil
     var capturedAt: Date = Date()
     var wifiRadioPowered: Bool? = nil
+    var systemProxy: Bool? = false
+    /// A live interface can be in use before IPv4 service metadata arrives.
+    /// This prevents Wi-Fi association only. It supplies no campus identity.
+    var hasSatisfiedPhysicalPath = false
+
+    static func usesPhysicalPath(_ status: NWPath.Status, uses: (NWInterface.InterfaceType) -> Bool) -> Bool {
+        status == .satisfied && (uses(.wifi) || uses(.wiredEthernet))
+    }
 
     static func permitsProbe(pathSatisfied: Bool, physicalPath: Bool, tunnelUsable: Bool) -> Bool {
         pathSatisfied && (physicalPath || tunnelUsable)
@@ -414,7 +482,7 @@ struct PathObservation: Sendable {
         let physicalDiagnostics: CampusPhysicalNetwork.CandidateDiagnostics? = nil
         let wifiRadioPowered: Bool? = nil
         #endif
-        let physical = path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)
+        let physical = usesPhysicalPath(path.status, uses: path.usesInterfaceType)
         #if os(macOS)
         // A full-tunnel VPN or TUN proxy can hide Wi-Fi/Ethernet from NWPath. Accept that path
         // when the system snapshot proves a physical service with a router and live link.
@@ -433,7 +501,8 @@ struct PathObservation: Sendable {
                                interfaces: Array(Set(labels)).sorted().joined(separator: " · "),
                                constrained: path.isConstrained || path.isExpensive,
                                continuity: continuity, physicalCandidates: candidates,
-                               physicalDiagnostics: physicalDiagnostics, wifiRadioPowered: wifiRadioPowered)
+                               physicalDiagnostics: physicalDiagnostics, wifiRadioPowered: wifiRadioPowered,
+                               systemProxy: ProxySnapshot.readSystem().enabled, hasSatisfiedPhysicalPath: physical)
     }
 }
 
@@ -468,10 +537,11 @@ struct TunnelRouteSnapshot: Equatable, Sendable {
     static func classify(routes: [Route], interfaces: [UInt16: Interface], physicalInterfaces: Set<String> = []) -> Self {
         let excluded = RTF_REJECT | RTF_BLACKHOLE | RTF_WASCLONED
             | RTF_LLINFO | RTF_LOCAL | RTF_BROADCAST | RTF_MULTICAST | RTF_CONDEMNED | RTF_DEAD
+        // Resolve interface type once per snapshot, never across independent observations.
+        let tunnelInterfaces = interfaces.filter { $0.value.up && $0.value.running && isTunnelName($0.value.name) }
         let components = routes.compactMap { route -> String? in
             guard route.flags & RTF_UP != 0,
-                  route.flags & excluded == 0, let interface = interfaces[route.interfaceIndex],
-                  interface.up, interface.running, isTunnelName(interface.name),
+                  route.flags & excluded == 0, let interface = tunnelInterfaces[route.interfaceIndex],
                   isNonLocalDestination(route) else { return nil }
             let scoped = route.flags & RTF_IFSCOPE != 0
             if scoped {
@@ -484,36 +554,42 @@ struct TunnelRouteSnapshot: Equatable, Sendable {
                 // point-to-point subnet alone is indistinguishable from an idle attachment.
                 guard route.prefixLength <= 1 || hasPublicDestinationEvidence(route) else { return nil }
             }
-            let destination = route.destination.map { String(format: "%02x", $0) }.joined()
-            let gateway = route.gateway.map { String(format: "%02x", $0) }.joined()
+            let destination = NetworkHex.string(route.destination)
+            let gateway = NetworkHex.string(route.gateway)
             return "\(interface.name):\(route.family):\(destination)/\(route.prefixLength):\(gateway):\(scoped ? "scoped" : "unscoped")"
         }
+        let defaults = physicalIPv4Defaults(routes: routes, interfaces: interfaces, physicalInterfaces: physicalInterfaces)
         return .init(identityComponents: Array(Set(components)).sorted(),
-                     physicalDefaults: physicalIPv4Defaults(routes: routes, interfaces: interfaces,
-                                                           physicalInterfaces: physicalInterfaces),
-                     boundPhysicalDefaults: physicalIPv4Defaults(routes: routes, interfaces: interfaces,
-                                                           physicalInterfaces: physicalInterfaces, includeScoped: true))
+                     physicalDefaults: defaults.system, boundPhysicalDefaults: defaults.bound)
     }
 
-    /// Only an unscoped system IPv4 default on a known live physical interface is evidence.
-    /// This says nothing about a TUN implementation's separate outbound-interface policy.
-    static func physicalIPv4Defaults(routes: [Route], interfaces: [UInt16: Interface],
-                                     physicalInterfaces: Set<String>, includeScoped: Bool = false) -> [NetworkContinuitySnapshot.PhysicalDefault] {
+    /// A scoped default can support an interface-bound socket, never the system primary.
+    private static func physicalIPv4Defaults(routes: [Route], interfaces: [UInt16: Interface],
+                                              physicalInterfaces: Set<String>)
+        -> (system: [NetworkContinuitySnapshot.PhysicalDefault], bound: [NetworkContinuitySnapshot.PhysicalDefault]) {
+        guard !physicalInterfaces.isEmpty else { return ([], []) }
         let excluded = RTF_REJECT | RTF_BLACKHOLE | RTF_WASCLONED | RTF_HOST
             | RTF_LLINFO | RTF_LOCAL | RTF_BROADCAST | RTF_MULTICAST | RTF_CONDEMNED | RTF_DEAD
-        let defaults = routes.compactMap { route -> NetworkContinuitySnapshot.PhysicalDefault? in
-            guard route.family == AF_INET, route.destination == [0, 0, 0, 0], route.prefixLength == 0,
+        var system = Set<NetworkContinuitySnapshot.PhysicalDefault>()
+        var bound = Set<NetworkContinuitySnapshot.PhysicalDefault>()
+        for route in routes {
+            guard route.family == AF_INET, route.prefixLength == 0, route.destination == [0, 0, 0, 0],
                   route.flags & (RTF_UP | RTF_GATEWAY) == (RTF_UP | RTF_GATEWAY), route.flags & excluded == 0,
-                  includeScoped || route.flags & RTF_IFSCOPE == 0,
                   let interface = interfaces[route.interfaceIndex], interface.up, interface.running,
                   physicalInterfaces.contains(interface.name),
                   route.gateway.count == MemoryLayout<sockaddr_in>.size,
-                  Int(route.gateway[0]) == route.gateway.count, route.gateway[1] == UInt8(AF_INET) else { return nil }
-            let address = Array(route.gateway[4..<8])
-            guard address[0] != 0, address[0] != 127, address[0] < 224 else { return nil }
-            return .init(interface: interface.name, gateway: address.map(String.init).joined(separator: "."))
+                  Int(route.gateway[0]) == route.gateway.count, route.gateway[1] == UInt8(AF_INET) else { continue }
+            let address = route.gateway[4..<8]
+            guard let first = address.first, first != 0, first != 127, first < 224 else { continue }
+            let item = NetworkContinuitySnapshot.PhysicalDefault(interface: interface.name,
+                gateway: address.map(String.init).joined(separator: "."))
+            bound.insert(item)
+            if route.flags & RTF_IFSCOPE == 0 { system.insert(item) }
         }
-        return Array(Set(defaults)).sorted { ($0.interface, $0.gateway) < ($1.interface, $1.gateway) }
+        func ordered(_ values: Set<NetworkContinuitySnapshot.PhysicalDefault>) -> [NetworkContinuitySnapshot.PhysicalDefault] {
+            values.sorted { ($0.interface, $0.gateway) < ($1.interface, $1.gateway) }
+        }
+        return (ordered(system), ordered(bound))
     }
 
     private static func isTunnelName(_ name: String) -> Bool {

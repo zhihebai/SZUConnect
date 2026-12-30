@@ -112,7 +112,15 @@ struct ConnectivityEndpointResult: Sendable {
     }
     var succeeded: Bool { state == .success }
     var summary: String {
-        succeeded ? SharedCopy.f("endpoint.success", ["ms": String(Int((elapsed * 1000).rounded()))]) : state.title
+        guard succeeded, let ms = Self.displayMilliseconds(elapsed * 1000) else { return state.title }
+        return SharedCopy.f("endpoint.success", ["ms": String(ms)])
+    }
+
+    /// Even legacy reports can contain a finite duration outside Int's range.
+    /// Omit that measurement without inventing a zero or changing the outcome.
+    static func displayMilliseconds(_ value: Double) -> Int? {
+        guard value.isFinite, value >= 0 else { return nil }
+        return Int(exactly: value.rounded())
     }
 }
 
@@ -132,7 +140,7 @@ struct ConnectivityReport: Sendable {
         return online ? SharedCopy.t("env.internet.quickPassed") : SharedCopy.t("env.internet.failed")
     }
     var summary: String {
-        "Apple：\(appleResult.summary) · Microsoft：\(microsoftResult.summary)"
+        "Apple：\(appleResult.summary)，Microsoft：\(microsoftResult.summary)"
     }
     var diagnosis: ConnectivityDiagnosis {
         ConnectivityDiagnosis(states: [appleResult.state, microsoftResult.state])

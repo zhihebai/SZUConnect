@@ -19,11 +19,11 @@ enum OpenSourceLicenses {
 
     private static func readDocuments(in bundle: Bundle) -> [OpenSourceLicense] {
         var resources: [(id: String, title: String, name: String, suffix: String?)] = [
-            ("project", "SZUConnect · MIT", "LICENSE", nil),
-            ("autoszuweb", "AutoSZUWeb · MIT", "AutoSZUWeb-LICENSE", "txt"),
+            ("project", "SZUConnect (MIT)", "LICENSE", nil),
+            ("autoszuweb", "AutoSZUWeb (MIT)", "AutoSZUWeb-LICENSE", "txt"),
         ]
         #if os(macOS)
-        resources.append(("curl", "libcurl · curl", "curl-COPYING", "txt"))
+        resources.append(("curl", "libcurl (curl)", "curl-COPYING", "txt"))
         #endif
         return resources.map { resource in
             let text = bundle.url(forResource: resource.name, withExtension: resource.suffix)
@@ -35,6 +35,7 @@ enum OpenSourceLicenses {
 }
 
 /// All text comes from bundled license files; opening or copying never makes a request.
+#if os(iOS)
 struct OpenSourceLicensesView: View {
     private let licenses = OpenSourceLicenses.documents()
     @State private var copiedLicense: String?
@@ -44,7 +45,7 @@ struct OpenSourceLicensesView: View {
         VStack(alignment: .leading, spacing: SharedTokens.spaceM) {
             DisclosureHeader(isExpanded: $disclosure.groupExpanded) {
                 AppIcon(name: "book", size: 20, color: .token("accent"))
-                Text(SharedCopy.t("about.licenses.title") + " · " + SharedCopy.f("about.licenses.count", ["count": String(licenses.count)]))
+                Text(SharedCopy.t("about.licenses.title") + "（" + SharedCopy.f("about.licenses.count", ["count": String(licenses.count)]) + "）")
                     .font(AppFont.headline).accessibilityAddTraits(.isHeader)
             }.accessibilityIdentifier("about.licenses")
             if disclosure.groupExpanded { licenseDocuments }
@@ -101,3 +102,40 @@ struct OpenSourceLicensesView: View {
         .foregroundStyle(Color.token("textPrimary"))
     }
 }
+#else
+struct OpenSourceLicensesView: View {
+    private let licenses = OpenSourceLicenses.documents()
+    @Binding private var selectedID: String?
+    @State private var copied: String?
+
+    init(selectedID: Binding<String?> = .constant(nil)) {
+        _selectedID = selectedID
+    }
+
+    var body: some View {
+        if let selected = selectedID, let entry = licenses.first(where: { $0.id == selected }) {
+            HStack(spacing: 4) {
+                PanelMenuButton(SharedCopy.t("workspace.panel.license"), .choice(entry.title),
+                                options: licenses.map { document in
+                    PanelOption(document.title, checked: selected == document.id) { selectedID = document.id }
+                })
+                SmallSymbol(symbol: copied == entry.id ? .check : .copy, title: SharedCopy.t("workspace.panel.copyLicense")) {
+                    if let text = entry.text { Clipboard.copy(text); copied = entry.id }
+                }
+                .accessibilityIdentifier("about.license.copy." + entry.id)
+                .disabled(entry.text == nil)
+            }.padding(.top, 12)
+            ScrollView {
+                Text(verbatim: entry.text ?? SharedCopy.t("about.licenses.unavailable"))
+                    .font(.system(size: 10, design: .monospaced))
+                    .lineSpacing(3).textSelection(.enabled).padding(9)
+                    .accessibilityIdentifier("about.license.text." + entry.id)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(height: 190)
+            .panelField(radius: 7).panelFade().id(entry.id)
+            .padding(.top, 10)
+        }
+    }
+}
+#endif

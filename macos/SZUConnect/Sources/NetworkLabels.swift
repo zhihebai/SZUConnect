@@ -8,6 +8,25 @@ import Glibc
 import CoreWLAN
 import CoreLocation
 import SystemConfiguration
+
+enum NetworkLinkRecords {
+    static let pattern = "State:/Network/Interface/[^/]+/Link"
+
+    static func link(_ name: String, in values: [String: Any]) -> [String: Any]? {
+        values["State:/Network/Interface/\(name)/Link"] as? [String: Any]
+    }
+}
+
+/// Retain only a delegate-free reader on the main run loop. Every use checks the
+/// current permission. This object never requests access or receives locations.
+enum WiFiNameAccess {
+    @MainActor private static let reader = CLLocationManager()
+
+    static func granted() -> Bool {
+        if Thread.isMainThread { return MainActor.assumeIsolated { reader.authorizationStatus == .authorizedAlways } }
+        return DispatchQueue.main.sync { reader.authorizationStatus == .authorizedAlways }
+    }
+}
 #endif
 
 /// Local presentation metadata only. It never participates in network identity, matching or trust.
@@ -18,6 +37,11 @@ struct NetworkLabel: Codable, Equatable, Sendable {
     var kind: NetworkLabelKind
     var ssid: String?
     var manualName: Bool
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.displayName == rhs.displayName && lhs.kind == rhs.kind && lhs.manualName == rhs.manualName
+            && lhs.ssid.map { Data($0.utf8) } == rhs.ssid.map { Data($0.utf8) }
+    }
 }
 
 struct NetworkLabels: Equatable, Sendable {
@@ -88,8 +112,8 @@ struct NetworkLabels: Equatable, Sendable {
               entries[survivor] != nil || entries.count < 64 else { return .unavailable }
         let ids = Set(sources).union([survivor])
         let labels = ids.compactMap { entries[$0] }
-        let ssids = Set(labels.compactMap { Self.validSSID($0.ssid) })
-        guard ssids.count <= 1 else { return .conflict }
+        let ssids = labels.compactMap { Self.validSSID($0.ssid) }
+        guard Set(ssids.map { Data($0.utf8) }).count <= 1 else { return .conflict }
         let prior = entries[survivor]
         var next = prior ?? NetworkLabel(displayName: Self.unnamed, kind: .other, ssid: nil, manualName: false)
         if next.ssid == nil, let ssid = ssids.first {
@@ -226,13 +250,8 @@ struct NetworkObservedLabel: Equatable, Sendable {
             }
         }
         var ssid: String?
-        if kind == .wifi {
-            // Create the permission reader on a thread with the main run loop; never request access.
-            let readPermission = { CLLocationManager().authorizationStatus == .authorizedAlways }
-            let permitted = Thread.isMainThread ? readPermission() : DispatchQueue.main.sync(execute: readPermission)
-            if permitted {
-                ssid = CWWiFiClient.shared().interface(withName: interface)?.ssid()
-            }
+        if kind == .wifi && WiFiNameAccess.granted() {
+            ssid = CWWiFiClient.shared().interface(withName: interface)?.ssid()
         }
         return make(kind: kind, serviceName: serviceName, ssid: ssid)
         #else

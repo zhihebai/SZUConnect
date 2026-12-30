@@ -17,8 +17,14 @@ struct ProxyAssistantPresentationTests {
         check(mixed.rows[1].direct == .timeout && mixed.rows[1].system == .notRun,
               "Public timeout and untested system path are not promoted to success")
         check(mixed.hasSingleTimeout, "A single timeout permits the browser comparison suggestion")
+        check(mixed.adviceKey(for: "loginLikelyNeeded") == "proxyAssistant.singleTimeoutHint",
+              "One public timeout offers a browser check instead of guessing the session state")
+        check(mixed.adviceKey(for: "cancelled") == "compat.verdict.cancelled.detail",
+              "A cancelled result keeps its own advice")
         let twoTimeouts = ProxyAssistantCheckPresentation(campusDirect: "timeout", campusSystem: "reachable",
             publicDirect: "timeout", publicSystem: "reachable")
+        check(twoTimeouts.adviceKey(for: "campusBlockedByTunnel") == "compat.verdict.campusBlockedByTunnel.detail",
+              "The direct route recommendation remains visible")
         check(!twoTimeouts.hasSingleTimeout, "Several timeouts are not described as a single failed item")
         let cancelled = ProxyAssistantCheckPresentation(campusDirect: "cancelled", campusSystem: "notRun",
             publicDirect: "notRun", publicSystem: "notRun")
@@ -35,35 +41,29 @@ struct ProxyAssistantPresentationTests {
         check(unknown.rows[0].direct == .notRun && unknown.rows[0].system == .notRun
               && unknown.rows[1].direct == .notRun && unknown.rows[1].system == .reachable,
               "Unreviewed states cannot leak into text keys or turn into positive results")
-        check(ProxyAssistantLayout.sheetHeight(content: 220, header: 64, screen: 900) == 285,
-              "Short assistant content shrinks to its measured text height")
-        check(ProxyAssistantLayout.sheetHeight(content: 900, header: 64, screen: 900) == 680,
-              "Long assistant instructions are capped for scrolling")
-        check(ProxyAssistantLayout.sheetHeight(content: 900, header: 64, screen: 620) == 540,
-              "A short screen leaves room around the scrolling assistant")
-        check(ProxyAssistantLayout.sheetHeight(content: .nan, header: 64, screen: 900) == 440,
-              "Unmeasured or invalid heights use a finite initial size")
-        check(ProxyAssistantLayout.sheetHeight(content: 0, header: 0, screen: 620) == 440,
-              "Initial preference collection does not force the maximum modal height")
-        // Native fitting checks use detached hosting views; no application, window,
-        // pasteboard, preferences, file transaction or network work is started.
-        let longTitle = String(repeating: "通用方法", count: 6)
-        let wideHeader = NSHostingView(rootView: ProxyAssistantSelectedClientRow(title: longTitle, change: {}).frame(width: 500))
-        let narrowHeader = NSHostingView(rootView: ProxyAssistantSelectedClientRow(title: longTitle, change: {}).frame(width: 240))
-        check(wideHeader.fittingSize.height.isFinite && narrowHeader.fittingSize.height.isFinite
-              && narrowHeader.fittingSize.height > wideHeader.fittingSize.height,
-              "Native selected-client header keeps its whole action on a separate narrow line")
-        let target = "IP-CIDR（网段）：172.30.255.42/32"
-        let wideTarget = NSHostingView(rootView: ProxyAssistantTargetRow(text: target, buttonTitle: "复制网段", copied: false,
-            identifier: "fixture.copy", copy: {}).frame(width: 500))
-        let narrowTarget = NSHostingView(rootView: ProxyAssistantTargetRow(text: target, buttonTitle: "已复制", copied: true,
-            identifier: "fixture.copy", copy: {}).frame(width: 180))
-        check(wideTarget.fittingSize.height.isFinite && narrowTarget.fittingSize.height.isFinite
-              && narrowTarget.fittingSize.height > wideTarget.fittingSize.height,
-              "Native address row stacks the complete copied control when width is insufficient")
+        for client in ["verge", "v2rayn", "party", "generic"] {
+            let title = SharedCopy.t("proxyAssistant.format." + client)
+            let menu = PanelMenuButton(SharedCopy.t("workspace.panel.client"), .choice(title), options: [])
+            let size = NSHostingView(rootView: menu.fixedSize()).fittingSize
+            check(size.width > 0 && size.width <= 240 && size.height > 0, "Client menu fits: " + client)
+        }
+        let target = "IP-CIDR,192.0.2.42/32,DIRECT,no-resolve"
+        for width: CGFloat in [180, 380] {
+            let sizes = [false, true].map { copied in
+                NSHostingView(rootView: ProxyRuleLine(line: target, title: "复制网段", key: "fixture",
+                    copied: copied, copy: {}).frame(width: width)).fittingSize
+            }
+            check(sizes[0] == sizes[1] && sizes[0].height > 0, "Copy feedback keeps the row size at \(width)")
+            check(sizes[0].width == width, "The address row fits the panel at \(width)")
+        }
+        let labels = [false, true].map { copied in
+            NSHostingView(rootView: PanelCopyLabel(title: SharedCopy.t("workspace.panel.copyRules"),
+                                                   copied: copied)).fittingSize
+        }
+        check(labels[0] == labels[1] && labels[0].width > 0, "The footer stays still when copying rules")
         let longResults = ProxyAssistantCheckPresentation(campusDirect: "securityPolicy", campusSystem: "redirect",
             publicDirect: "authentication", publicSystem: "httpStatus")
-        for width: CGFloat in [440, 500] {
+        for width: CGFloat in [380, 440, 500] {
             let table = NSHostingController(rootView: ProxyAssistantCheckTable(results: longResults))
             let fitting = table.sizeThatFits(in: NSSize(width: width, height: CGFloat.greatestFiniteMagnitude))
             check(fitting.width.isFinite && fitting.height.isFinite && fitting.height > 0 && fitting.width <= width + 0.5,

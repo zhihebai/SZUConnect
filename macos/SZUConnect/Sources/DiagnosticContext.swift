@@ -18,8 +18,41 @@ final class DiagnosticFreshness: @unchecked Sendable {
     private let lock = NSLock()
     private var revision: UInt64 = 0
     private var applied: UInt64?
-    func invalidate() -> UInt64 {
-        lock.lock(); defer { lock.unlock() }; revision &+= 1; return revision
+    private var pendingPath: UInt64?
+
+    /// A path notification wins over a timer tick, even while its snapshot is
+    /// still in flight on the monitor queue.
+    func beginPathChange() -> UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        revision &+= 1
+        pendingPath = revision
+        return revision
+    }
+
+    func takePathChange(_ token: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard pendingPath == token else { return false }
+        pendingPath = nil
+        return true
+    }
+
+    func beginPoll() -> UInt64? {
+        lock.lock(); defer { lock.unlock() }
+        guard pendingPath == nil else { return nil }
+        revision &+= 1
+        return revision
+    }
+
+    func isLatest(_ token: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return pendingPath == nil && revision == token
+    }
+
+    func invalidate(discardPendingPath: Bool = false) -> UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        if discardPendingPath { pendingPath = nil }
+        revision &+= 1
+        return revision
     }
     func complete(_ token: UInt64) {
         lock.lock(); defer { lock.unlock() }; if revision == token { applied = token }
@@ -28,14 +61,17 @@ final class DiagnosticFreshness: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }; applied = revision
     }
     var current: Bool {
-        lock.lock(); defer { lock.unlock() }; return applied == revision
+        lock.lock(); defer { lock.unlock() }; return applied == revision && pendingPath == nil
     }
 }
 
+/// Describes monitoring readiness. Never use it to authorize a credential request.
+enum AutomaticRecoveryState: String, Codable, Sendable {
+    case off, needsAccount, paused, needsTrust, coolingDown, limited, ready, awaitingProof, unknown
+}
+
 struct DiagnosticRecovery: Codable, Equatable, Sendable {
-    enum State: String, Codable, Sendable {
-        case off, needsAccount, paused, needsTrust, coolingDown, limited, ready, awaitingProof, unknown
-    }
+    typealias State = AutomaticRecoveryState
     enum Reason: String, Codable, CaseIterable, Sendable { case userPaused, security, uncertain, credentials }
     var state: State
     var readOnly: Bool
@@ -167,5 +203,33 @@ struct DiagnosticAuthentication: Codable, Equatable, Sendable {
                 || (path == "/eportal/portal/login" && area == "dormitory")
         default: return false
         }
+    }
+}
+
+/// One writer per bounded diagnostic store. Keep only the last snapshot.
+/// Every value still goes through JSONEncoder, including edits with the same ID.
+/// Only the array delimiters are assembled here. Failed encodes do not commit.
+struct DiagnosticRowsEncoder<Row: Identifiable & Equatable & Encodable> where Row.ID == UUID {
+    private var fragments: [UUID: (row: Row, data: Data)] = [:]
+
+    mutating func appendArray(_ rows: [Row], to data: inout Data) throws {
+        var next: [UUID: (Row, Data)] = [:]
+        next.reserveCapacity(rows.count)
+        let encoder = JSONEncoder()
+        data.reserveCapacity(data.count + rows.count * 512 + 3)
+        data.append(0x5B)
+        for row in rows {
+            let fragment: Data
+            if let previous = fragments[row.id], previous.row == row {
+                fragment = previous.data
+            } else {
+                fragment = try encoder.encode(row)
+            }
+            if !next.isEmpty { data.append(0x2C) }
+            data.append(fragment)
+            next[row.id] = (row, fragment)
+        }
+        data.append(0x5D)
+        fragments = next
     }
 }

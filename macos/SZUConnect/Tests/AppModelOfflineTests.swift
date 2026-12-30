@@ -141,6 +141,60 @@ struct AppModelOfflineTests {
 
     static func main() async throws {
         setbuf(stdout, nil)
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        do {
+            let network = FakeConnectionService()
+            let display = FakeSystemConnectivity(replies: [online, online, online])
+            var clock = now
+            var elapsed = 0.0
+            let model = AppModel(client: network, isolated: true, now: { clock }, monotonicNow: { elapsed },
+                isolatedCredentials: Credentials(account: "fixture", password: "test"),
+                systemConnectivityProbe: { await display.probe($0) })
+            model.receivePath(usable: true, interfaces: "offline", identity: identityA)
+            model.setMonitoringMode(.recover)
+            try await waitUntil("system column") { !model.systemConnectivityChecking }
+            await network.pauseNext(.probe)
+            check(model.refreshOnPanelOpen(), "An untested network receives a check when the panel opens")
+            try await waitUntil("panel probe") { await network.isWaiting(.probe) }
+            check(!model.refreshOnPanelOpen(), "Repeated opening cannot preempt a running check")
+            await network.release(.probe)
+            try await finishManual(model)
+            try await waitUntil("system column") { !model.systemConnectivityChecking }
+            clock = model.lastCheckedAt!.addingTimeInterval(60); elapsed += 60
+            check(!model.refreshOnPanelOpen(), "A 60-second-old observation remains fresh on open")
+            clock.addTimeInterval(1); elapsed += 1
+            check(model.refreshOnPanelOpen(), "A stale observation can be checked again")
+            try await finishManual(model)
+            try await waitUntil("system column") { !model.systemConnectivityChecking }
+            check(model.probeMode == .quick, "Quick mode before full override")
+            model.checkCompletelyOnce()
+            try await finishManual(model)
+            try await waitUntil("system column") { !model.systemConnectivityChecking }
+            check(model.probeMode == .quick && model.systemConnectivity?.mode == .complete && model.lastProbeMode == .complete,
+                  "Both columns respect the one-off scope without persisting it")
+            let observations = await network.snapshot()
+            check(observations.probes == 3 && observations.submitted.isEmpty, "No panel check signs in")
+            model.setAutomaticLogin(false, keepChecking: true)
+            check(!model.automaticLoginEnabled && model.pausedForAutomatic, "Checks continue with automatic login off")
+            model.setAutomaticLogin(true, keepChecking: true)
+            check(model.automaticLoginEnabled && !model.pausedForAutomatic, "An ordinary switch pause is reversible")
+            model.setAutomaticLogin(false, keepChecking: false)
+            check(!model.automaticLoginEnabled && model.monitoringMode == .manual, "Fully manual mode is retained")
+            model.setAutomaticLogin(false, keepChecking: true)
+            check(!model.automaticLoginEnabled && model.monitoringMode == .observe, "Detection alone never opts in to authentication")
+            var book = HoldBook()
+            for reason in HoldReason.allCases where reason != .userPaused {
+                book.add(AuthenticationHold(reason: reason, origin: .global))
+            }
+            book.pauseByUser()
+            book.removeUserPause()
+            check(Set(book.holds.map(\.reason)) == [.security, .credentials, .uncertain], "The switch preserves every protective stop")
+        }
+
+        for delta in [-1.0, 0, 299, 300, 301] {
+            check(ConnectivityPresentation.expired(now, now: now.addingTimeInterval(delta)) == (delta < 0 || delta >= 300),
+                  "Clock changes and expiry invalidate the current connectivity label")
+        }
 
         do {
             let service = FakeConnectionService()
@@ -158,10 +212,32 @@ struct AppModelOfflineTests {
                   "Display probes do not invoke the campus client, trust a network or submit credentials")
             check(model.systemPathIsLeading && model.presentation.headline == "env.systemOnline.title",
                   "Public connectivity remains visible before campus account or trust setup")
+            let surface = ConnectivityPresentation(model)
+            check(surface.timestamp == model.systemConnectivityCheckedAt && !surface.outdated,
+                  "The visible observation uses the actual system result time")
+            check(surface.primary == .check && surface.secondary == .network && surface.recovery == SharedCopy.t("auto.readOnly.chip"),
+                  "A read-only observation offers only diagnostic actions")
+            check(surface.allows(.check, primary: true, current: ConnectivityPresentation(model)),
+                  "A live primary action is valid")
+            check(!surface.allows(.network, primary: true, current: ConnectivityPresentation(model)),
+                  "An auxiliary button cannot inherit primary status")
+            let route = ConnectionRoute(model, surface)
+            check(route.stations.map(\.id) == ConnectionRoute.Stop.allCases && !route.split,
+                  "A system observation alone does not imply two tested paths")
+            check(route.stations.last?.point == .done && route.stations[2].point != .done &&
+                  route.readings.map(\.id) == ["apple", "microsoft"],
+                  "A reachable site does not establish a campus session")
             let previous = model.systemConnectivityCheckedAt
             model.receivePath(usable: true, interfaces: "offline-system", identity: identityA)
             check(model.systemConnectivityCheckedAt == previous && model.systemPathIsLeading,
                   "Identical path observations preserve a completed display result")
+            model.receivePath(usable: true, interfaces: "offline-system-B", identity: identityB)
+            let changed = ConnectivityPresentation(model)
+            let newRoute = ConnectionRoute(model, changed)
+            check(newRoute.stations.last?.point != .done && !newRoute.split,
+                  "A different attachment never inherits the previous success marker")
+            check(changed.primary == .check && !surface.allows(.check, primary: true, current: changed),
+                  "The same button on a different network cannot accept the previous click")
         }
         do {
             let service = FakeConnectionService()
@@ -172,6 +248,9 @@ struct AppModelOfflineTests {
             model.setMonitoringMode(.manual)
             model.refreshSystemConnectivity()
             try await waitUntil("first delayed display") { await display.isWaiting(1) }
+            let ongoing = ConnectivityPresentation(model)
+            check(ongoing.busy && ongoing.primary == .cancel && ongoing.secondary == nil,
+                  "Pending display check has one cancellable action")
             model.refreshSystemConnectivity()
             try await waitUntil("new display result") { !model.systemConnectivityChecking }
             await display.release(1)
@@ -194,6 +273,8 @@ struct AppModelOfflineTests {
             await display.release(1)
             try await waitUntil("old automatic path result returned") { await display.completed == 2 }
             for _ in 0..<10 { await Task.yield() }
+            check(ConnectivityPresentation(model).timestamp == nil && !model.systemPathIsLeading,
+                  "After a path change the view cannot reuse a superseded success")
             check(model.systemConnectivity?.online == false && !model.currentNetworkAuthorized,
                   "Automatic monitoring replaces display evidence after a path change without borrowing old success or trust")
         }
@@ -525,7 +606,7 @@ struct AppModelOfflineTests {
             check(snapshot.probes == 2 && snapshot.confirmations == 1 && snapshot.submitted.count == 1,
                   "Two failed automatic rounds authenticate exactly once")
             check(snapshot.areas == [.teaching], "Automatic authentication uses confirmed campus area")
-            check(!model.automaticRecoveryPaused, "Transient network failure permits later recovery")
+            check(!model.pausedForAutomatic, "Transient network failure permits later recovery")
         }
 
         // Probe success breaks a run of failures; manual detection never contributes evidence.
@@ -566,7 +647,7 @@ struct AppModelOfflineTests {
             await service.configure(reply: .rejected(reason))
             await model.runAutomaticCycle()
             await model.runAutomaticCycle()
-            check(model.automaticRecoveryPaused, "\(reason) pauses automatic credential submission")
+            check(model.pausedForAutomatic, "\(reason) pauses automatic credential submission")
             let before = await service.snapshot()
             model.setAutoReconnect(false)
             model.setAutoReconnect(true)
@@ -579,9 +660,23 @@ struct AppModelOfflineTests {
             let after = await service.snapshot()
             check(after.probes == before.probes + 3 && after.submitted.count == 1,
                   "\(reason) continues read-only probes across toggle, path, sleep and save")
-            check(model.automaticRecoveryPaused, "\(reason) block remains visible after lifecycle changes")
+            check(model.pausedForAutomatic, "\(reason) block remains visible after lifecycle changes")
             model.resumeAutomaticRecovery()
-            check(!model.automaticRecoveryPaused, "Explicit resume releases \(reason) block")
+            if reason == .invalidCredentials {
+                check(model.pausedForAutomatic, "Confirmed resume cannot reuse invalid credentials")
+                time = time.addingTimeInterval(91)
+                await model.runAutomaticCycle()
+                await model.runAutomaticCycle()
+                check(await service.snapshot().submitted.count == 1, "Expiry cannot override rejected credentials")
+                model.password = "fixture-updated"
+                check(model.saveCredentials() && !model.pausedForAutomatic, "Correcting the account releases its refusal")
+                await model.runAutomaticCycle()
+                check(await service.snapshot().submitted.count == 1, "Correction needs two fresh failures")
+                await model.runAutomaticCycle()
+                check(await service.snapshot().submitted.count == 2, "The corrected account can recover")
+                continue
+            }
+            check(!model.pausedForAutomatic, "Explicit resume releases \(reason) block")
             await model.runAutomaticCycle()
             check(await service.snapshot().submitted.count == 1, "Resume discards old failure evidence for \(reason)")
             await model.runAutomaticCycle()
@@ -667,7 +762,7 @@ struct AppModelOfflineTests {
             await service.configure(reply: .rejected(.rejected))
             await model.runAutomaticCycle()
             await model.runAutomaticCycle()
-            check(model.automaticRecoveryPaused, "Saved account rejection blocks background submission")
+            check(model.pausedForAutomatic, "Saved account rejection blocks background submission")
             model.account = "different-unsaved-account"
             model.password = "different-unsaved-password"
             await service.configure(reports: [offline, online])
@@ -676,7 +771,7 @@ struct AppModelOfflineTests {
             let snapshot = await service.snapshot()
             check(snapshot.submitted.count == 2 && snapshot.submitted[1].account == "different-unsaved-account"
                   && model.isOnline, "Manual alternate account can establish connectivity without saving it")
-            check(model.automaticRecoveryPaused,
+            check(model.pausedForAutomatic,
                   "Unsaved alternate account success preserves rejection protection of the saved account")
             await model.runAutomaticCycle()
             await model.runAutomaticCycle()
@@ -731,7 +826,7 @@ struct AppModelOfflineTests {
                 }
                 let status = model.status
                 let events = model.events.count
-                let pausedAfterInvalidation = model.automaticRecoveryPaused
+                let pausedAfterInvalidation = model.pausedForAutomatic
                 check(pausedAfterInvalidation == (stage == .login),
                       "Only an invalidated submitted login creates uncertainty after \(change)")
                 await service.release(stage)
@@ -739,7 +834,7 @@ struct AppModelOfflineTests {
                 let snapshot = await service.snapshot()
                 check(!model.busy && !model.isOnline && model.status == status,
                       "Stale \(stage) result cannot publish state after \(change)")
-                check(model.events.count == events && model.automaticRecoveryPaused == pausedAfterInvalidation,
+                check(model.events.count == events && model.pausedForAutomatic == pausedAfterInvalidation,
                       "Stale \(stage) result cannot append success or alter protection after \(change)")
                 check(stage == .login ? snapshot.submitted.count == 1 : snapshot.submitted.isEmpty,
                       "Invalidated \(stage) cannot start a subsequent authentication after \(change)")
@@ -750,7 +845,7 @@ struct AppModelOfflineTests {
                     }
                     await model.runAutomaticCycle()
                     await model.runAutomaticCycle()
-                    check(await service.snapshot().submitted.count == 1 && model.automaticRecoveryPaused
+                    check(await service.snapshot().submitted.count == 1 && model.pausedForAutomatic
                           && (model.cooldownRemaining ?? 0) > 0,
                           "Cancelled login retains uncertainty and cooldown after \(change) despite an unknown server outcome")
                 }
@@ -1001,16 +1096,16 @@ struct AppModelOfflineTests {
             await service.configure(reply: .rejected(.authenticationUncertain))
             await model.runAutomaticCycle()
             await model.runAutomaticCycle()
-            check(model.automaticRecoveryPaused, "An uncertain submission pauses automatic login")
+            check(model.pausedForAutomatic, "An uncertain submission pauses automatic login")
             await service.configure(reports: [online])
             await model.runAutomaticCycle()
             let partialSnapshot = await service.snapshot()
-            check(model.automaticRecoveryPaused && partialSnapshot.submitted.count == 1,
+            check(model.pausedForAutomatic && partialSnapshot.submitted.count == 1,
                   "One passing endpoint cannot settle uncertainty or trigger another submission")
             await service.configure(reports: [ConnectivityReport(apple: true, microsoft: true)])
             await model.runAutomaticCycle()
             let snapshot = await service.snapshot()
-            check(!model.automaticRecoveryPaused && model.isOnline && snapshot.submitted.count == 1,
+            check(!model.pausedForAutomatic && model.isOnline && snapshot.submitted.count == 1,
                   "A complete passing check settles the uncertain submission without submitting again")
         }
         do {
@@ -1020,7 +1115,7 @@ struct AppModelOfflineTests {
             await model.runAutomaticCycle()
             await service.configure(reports: [online])
             await model.runAutomaticCycle()
-            check(model.automaticRecoveryPaused && model.isOnline,
+            check(model.pausedForAutomatic && model.isOnline,
                   "A credential rejection stays paused even after the network works")
         }
 

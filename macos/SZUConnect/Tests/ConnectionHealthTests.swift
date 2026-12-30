@@ -80,6 +80,11 @@ struct ConnectionHealthTests {
             check(filtered.online && filtered.latencyMilliseconds == nil,
                   "Invalid or overflowing elapsed time is discarded without rewriting typed success")
         }
+        for invalid in [Double.nan, .infinity, -.infinity, -0.1, Double.greatestFiniteMagnitude, 1e18] {
+            let endpoint = ConnectivityEndpointResult(state: .success, elapsed: invalid)
+            check(endpoint.summary == ConnectivityEndpointState.success.title, "Unrepresentable latency preserves the result without a number")
+        }
+        check(ConnectivityEndpointResult.displayMilliseconds(17.5) == 18, "Valid display latency rounds consistently")
         let invalidAndValid = ConnectionSample(report: report(.success, .success, appleTime: .nan, microsoftTime: 0.15),
                                               interface: "Wi-Fi en0", date: now)
         check(invalidAndValid.latencyMilliseconds == 150, "Invalid successful elapsed time cannot hide another valid measurement")
@@ -91,6 +96,14 @@ struct ConnectionHealthTests {
         let multiInterface = ConnectionSample(report: report(.success, .network),
             interface: " Wi-Fi en0 · 有线 en5 · Wi-Fi en0 · Campus-private-SSID ", date: now)
         check(multiInterface.interface == "Wi-Fi en0 · 有线 en5", "Coarse typed interface labels are normalized and deduplicated")
+        check(NetworkNaming.display(multiInterface.interface) == "Wi-Fi en0、有线 en5"
+              && NetworkNaming.human(multiInterface.interface).title == "Wi-Fi、" + SharedCopy.t("env.access.ethernet"),
+              "Legacy interface separators render as a list")
+        check(ConnectionSample.anonymousInterfaceLabel("有线 en5、Wi-Fi en0") == "有线、Wi-Fi"
+              && ConnectionSample.anonymousInterfaceLabel("Wi-Fi · 有线") == "Wi-Fi、有线",
+              "Both export formats preserve the order of anonymous interfaces")
+        check(!report(.success, .network).summary.contains("·") && !SharedCopy.table.values.contains { $0.contains("·") },
+              "The probe summary and built-in copy use ordinary punctuation")
         let encodedInterface = String(decoding: try JSONEncoder().encode(privateInterface), as: UTF8.self)
         check(!encodedInterface.contains("private.example") && !encodedInterface.contains("192.0.2.1")
               && !encodedInterface.contains("secret"), "Encoded sample has no rejected private interface metadata")
@@ -173,6 +186,14 @@ struct ConnectionHealthTests {
                         try restoredSample(latency: Double.greatestFiniteMagnitude)], now: now)
         check(health.medianLatencyMilliseconds == Double.greatestFiniteMagnitude,
               "Even median avoids overflow for valid large finite values")
+        check(health.samples.allSatisfy { $0.displayLatency == nil }
+              && health.medianLatencyMilliseconds.flatMap(ConnectivityEndpointResult.displayMilliseconds) == nil,
+              "Corrupt but finite legacy durations cannot trap in the ribbon, sample list or detail")
+        let searchable = ConnectionSample(report: report(.success, .notCompleted), interface: "Wi-Fi en0")
+        check(searchable.matchesSearch("Wi-Fi", failuresOnly: false) && searchable.matchesSearch("", failuresOnly: false),
+              "Sample search keeps product names and an unfiltered view")
+        check(!searchable.matchesSearch("", failuresOnly: true) && !searchable.matchesSearch("unknown query", failuresOnly: false),
+              "Failure and text filters remain independent")
 
         let restartNow = Date()
         var beforeRestart = ConnectionHealth()
@@ -331,7 +352,7 @@ struct ConnectionHealthTests {
         let historyRoundTrip = try JSONDecoder().decode(ConnectionSample.self, from: JSONEncoder().encode(historicalPartial))
         check(historyRoundTrip == historicalPartial, "New optional failure evidence round-trips without losing its original context")
         let anonymous = historicalPartial.anonymizedForExport
-        check(anonymous.interface == "Wi-Fi · 有线" && anonymous.context == historicalPartial.context
+        check(anonymous.interface == "Wi-Fi、有线" && anonymous.context == historicalPartial.context
               && anonymous.appleMilliseconds == 100 && anonymous.microsoftMilliseconds == 1000 && anonymous.completeResult == "partial",
               "Export removes interface identifiers while retaining reviewed timing and context evidence")
         let anonymousBytes = String(decoding: try JSONEncoder().encode(anonymous), as: UTF8.self)
@@ -457,6 +478,32 @@ struct ConnectionHealthTests {
         let afterEvidenceRestart = try JSONDecoder().decode(ConnectionHealth.self, from: JSONEncoder().encode(beforeEvidenceRestart))
         check(afterEvidenceRestart.samples == [persistedFailure] && afterEvidenceRestart.samples[0].isHistoricalFailure,
               "Restarted bounded history preserves original failed timing and anonymous context without current-environment backfill")
+
+        var writer = ConnectionHealth.FileEncoder()
+        func compareFile(_ history: ConnectionHealth, _ scenario: String) throws {
+            let encoded = try writer.encode(history)
+            let standard = try JSONEncoder().encode(history)
+            let actual = try JSONSerialization.jsonObject(with: encoded) as! NSDictionary
+            let expected = try JSONSerialization.jsonObject(with: standard) as! NSDictionary
+            check(actual == expected, "Cached encoding matches all original JSON fields: " + scenario)
+            let live = try JSONDecoder().decode(ConnectionHealth.self, from: encoded)
+            check(live.samples == history.samples, "Saved history round trips in order: " + scenario)
+        }
+        try compareFile(ConnectionHealth(), "empty")
+        var scrolling = beforeEvidenceRestart
+        try compareFile(scrolling, "structured failure")
+        for i in 0..<370 {
+            scrolling.append(sample(date: liveDate.addingTimeInterval(Double(i) - 370)), now: liveDate)
+            if [0, 150, 358, 359, 369].contains(i) { try compareFile(scrolling, "out of order \(i)") }
+        }
+        let replacement = try restoredSample(id: persistedFailure.id, date: liveDate, apple: "network",
+                                            microsoft: "network", interface: "unknown")
+        scrolling.append(replacement, now: liveDate)
+        check(scrolling.samples.last?.online == false, "Same-ID replacement changed content")
+        try compareFile(scrolling, "different content with identical ID and date")
+        try compareFile(scrolling.snapshot(now: liveDate.addingTimeInterval(86_390)), "retention trim")
+        try compareFile(ConnectionHealth(), "discarded old window")
+        try compareFile(beforeEvidenceRestart, "restored after empty window")
 
         print("\(passed) pure connection-health assertions passed. No network, app, Keychain or file I/O was used.")
     }

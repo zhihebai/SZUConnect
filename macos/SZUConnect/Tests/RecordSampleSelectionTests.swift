@@ -43,6 +43,20 @@ struct RecordSampleSelectionTests {
         selection.toggle(first.id)
         selection.clear()
         check(selection.id == nil, "Explicit close clears selection")
+        let dashboard = RecordsPageState()
+        dashboard.query = "sample"
+        dashboard.failuresOnly = true
+        dashboard.showingSamples = true
+        dashboard.sampleSelection.toggle(first.id)
+        let returned = dashboard
+        check(returned.isFiltering && returned.query == "sample" && returned.failuresOnly,
+              "Search and filter remain available after navigation")
+        returned.clearFilters()
+        check(!dashboard.isFiltering && dashboard.showingSamples && dashboard.sampleSelection.id == first.id,
+              "Clear filters preserves record type and selected sample")
+        let other = RecordsPageState()
+        check(!other.isFiltering && !other.showingSamples && other.sampleSelection.id == nil,
+              "New sessions share neither filters nor selection")
         print("Record sample selection: \(checks) checks passed")
     }
 }
