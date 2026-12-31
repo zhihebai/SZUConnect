@@ -181,7 +181,7 @@ void build_inline_guard(Builder& b, ViewContext& ctx, const EngineSnapshot& snap
         b.text(T("campus.entry.bothDetected"), TextStyle::caption, "warning", Role::status, "campus.entries.selection");
     }
     b.gap(tokens::kSpaceS);
-    if (read_only) {
+    if (read_only && !ctx.ui.compact) {
         b.text(T("settings.readOnlyLaunch"), TextStyle::caption, "warning");
     }
 #ifdef SZU_VIEW_TESTING

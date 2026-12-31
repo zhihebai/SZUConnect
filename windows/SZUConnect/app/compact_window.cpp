@@ -271,8 +271,8 @@ void CompactWindow::prepare(HWND window, bool attached, bool utility) {
     }
 }
 
-void CompactWindow::fit_page(HWND window, PageLayout page, int measured, bool typing, bool animate) {
-    if (placing_ || dragging() || sizing_ || IsZoomed(window) || IsIconic(window)) return;
+float CompactWindow::fit_page(HWND window, PageLayout page, int measured, bool typing, bool animate) {
+    if (placing_ || dragging() || sizing_ || IsZoomed(window) || IsIconic(window)) return static_cast<float>(client_height(window));
     const auto dpi = GetDpiForWindow(window);
     const auto frame = frame_of(window);
     const auto work = work_area(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST));
@@ -289,11 +289,9 @@ void CompactWindow::fit_page(HWND window, PageLayout page, int measured, bool ty
     page_height_ = measured;
     const LONG outer_height = outer_size(window, dpi, utility_width, measured).cy;
     const auto next = fit({frame.left, frame.top, frame.right, frame.top + outer_height}, work, gap(dpi));
-    if (revealing_tool()) {
-        position(window, next);
-        return;
-    }
-    resize_to(window, frame, next, false, smooth, motion::WindowMotion::pane_duration);
+    if (revealing_tool()) position(window, next);
+    else resize_to(window, frame, next, false, smooth, motion::WindowMotion::pane_duration);
+    return span_y(next) * 96.f / dpi;
 }
 
 void CompactWindow::fit_content(HWND window, bool attached, bool expanded, int measured, bool animate_resize) {

@@ -55,7 +55,7 @@ public:
         float text_scale;
         bool operator==(const PageLayout&) const = default;
     };
-    void fit_page(HWND window, PageLayout page, int measured, bool typing, bool animate);
+    float fit_page(HWND window, PageLayout page, int measured, bool typing, bool animate);
     void toggle_width(HWND window, bool expand);
     void resize_started(HWND window);
     void resize_ended(HWND window, bool expanded);

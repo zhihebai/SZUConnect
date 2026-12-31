@@ -1196,10 +1196,50 @@ bool MainWindow::check_compact_host() {
                 if (!pump_animation()) return false;
             }
         };
+        const auto toggle_guard = [&](bool expand) {
+            const auto& scene = settings->scene_;
+            const auto* anchor = scene.find("settings.automatic");
+            if (!anchor) return false;
+            const float top = scene.visible_rect(*anchor).top;
+            const auto* button = scene.find("settings.guard.disclosure");
+            if (!button) return false;
+            const float button_top = scene.visible_rect(*button).top;
+            const float height = settings->height_dip();
+            float previous = height;
+            int steps = 0;
+            const double deadline = motion_clock() + 2.;
+            if (!invoke(*settings, "settings.guard.disclosure") || settings->ui_.settings_guard_expanded != expand ||
+                (scene.find("status.campusVerification") != nullptr) != expand) return false;
+            // 第一帧就检查。等窗口长高后，滚动位置会被重新限制，掩盖展开时的跳动。
+            for (;;) {
+                const auto* row = scene.find("settings.automatic");
+                const auto* disclosure = scene.find("settings.guard.disclosure");
+                const float current = settings->height_dip();
+                if (!disclosure || std::abs(scene.visible_rect(*disclosure).top + disclosure->look.dy - button_top) > .5f ||
+                    (expand ? current < previous : current > previous)) return false;
+                if (current != previous) ++steps;
+                previous = current;
+                if (!row || settings->control_motion_.turning() || settings->compact_window_.revealing_tool() ||
+                    std::abs(scene.visible_rect(*row).top + row->look.dy - top) > .5f ||
+                    std::abs(row->look.dx) > .5f || row->look.alpha < .99f) return false;
+                if (!settings->compact_window_.animating()) {
+                    std::printf("guard expand=%d height=%.1f->%.1f steps=%d scroll=%.1f\n", int(expand),
+                                height, current, steps, scene.layers.front().scroll);
+                    return true;
+                }
+                if (motion_clock() > deadline || !pump_animation()) return false;
+            }
+        };
+        bool guard_checked = false;
         for (int tab : {0, 2, 1, 2, 0, 1}) {
             if (!expect(settle(tab, false), "liveSettingsTransition")) return false;
             if (tab == 0 && !settings->scene_.find("account.password") &&
                 !expect(fits(), "savedAccountFitsWithoutScrollbar")) return false;
+            if (tab == 0 && !guard_checked) {
+                if (!expect(toggle_guard(true), "guardOpensInPlace") ||
+                    !expect(toggle_guard(false), "guardClosesInPlace")) return false;
+                guard_checked = true;
+            }
             if (glass) {
                 RECT frame{};
                 GetWindowRect(settings->hwnd_, &frame);
