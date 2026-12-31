@@ -1,5 +1,38 @@
 #if os(macOS)
 import AppKit
+import CoreServices
+
+// Finder replacement and in-app exchange both start a new copy at the old path.
+enum InstalledAppIcon {
+    private static let registrationKey = "registeredAppIcon"
+
+    @MainActor static func refresh(defaults: UserDefaults?, bundle: Bundle = .main) {
+        guard let defaults, let name = bundle.object(forInfoDictionaryKey: "CFBundleIconName") as? String,
+              let icon = bundle.image(forResource: NSImage.Name(name)), icon.isValid else { return }
+        NSApp.applicationIconImage = icon
+
+        let app = bundle.bundleURL.standardizedFileURL
+        let userApps = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
+        guard ["/Applications", userApps.path].contains(app.deletingLastPathComponent().path),
+              app.resolvingSymlinksInPath().path == app.path else { return }
+        let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        Task.detached(priority: .utility) {
+            registerIfNeeded(app, icon: name, build: build, defaults: defaults)
+        }
+    }
+
+    static func registerIfNeeded(_ app: URL, icon: String, build: String, defaults: UserDefaults,
+                                 register: (URL) -> Bool = { LSRegisterURL($0 as CFURL, true) == noErr }) {
+        func identity() -> String? {
+            var file = stat()
+            guard lstat(app.path, &file) == 0, file.st_mode & S_IFMT == S_IFDIR else { return nil }
+            return "\(icon):\(build):\(file.st_dev):\(file.st_ino)"
+        }
+        guard let key = identity(), defaults.string(forKey: registrationKey) != key,
+              register(app), identity() == key else { return }
+        defaults.set(key, forKey: registrationKey)
+    }
+}
 
 /// Window ownership is separate from visibility: minimizing or hiding an app does not close it.
 struct DockWindowState: Equatable {

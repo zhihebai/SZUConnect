@@ -182,7 +182,7 @@ def write_icns(path, by_size):
 def write_macos_icons():
     master = (ICON / "app-icon.svg").read_text("utf-8")
     small = (ICON / "app-icon-small.svg").read_text("utf-8")
-    appicon = MAC_ASSETS / "AppIcon.appiconset"
+    appicon = MAC_ASSETS / "MacIconV2.appiconset"
     display = MAC_ASSETS / "AppIconDisplay.imageset"
     paths = {appicon / f"mac-{size}@{scale}x.png": size * scale
              for size in (16, 32, 128, 256, 512) for scale in (1, 2)}

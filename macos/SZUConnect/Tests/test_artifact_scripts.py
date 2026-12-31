@@ -42,7 +42,7 @@ class ArtifactTests(unittest.TestCase):
         self.bad_signature = False
         self.modes = {}
 
-    def fixture(self, signed=False, certificate=False, info_override=None, missing_license=False, override_kind='mac'):
+    def fixture(self, signed=False, certificate=False, info_override=None, missing_license=False, override_kind='mac', icon=b'icns-fixture'):
         for kind in ('mac', 'signed-ios' if signed else 'ios', 'sim'):
             name, app, platform, _ = v.ARTIFACTS[kind]
             contract = self.source['mac' if kind == 'mac' else 'ios']
@@ -51,7 +51,8 @@ class ArtifactTests(unittest.TestCase):
                     'DTPlatformName': platform,
                     'LSMinimumSystemVersion' if kind == 'mac' else 'MinimumOSVersion': contract['minimumOS']}
             if kind == 'mac':
-                info.update(NSLocationUsageDescription='用于读取所选校园 Wi-Fi 名称。',
+                info.update(CFBundleIconName=contract['appIcon'], CFBundleIconFile=contract['appIcon'],
+                            NSLocationUsageDescription='用于读取所选校园 Wi-Fi 名称。',
                             NSLocationWhenInUseUsageDescription='用于读取所选校园 Wi-Fi 名称。')
             if info_override and kind == override_kind:
                 for field, value in info_override.items():
@@ -63,6 +64,8 @@ class ArtifactTests(unittest.TestCase):
             with zipfile.ZipFile(self.directory / name, 'w') as z:
                 z.writestr(content + '/Info.plist', plistlib.dumps(info))
                 z.writestr(content + ('/MacOS/SZUConnect' if kind == 'mac' else '/SZUConnect'), b'fixture')
+                if kind == 'mac' and icon is not None:
+                    z.writestr(content + '/Resources/' + contract['appIcon'] + '.icns', icon)
                 if not missing_license:
                     for license_name, source_name in v.LICENSE_SOURCES.items():
                         if kind != 'mac' and license_name == 'curl-COPYING.txt':
@@ -110,6 +113,18 @@ class ArtifactTests(unittest.TestCase):
         self.fixture()
         results = self.verify()
         self.assertEqual([r['signatureVerified'] for r in results], [True, False, False])
+
+    def test_stale_or_missing_app_icon_is_rejected(self):
+        for field in ('CFBundleIconFile', 'CFBundleIconName'):
+            self.manifest['artifacts'].clear()
+            self.fixture(info_override={field: 'AppIcon'})
+            with self.assertRaisesRegex(ValueError, 'app icon does not match'):
+                self.verify()
+        for data in (None, b'not-an-icon'):
+            self.manifest['artifacts'].clear()
+            self.fixture(icon=data)
+            with self.assertRaisesRegex(ValueError, 'compiled application icon'):
+                self.verify()
 
     def test_wrong_target_version_is_rejected(self):
         for kind in ('mac', 'ios', 'sim'):

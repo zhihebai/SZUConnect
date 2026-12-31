@@ -68,7 +68,12 @@ def create_installation_image(stage, image, temp, version):
     background = stage / '.background' / layout.BACKGROUND_NAME
     background.parent.mkdir()
     run(str(artwork), 'draw', '-', str(background))
-    icon_source = stage / '深大随连.app/Contents/Resources/AppIcon.icns'
+    app = stage / '深大随连.app'
+    info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
+    name = info.get('CFBundleIconFile', '')
+    if not isinstance(name, str) or not name or Path(name).name != name:
+        raise ValueError('Invalid application icon name')
+    icon_source = app / 'Contents/Resources' / (name if name.endswith('.icns') else name + '.icns')
     if not icon_source.is_file() or icon_source.is_symlink():
         raise ValueError('The app icon is unavailable')
     (stage / VOLUME_ICON_NAME).write_bytes(icon_source.read_bytes())
