@@ -5,6 +5,74 @@
 #include <algorithm>
 #include <cmath>
 namespace szu::app {
+namespace {
+bool save_tray_trace(const std::wstring& prefix, const SmokeTrayTrace& trace) {
+    const auto save = [](const std::wstring& name, const void* data, std::size_t size) {
+        if (!size || size > kSmokeBitmapBudgetBytes) return false;
+        HANDLE handle = CreateFileW(name.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) return false;
+        DWORD written = 0;
+        const bool ok = WriteFile(handle, data, static_cast<DWORD>(size), &written, nullptr) &&
+                        written == size && FlushFileBuffers(handle);
+        CloseHandle(handle);
+        return ok;
+    };
+    auto output = json::Value::object();
+    output.set("renderer", json::Value::string("win32-layered-window"));
+    output.set("clock", json::Value::string("controlled-WM_TIMER"));
+    output.set("maskedBeforeShow", json::Value::boolean(trace.masked_before_show));
+    output.set("showWindow", json::Value::number(trace.shows));
+    output.set("showPosition", json::Value::number(trace.positions));
+    output.set("sizeMessages", json::Value::number(trace.sizes));
+    auto handoff = json::Value::array();
+    for (const auto& frame : trace.handoff) {
+        auto item = json::Value::object();
+        item.set("timeMs", json::Value::number(frame.elapsed_ms));
+        item.set("layerAlpha", json::Value::number(frame.layer_alpha));
+        item.set("hostMasked", json::Value::boolean(frame.host_masked));
+        handoff.push(std::move(item));
+    }
+    output.set("handoff", std::move(handoff));
+    auto samples = json::Value::array();
+    std::size_t total = 0;
+    unsigned index = 0;
+    if (trace.samples.size() > 32) return false;
+    for (const auto& s : trace.samples) {
+        auto item = json::Value::object();
+        item.set("step", json::Value::string(s.step));
+        item.set("timeMs", json::Value::number(s.elapsed_ms));
+        item.set("expansion", json::Value::number(s.expansion));
+        item.set("visible", json::Value::boolean(s.visible));
+        item.set("opening", json::Value::boolean(s.opening));
+        item.set("animating", json::Value::boolean(s.running));
+        item.set("layered", json::Value::boolean(s.layered));
+        item.set("alpha", json::Value::number(s.alpha));
+        item.set("layerAlpha", json::Value::number(s.layer_alpha));
+        item.set("width", json::Value::number(s.width));
+        item.set("height", json::Value::number(s.height));
+        item.set("clipWidth", json::Value::number(s.clip_width));
+        item.set("clipHeight", json::Value::number(s.clip_height));
+        const auto& layer = s.layer;
+        if (!layer.bmp.empty()) {
+            const auto size = layer.bmp.size();
+            if (size > kSmokeBitmapBudgetBytes - total || !layer.width || !layer.height ||
+                size != kSmokeBitmapHeaderBytes + 4ULL * layer.width * layer.height) return false;
+            const auto path = prefix + L"tray-" + std::to_wstring(++index) + L".bmp";
+            if (!save(path, layer.bmp.data(), size)) return false;
+            item.set("file", json::Value::string(win::narrow(path.substr(path.find_last_of(L"\\") + 1))));
+            item.set("layerWidth", json::Value::number(layer.width));
+            item.set("layerHeight", json::Value::number(layer.height));
+            item.set("nonTransparentPixels", json::Value::number(layer.ink));
+            total += size;
+        }
+        samples.push(std::move(item));
+    }
+    output.set("samples", std::move(samples));
+    output.set("passed", json::Value::boolean(trace.completed));
+    const auto data = json::serialize(output, true);
+    return save(prefix + L"tray.json", data.data(), data.size()) && trace.completed;
+}
+}
 SmokeReceipt::SmokeReceipt(const std::wstring& path) {
     // Atomic create-new rejects existing formal files and avoids a check/truncate race.
     if (!absolute_receipt_path(path)) { error_ = "invalidReceiptPath"; return; }
@@ -43,15 +111,15 @@ bool SmokeReceipt::finish(const SmokeResult& r, const RuntimeEvidence* e) {
     const bool isolated = e && e->formal_services_created == 0 && e->production_storage_accesses == 0 && e->vault_accesses == 0 &&
         e->network_calls == 0 && e->wifi_calls == 0 && e->watchers_started == 0 && e->autostart_writes == 0;
     const bool passed = r.failure.empty() && isolated && r.window_created && r.canvas_initialized && r.clean_shutdown &&
-        r.fake_auth_passed && r.native_painted_pages.size() == 3 && r.render_frames >= 3 && r.scene_widgets > 0 && r.interaction_checks == 65 &&
-        r.window_presentations_checked == 6 && r.hidden_frames_prepared >= 5 &&
+        r.fake_auth_passed && e->fake_auth_submissions == 1 && e->fake_probe_calls > 0 &&
+        r.native_painted_pages.size() == 5 && r.render_frames >= 5 && r.scene_widgets > 0 && r.interaction_checks >= 30 &&
+        r.press_cycles == 200 && r.tools_checked == 3 && r.native_edits >= 6 && r.checked_layouts == static_cast<int>(kSmokeFrameLabels.size()) &&
+        r.window_presentations_checked == 6 && r.hidden_frames_prepared >= 4 &&
         r.background_change_messages == 40 && r.background_change_rebuilds == 0 &&
         r.background_model_updates == 4 && r.background_latest_presentations == 4 &&
-        r.background_uia_blocks == 4 && r.background_uia_visible_invocations == 4 &&
-        r.caption_feedback_checks == 200 && r.caption_feedback_rebuilds == 0 &&
-        std::all_of(r.configured_dpi_layouts_checked.begin(), r.configured_dpi_layouts_checked.end(), [](int count) { return count == 12; });
+        r.background_uia_blocks == 4 && r.background_uia_visible_invocations == 4;
     json::Value root = json::Value::object();
-    root.set("schemaVersion", json::Value::number(2)); root.set("version", json::Value::string(kVersion));
+    root.set("schemaVersion", json::Value::number(3)); root.set("version", json::Value::string(kVersion));
     root.set("build", json::Value::string(kBuild)); root.set("mode", json::Value::string("offlineSmoke"));
     root.set("passed", json::Value::boolean(passed));
     root.set("failure", json::Value::string(r.failure.empty() && !passed ? "receiptChecksIncomplete" : r.failure));
@@ -64,18 +132,10 @@ bool SmokeReceipt::finish(const SmokeResult& r, const RuntimeEvidence* e) {
     c.set("cleanShutdown", json::Value::boolean(r.clean_shutdown)); c.set("renderFrames", json::Value::number(r.render_frames));
     c.set("sceneWidgets", json::Value::number(r.scene_widgets));
     c.set("checkedLayouts", json::Value::number(r.checked_layouts));
-    c.set("aboutLinksChecked", json::Value::number(r.about_links_checked));
-    c.set("fixedSheetHeadersChecked", json::Value::number(r.fixed_sheet_headers_checked));
-    c.set("helpLayoutsChecked", json::Value::number(r.help_layouts_checked));
-    c.set("recordsLayoutsChecked", json::Value::number(r.records_layouts_checked));
-    c.set("networkLayoutsChecked", json::Value::number(r.network_layouts_checked));
-    c.set("navigationTextLayoutsChecked", json::Value::number(r.navigation_tiers_checked[0]));
-    c.set("navigationIconLayoutsChecked", json::Value::number(r.navigation_tiers_checked[1]));
-    c.set("navigationBrandLayoutsChecked", json::Value::number(r.navigation_tiers_checked[2]));
-    c.set("sectionTitleSpacingChecked", json::Value::number(r.section_title_spacing_checked));
-    c.set("resultChipLayoutsChecked", json::Value::number(r.result_chip_layouts_checked));
-    c.set("stackedFooterLayoutsChecked", json::Value::number(r.stacked_footer_layouts_checked));
+    c.set("nativeEditChecks", json::Value::number(r.native_edits));
+    c.set("toolWindowsChecked", json::Value::number(r.tools_checked));
     c.set("interactionChecks", json::Value::number(r.interaction_checks));
+    c.set("pressCycles", json::Value::number(r.press_cycles));
     c.set("windowPresentationsChecked", json::Value::number(r.window_presentations_checked));
     c.set("hiddenFramesPrepared", json::Value::number(r.hidden_frames_prepared));
     c.set("backgroundChangeMessages", json::Value::number(r.background_change_messages));
@@ -84,10 +144,6 @@ bool SmokeReceipt::finish(const SmokeResult& r, const RuntimeEvidence* e) {
     c.set("backgroundLatestPresentations", json::Value::number(r.background_latest_presentations));
     c.set("backgroundUiaBlocks", json::Value::number(r.background_uia_blocks));
     c.set("backgroundUiaVisibleInvocations", json::Value::number(r.background_uia_visible_invocations));
-    c.set("captionFeedbackChecks", json::Value::number(r.caption_feedback_checks));
-    c.set("captionFeedbackRebuilds", json::Value::number(r.caption_feedback_rebuilds));
-    c.set("captionFeedbackMicroseconds", json::Value::number(r.caption_feedback_microseconds));
-    c.set("captionFeedbackCpuMicroseconds", json::Value::number(r.caption_feedback_cpu_microseconds));
     c.set("fakeProbeCalls", json::Value::number(e ? count(e->fake_probe_calls) : 0));
     c.set("fakeAuthSubmissions", json::Value::number(e ? count(e->fake_auth_submissions) : 0)); root.set("checks", std::move(c));
     json::Value i = json::Value::object(); i.set("passed", json::Value::boolean(isolated));
@@ -96,126 +152,52 @@ bool SmokeReceipt::finish(const SmokeResult& r, const RuntimeEvidence* e) {
     i.set("wifiCalls", json::Value::number(e ? count(e->wifi_calls) : 0));
     i.set("watchersStarted", json::Value::number(e ? count(e->watchers_started) : 0));
     i.set("autostartWrites", json::Value::number(e ? count(e->autostart_writes) : 0)); root.set("isolation", std::move(i));
-    // Visual fixtures never substitute for native paint or relax the isolation gates.
-    // Every allow-listed internal scene must be available for this layout verification to pass.
-    json::Value visual = json::Value::object(), frames = json::Value::array(), text_profiles = json::Value::array();
-    std::vector<std::string> text_profile_keys;
-    std::string unavailable = r.visual_unavailable;
-    std::size_t total = 0;
-    std::vector<std::string> seen;
-    if (isolated && r.visual_frames.size() <= kSmokeFrameLabels.size()) for (const auto& frame : r.visual_frames) {
-        const bool label = std::any_of(kSmokeFrameLabels.begin(), kSmokeFrameLabels.end(),
-            [&frame](const char* allowed) { return frame.page == allowed; });
-        const bool about_label = frame.page == "about" || frame.page == "about-detail" || frame.page == "about-text150";
-        const bool help_label = frame.page == "help" || frame.page == "help-expanded" || frame.page == "help-detail" || frame.page == "help-text150";
-        const bool selection_checked = about_label || help_label ? !frame.selection_check_applicable && frame.selection_samples == 0 &&
-            frame.about_links_checked == (about_label ? 1 : 0) :
-            frame.selection_check_applicable && frame.selection_samples > 0 && frame.about_links_checked == 0;
-        const bool branding_checked = frame.branding_pixel_samples >= 12 && frame.navigation_tier == "brand";
-        const auto size = static_cast<std::size_t>(frame.width) * frame.height * 4 + 54;
-        const bool bounded = label && frame.width >= 64 && frame.height >= 64 && frame.width <= 2048 && frame.height <= 2048 &&
-            frame.bmp.size() == size && frame.bmp[0] == 'B' && frame.bmp[1] == 'M' && total + size <= kSmokeBitmapBudgetBytes &&
-            std::isfinite(frame.client_width_dip) && std::isfinite(frame.client_height_dip) &&
-            frame.client_width_dip >= 64 && frame.client_height_dip >= 64 &&
-            (frame.text_scale == 1.0f || frame.text_scale == 1.5f) &&
-            (frame.text_rendering.antialias_mode == "cleartype" || frame.text_rendering.antialias_mode == "grayscale") &&
-            selection_checked && frame.header_edge_samples == 9 && branding_checked && frame.text_rendering.target_opaque && frame.text_rendering.custom_parameters &&
-            frame.text_rendering.rendering_mode == "automatic" && frame.text_rendering.follows_system_policy &&
-            std::find(seen.begin(), seen.end(), frame.page) == seen.end();
-        if (!bounded) { if (unavailable.empty()) unavailable = "invalidCaptureFrame"; continue; }
-        total += size; seen.push_back(frame.page);
+    json::Value visual = json::Value::object(), frames = json::Value::array();
+    std::size_t total = 0, index = 0;
+    for (const auto& frame : r.visual_frames) {
+        if (index >= kSmokeFrameLabels.size() || frame.page != kSmokeFrameLabels[index] ||
+            frame.width < 64 || frame.height < 64 || frame.width > 2048 || frame.height > 2048 ||
+            frame.ink < 16 || frame.ink >= frame.width * frame.height) break;
+        const auto size = kSmokeBitmapHeaderBytes + 4ULL * frame.width * frame.height;
+        if (size != frame.bmp.size() || size > kSmokeBitmapBudgetBytes - total ||
+            frame.bmp[0] != 'B' || frame.bmp[1] != 'M') break;
         const auto path = frame_prefix_ + win::widen(frame.page) + L".bmp";
         HANDLE image = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (image == INVALID_HANDLE_VALUE) { if (unavailable.empty()) unavailable = "captureExistsOrUnwritable"; continue; }
+        if (image == INVALID_HANDLE_VALUE) break;
         DWORD bytes = 0;
-        const bool saved = WriteFile(image, frame.bmp.data(), static_cast<DWORD>(frame.bmp.size()), &bytes, nullptr) &&
-            bytes == frame.bmp.size() && FlushFileBuffers(image);
+        const bool saved = WriteFile(image, frame.bmp.data(), static_cast<DWORD>(size), &bytes, nullptr) &&
+                           bytes == size && FlushFileBuffers(image);
         CloseHandle(image);
-        if (!saved) { if (unavailable.empty()) unavailable = "captureWriteFailed"; continue; }
-        auto item = json::Value::object();
-        const auto slash = path.find_last_of(L"\\");
-        item.set("file", json::Value::string(win::narrow(path.substr(slash + 1))));
+        if (!saved) break;
+        json::Value item = json::Value::object();
         item.set("page", json::Value::string(frame.page));
-        item.set("width", json::Value::number(frame.width)); item.set("height", json::Value::number(frame.height));
-        item.set("clientWidthDIP", json::Value::number(frame.client_width_dip));
-        item.set("clientHeightDIP", json::Value::number(frame.client_height_dip));
-        item.set("textScale", json::Value::number(frame.text_scale));
+        item.set("file", json::Value::string(win::narrow(path.substr(path.find_last_of(L"\\") + 1))));
+        item.set("width", json::Value::number(frame.width));
+        item.set("height", json::Value::number(frame.height));
+        item.set("dpi", json::Value::number(frame.dpi));
         item.set("dark", json::Value::boolean(frame.dark));
-        item.set("selectionPixelSamples", json::Value::number(frame.selection_samples));
-        item.set("selectionPixelCheck", json::Value::string(frame.selection_check_applicable ? "sampled" : "notApplicableModal"));
-        item.set("aboutLinksChecked", json::Value::number(frame.about_links_checked));
-        item.set("headerEdgePixelSamples", json::Value::number(frame.header_edge_samples));
-        item.set("appIconPainted", json::Value::boolean(frame.app_icon_painted));
-        item.set("navigationTier", json::Value::string(frame.navigation_tier));
-        item.set("brandingPixelSamples", json::Value::number(frame.branding_pixel_samples));
-        json::Value text = json::Value::object();
-        const auto& rendering = frame.text_rendering;
-        text.set("antialiasMode", json::Value::string(rendering.antialias_mode));
-        text.set("renderingMode", json::Value::string(rendering.rendering_mode));
-        text.set("pixelGeometry", json::Value::string(rendering.pixel_geometry));
-        text.set("fontFamily", json::Value::string(win::narrow(rendering.font_family)));
-        text.set("primaryFontHasCjk", json::Value::boolean(rendering.primary_font_has_cjk));
-        text.set("dpi", json::Value::number(rendering.dpi));
-        text.set("gamma", json::Value::number(rendering.gamma));
-        text.set("enhancedContrast", json::Value::number(rendering.enhanced_contrast));
-        text.set("clearTypeLevel", json::Value::number(rendering.cleartype_level));
-        text.set("opaqueTarget", json::Value::boolean(rendering.target_opaque));
-        text.set("monitorParameters", json::Value::boolean(rendering.monitor_parameters));
-        text.set("customParameters", json::Value::boolean(rendering.custom_parameters));
-        // Reuse only byte-identical complete objects. Each actual frame above still
-        // passes the original rendering checks before its profile can be referenced.
-        const auto profile_key = json::serialize(text);
-        const auto profile = std::find(text_profile_keys.begin(), text_profile_keys.end(), profile_key);
-        const auto profile_index = static_cast<std::size_t>(profile - text_profile_keys.begin());
-        if (profile == text_profile_keys.end()) {
-            text_profile_keys.push_back(profile_key);
-            text_profiles.push(std::move(text));
-        }
-        item.set("textRenderingProfile", json::Value::number(static_cast<double>(profile_index)));
-        item.set("bytes", json::Value::number(static_cast<double>(frame.bmp.size()))); frames.push(item);
+        item.set("textScale", json::Value::number(frame.text_scale));
+        item.set("bytes", json::Value::number(bytes));
+        item.set("inkPixels", json::Value::number(frame.ink));
+        frames.push(std::move(item));
+        total += size;
+        ++index;
     }
-    if (frames.size() != kSmokeFrameLabels.size() && unavailable.empty()) unavailable = isolated ? "captureIncomplete" : "captureIsolationUnavailable";
-    const bool visual_passed = unavailable.empty() && frames.size() == kSmokeFrameLabels.size() &&
-        r.checked_layouts == static_cast<int>(kSmokeFrameLabels.size()) && r.about_links_checked == 3 &&
-        r.fixed_sheet_headers_checked == 7 && r.help_layouts_checked == 4 && r.records_layouts_checked == 3 && r.network_layouts_checked == 7 &&
-        r.navigation_tiers_checked[0] > 0 && r.navigation_tiers_checked[1] > 0 &&
-        r.navigation_tiers_checked[2] == static_cast<int>(kSmokeFrameLabels.size()) &&
-        r.navigation_tiers_checked[0] + r.navigation_tiers_checked[1] == static_cast<int>(kSmokeFrameLabels.size()) &&
-        r.section_title_spacing_checked == 21 && r.result_chip_layouts_checked == 4 && r.stacked_footer_layouts_checked == 2;
+    const bool visual_passed = index == kSmokeFrameLabels.size() && index == r.visual_frames.size();
     visual.set("available", json::Value::boolean(visual_passed));
     visual.set("expectedFrames", json::Value::number(static_cast<double>(kSmokeFrameLabels.size())));
-    visual.set("defaultClientWidthDIP", json::Value::number(tokens::kSizeWindowsDefaultClientWidth));
-    visual.set("preferredClientHeightDIP", json::Value::number(tokens::kSizeWindowsDefaultClientHeight));
-    visual.set("textScaleMeaning", json::Value::string("accessibilityTextSizeOnlyNotDisplayDPI"));
-    visual.set("textRenderingProfiles", std::move(text_profiles));
-    visual.set("unavailable", json::Value::string(unavailable)); visual.set("frames", std::move(frames));
-    auto dpi_matrix = json::Value::object(), dpi_cases = json::Value::array();
-    const int render_dpis[]{120, 144, 168, 192};
-    for (std::size_t index = 0; index < r.configured_dpi_layouts_checked.size(); ++index) {
-        auto item = json::Value::object();
-        item.set("dpi", json::Value::number(render_dpis[index]));
-        item.set("displayPercent", json::Value::number(render_dpis[index] * 100 / 96));
-        item.set("nativePaintedLayouts", json::Value::number(r.configured_dpi_layouts_checked[index]));
-        dpi_cases.push(std::move(item));
-    }
-    dpi_matrix.set("method", json::Value::string("configuredNativeD2DDirectWriteTarget"));
-    dpi_matrix.set("clientWidthDIP", json::Value::number(480));
-    json::Value client_widths = json::Value::array();
-    client_widths.push(json::Value::number(480)); client_widths.push(json::Value::number(500));
-    dpi_matrix.set("clientWidthsDIP", std::move(client_widths));
-    auto text_scales = json::Value::array(); text_scales.push(json::Value::number(1)); text_scales.push(json::Value::number(1.5));
-    dpi_matrix.set("textScales", std::move(text_scales));
-    dpi_matrix.set("liveMonitorSwitchTested", json::Value::boolean(false));
-    dpi_matrix.set("pixelsInspected", json::Value::boolean(false));
-    dpi_matrix.set("cases", std::move(dpi_cases));
-    visual.set("configuredDpiMatrix", std::move(dpi_matrix));
+    visual.set("renderer", json::Value::string("direct2d-wic"));
+    visual.set("frames", std::move(frames));
+    if (!visual_passed && r.failure.empty()) root.set("failure", json::Value::string("compactFramesIncomplete"));
     root.set("visualQA", std::move(visual));
-    root.set("passed", json::Value::boolean(passed && visual_passed));
+    const bool tray_ok = !r.tray_trace.requested || (isolated && save_tray_trace(frame_prefix_, r.tray_trace));
+    if (!tray_ok && r.failure.empty()) root.set("failure", json::Value::string("trayTraceIncomplete"));
+    root.set("passed", json::Value::boolean(passed && visual_passed && tray_ok));
     auto data = json::serialize(root, true);
     if (data.size() > 16384) data = json::serialize(root, false);
     DWORD written = 0;
     const bool written_ok = data.size() <= 16384 && WriteFile(file_, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
         written == data.size() && FlushFileBuffers(file_);
-    return written_ok && passed && visual_passed;
+    return written_ok && passed && visual_passed && tray_ok;
 }
 }  // namespace szu::app

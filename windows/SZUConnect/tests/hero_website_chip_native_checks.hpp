@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -145,7 +146,42 @@ void verify_real_hero_website_check_lifecycle(HWND window, Canvas& canvas, Runti
     }
     check(finished, "one real complete round replaces only placeholder contents and actions while retaining website identities, widths and row slots");
     const auto completed_time = app.last_checked();
+    const auto* first_site = host.scene.find("website.result." + preferences.targets.front().id);
+    const auto open_site = first_site ? first_site->action : std::function<void()>{};
+    if (open_site) open_site();
+    build();
+    check(ui.website_details && host.scene.find("website.details.target") && !host.scene.find("website.details.expired"),
+        "a completed website opens an active detail sheet");
+    if (ui.website_details && completed_time) {
+        const auto captured = *ui.website_details;
+        const auto current = app.snapshot();
+        const auto at = *completed_time;
+        check(captured.resolve(app, current, at + kReportFreshSeconds - 1) &&
+            !captured.resolve(app, current, at + kReportFreshSeconds) && !captured.resolve(app, current, at - 1),
+            "website details use the same expiry and clock rollback boundaries as the panel");
+        auto changed = current;
+        ++changed.epoch;
+        check(!captured.resolve(app, changed), "a new attachment cannot inherit a website detail");
+        changed = current;
+        ++changed.report_revision;
+        check(!captured.resolve(app, changed), "a new result at the same time cannot replace an open website detail");
+        changed = current;
+        changed.generation = current.generation.value_or(0) + 1;
+        check(!captured.resolve(app, changed), "a different saved account invalidates an open website detail");
+        auto mismatch = captured;
+        mismatch.follow_system_proxy = !captured.follow_system_proxy;
+        check(!mismatch.resolve(app, current), "a website detail cannot change its route strategy");
+        mismatch = captured;
+        mismatch.target_id = preferences.targets.back().id;
+        check(!mismatch.resolve(app, current), "an unselected target has no current detail");
+    }
     app.on_network_signal(); app.on_timer(kTimerNetwork); app.on_changed();
+    build();
+    check(!ui.website_details && !host.scene.find("website.details.target") && host.scene.find("website.details.expired") &&
+        host.scene.find("sheet.close"), "a path invalidation removes the website details but keeps the close button");
+    context.close();
+    if (open_site) open_site();
+    check(!ui.website_details && ui.overlays.empty(), "a retained website action cannot reopen an invalidated result");
     wifiruntime::wait_for([&] { app.on_changed(); app.set_probe(ProbeMode::quick); return app.settings().probe == ProbeMode::quick; });
     build();
     check(app.internet_report() && app.internet_report()->base.mode == ProbeMode::complete && app.internet_report()->websites_deferred &&
@@ -466,9 +502,12 @@ void verify_hero_website_chip_matrix(HWND window, Canvas& canvas, RuntimeMode mo
                     const bool focused = node && SUCCEEDED(node->SetFocus()) && host.focused == id;
                     const bool invoked = invoke && SUCCEEDED(invoke->Invoke()); access.disconnect();
                     check(focused && invoked && ui.overlays == std::vector<std::string>{"websiteResult"} &&
-                        ui.website_details && ui.website_details->check.target.id == target.id && ui.website_details->check.target.url == target.url,
+                        ui.website_details && ui.website_details->target_id == target.id,
                         "native UIA focuses and invokes each captured website result, including the clipped long host, without changing its identity");
                     build();
+                    const auto* details = host.scene.find("website.details.target");
+                    check(details && details->text == win::widen(target.url),
+                        "the selected website resolves from the current report without retaining its text in UI state");
                     check(host.scene.find("sheet.close") && invoke_r11_action(host, L"sheet.close"),
                         "the actual result details expose a reachable native close action");
                     build();

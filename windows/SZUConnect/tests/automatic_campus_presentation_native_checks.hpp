@@ -183,7 +183,7 @@ void verify_automatic_campus_presentation(HWND window, Canvas& canvas, float wid
         host.scene.clamp_scroll(1);
         scrolled_license |= host.scene.layers[1].scroll > 0;
         if (id == "autoszuweb") {
-            check(host.scene.find("about.license.autoszuweb")->text == L"AutoSZUWeb · MIT" &&
+            check(host.scene.find("about.license.autoszuweb")->text == L"AutoSZUWeb (MIT)" &&
                 document.text.find("Copyright (c) 2026 ATMLuck") != std::string::npos &&
                 document.text.find("Permission is hereby granted") != std::string::npos &&
                 document.text.find("THE SOFTWARE IS PROVIDED \"AS IS\"") != std::string::npos,

@@ -11,7 +11,10 @@ using namespace szu;
 using namespace szu::app;
 #include "wifi_runtime_tests.hpp"
 #include "manual_priority_runtime_tests.hpp"
+#include "manual_check_runtime_tests.hpp"
 #include "manual_network_refresh_runtime_tests.hpp"
+#include "account_area_runtime_tests.hpp"
+#include "shutdown_runtime_tests.hpp"
 #include "first_use_tun_runtime_tests.hpp"
 #include "settings_runtime_tests.hpp"
 #include "settings_preservation_runtime_tests.hpp"
@@ -23,6 +26,7 @@ using namespace szu::app;
 #include "automatic_campus_verification_runtime_tests.hpp"
 #include "r11_presentation_runtime_tests.hpp"
 #include "design_parity_runtime_tests.hpp"
+#include "compact_status_runtime_tests.hpp"
 #include "physical_diagnostics_runtime_tests.hpp"
 #include "campus_diagnostics_runtime_tests.hpp"
 #include "diagnostic_context_runtime_tests.hpp"
@@ -35,6 +39,7 @@ using namespace szu::app;
 #include "proxy_assistant_suggestion_runtime_tests.hpp"
 #include "network_recovery_schedule_runtime_tests.hpp"
 #include "auto_timer_recovery_runtime_tests.hpp"
+#include "manual_recheck_runtime_tests.hpp"
 #include "crash_export_runtime_tests.hpp"
 
 namespace {
@@ -192,9 +197,12 @@ int main() {
     auto check = [&](bool pass, const char* what) { ++checks; if (!pass) { ++failures; std::printf("FAIL: %s\n", what); } };
     run_wifi_runtime_tests(check);
     run_manual_priority_runtime_tests(check);
+    run_manual_check_runtime_tests(check);
     run_manual_network_refresh_runtime_tests(check);
+    run_shutdown_runtime_tests(check);
     run_first_use_tun_runtime_tests(check);
     run_settings_runtime_tests(check);
+    accountarea::run(check);
     run_settings_preservation_runtime_tests(check);
     run_verification_wait_runtime_tests(check);
     run_environment_runtime_tests(check);
@@ -204,6 +212,7 @@ int main() {
     run_automatic_campus_verification_runtime_tests(check);
     run_r11_presentation_runtime_tests(check);
     run_design_parity_runtime_tests(check);
+    run_compact_status_runtime_tests(check);
     run_physical_diagnostics_runtime_tests(check);
     run_campus_diagnostics_runtime_tests(check);
     run_diagnostic_context_runtime_tests(check);
@@ -216,6 +225,7 @@ int main() {
     run_proxy_assistant_suggestion_runtime_tests(check);
     run_network_recovery_schedule_runtime_tests(check);
     run_auto_timer_recovery_runtime_tests(check);
+    run_manual_recheck_runtime_tests(check);
     run_crash_export_runtime_tests(check);
     for (const bool with_account : {true, false}) {
         auto services = std::make_unique<RecoveryPrerequisiteFake>(with_account); auto* fake = services.get();

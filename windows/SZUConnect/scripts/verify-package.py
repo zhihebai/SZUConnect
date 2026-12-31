@@ -9,8 +9,11 @@ import struct
 import zipfile
 
 
+README_RESOURCE_ID = 401
+MAX_INSTALL_DOCUMENT_BYTES = 2 * 1024 * 1024
+MAX_LICENSE_BYTES = 1024 * 1024
 EMBEDDED_DOCUMENTS = {
-    401: "docs/PACKAGE-WINDOWS.md",
+    README_RESOURCE_ID: "docs/PACKAGE-WINDOWS.md",
     402: "LICENSE",
     403: "docs/DISTRIBUTION-NOTICES.txt",
     404: "docs/licenses/curl-COPYING.txt",
@@ -90,40 +93,106 @@ def pe_resources(data):
     return result
 
 
-def verify_version(resources, version, build):
-    numeric = tuple(int(part) for part in version.split(".")) + (int(build),)
-    if len(numeric) != 4 or any(part < 0 or part > 65535 for part in numeric):
-        raise ValueError("Invalid application version")
-    resource = resources[16, 1]
+def executable_version(resources):
+    resource = resources.get((16, 1), b"")
     signature = struct.pack("<II", 0xfeef04bd, 0x10000)
     offset = resource.find(signature)
     if offset < 0 or offset + 52 > len(resource):
         raise ValueError("Missing executable fixed version resource")
     file_ms, file_ls, product_ms, product_ls = struct.unpack_from("<IIII", resource, offset + 8)
-    expected = (numeric[0] << 16 | numeric[1], numeric[2] << 16 | numeric[3])
-    if (file_ms, file_ls) != expected or (product_ms, product_ls) != expected:
+    if (file_ms, file_ls) != (product_ms, product_ls):
+        raise ValueError("Executable file and product versions differ")
+    return f"{file_ms >> 16}.{file_ms & 0xffff}.{file_ls >> 16}", str(file_ls & 0xffff)
+
+
+def verify_version(resources, version, build):
+    if executable_version(resources) != (version, build):
         raise ValueError("Executable version differs from the tested manifest version")
+
+
+SMOKE_FRAMES = (
+    "home", "home-dark", "home-large", "details", "details-dark", "history", "history-search",
+    "split-560", "split-680", "login", "detection", "general", "login-large", "help", "help-search",
+    "about", "licenses", "proxy", "network-short", "home-125", "home-150", "home-175", "home-200", "login-max",
+)
+SMOKE_DPI = {"home-125": 120, "home-150": 144, "home-175": 168, "home-200": 192}
+
+
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate field in build evidence")
+        result[key] = value
+    return result
+
+
+def count(value, minimum, maximum=None):
+    return type(value) is int and minimum <= value <= (minimum if maximum is None else maximum)
+
+
+def verify_visual(qa):
+    if (not isinstance(qa, dict) or qa.get("available") is not True or qa.get("renderer") != "direct2d-wic"
+            or not count(qa.get("expectedFrames"), len(SMOKE_FRAMES))
+            or not isinstance(qa.get("frames"), list) or len(qa["frames"]) != len(SMOKE_FRAMES)):
+        raise ValueError("Native visual evidence is incomplete")
+    total = 0
+    for label, frame in zip(SMOKE_FRAMES, qa["frames"]):
+        scale = 2 if label == "login-max" else 1.5 if label.endswith("-large") else 1
+        if (not isinstance(frame, dict) or frame.get("page") != label
+                or frame.get("file") != f"receipt.json.ui-{label}.bmp"
+                or frame.get("dark") is not label.endswith("-dark")
+                or type(frame.get("textScale")) not in (int, float) or frame["textScale"] != scale
+                or not count(frame.get("dpi"), SMOKE_DPI.get(label, 96))
+                or not count(frame.get("width"), 64, 2048) or not count(frame.get("height"), 64, 2048)):
+            raise ValueError(f"Invalid native visual frame for {label}")
+        pixels = frame["width"] * frame["height"]
+        if not count(frame.get("bytes"), 54 + 4 * pixels) or not count(frame.get("inkPixels"), 16, pixels - 1):
+            raise ValueError(f"Invalid bitmap size or pixel count for {label}")
+        total += frame["bytes"]
+    if total > 48 * 1024 * 1024:
+        raise ValueError("Native smoke bitmap budget exceeded")
 
 
 def verify_smoke(manifest, manifest_path, executable):
     item = manifest["nativeOfflineSmoke"]
     name = item["name"]
-    if not isinstance(name, str) or Path(name).name != name or "\\" in name or "/" in name:
+    if (not isinstance(name, str) or Path(name).name != name or "\\" in name or "/" in name
+            or ":" in name or name in ("", ".", "..")):
         raise ValueError("Invalid external smoke receipt filename")
     data = (manifest_path.parent / name).read_bytes()
-    if len(data) != item["size"] or digest(data) != item["sha256"] or item["executableSha256"] != digest(executable):
+    if not count(item["size"], len(data)) or digest(data) != item["sha256"] or item["executableSha256"] != digest(executable):
         raise ValueError("Smoke receipt or tested executable hash differs from the manifest")
-    receipt = json.loads(data.decode("utf-8"))
-    if (receipt.get("schemaVersion") != 2 or receipt.get("version") != manifest["version"]
+    receipt = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
+    if (not isinstance(receipt, dict) or not count(receipt.get("schemaVersion"), 3)
+            or not isinstance(receipt.get("version"), str) or not isinstance(receipt.get("build"), str)
+            or receipt["version"] != manifest["version"]
             or receipt.get("build") != manifest["build"] or receipt.get("mode") != "offlineSmoke"
             or receipt.get("passed") is not True or receipt.get("fakeAuthPassed") is not True
-            or receipt.get("failure") != "" or receipt.get("formalServicesCreated") != 0):
+            or receipt.get("failure") != "" or not count(receipt.get("formalServicesCreated"), 0)):
         raise ValueError("Native smoke receipt does not attest this application version")
     isolation = receipt.get("isolation", {})
-    if isolation.get("passed") is not True or any(isolation.get(key) != 0 for key in (
+    if not isinstance(isolation, dict) or isolation.get("passed") is not True or any(not count(isolation.get(key), 0) for key in (
             "productionStorageAccesses", "vaultAccesses", "networkCalls", "wifiCalls",
             "watchersStarted", "autostartWrites")):
         raise ValueError("Native smoke receipt does not attest formal-service isolation")
+    pages = receipt.get("nativePaintedPages")
+    if (not isinstance(pages, list) or not all(isinstance(page, str) for page in pages)
+            or sorted(pages) != ["about", "connection", "help", "records", "settings"]):
+        raise ValueError("Missing native-painted pages")
+    checks = receipt.get("checks")
+    minimum = {"renderFrames": 5, "sceneWidgets": 1, "fakeProbeCalls": 1,
+               "interactionChecks": 30, "nativeEditChecks": 6, "hiddenFramesPrepared": 4}
+    exact = {"fakeAuthSubmissions": 1, "pressCycles": 200, "toolWindowsChecked": 3, "checkedLayouts": len(SMOKE_FRAMES),
+             "windowPresentationsChecked": 6, "backgroundChangeMessages": 40, "backgroundChangeRebuilds": 0,
+             "backgroundModelUpdates": 4, "backgroundLatestPresentations": 4, "backgroundUiaBlocks": 4,
+             "backgroundUiaVisibleInvocations": 4}
+    if (not isinstance(checks, dict)
+            or any(checks.get(key) is not True for key in ("windowCreated", "canvasInitialized", "cleanShutdown"))
+            or any(not count(checks.get(key), value, 2147483647) for key, value in minimum.items())
+            or any(not count(checks.get(key), value) for key, value in exact.items())):
+        raise ValueError("Incomplete native smoke checks")
+    verify_visual(receipt.get("visualQA"))
 
 
 def verify_package(path, expected_root, manifest_path=None, expected_exe=None, source_root=None):
@@ -148,13 +217,21 @@ def verify_package(path, expected_root, manifest_path=None, expected_exe=None, s
     if expected_exe is not None and executable != Path(expected_exe).read_bytes():
         raise ValueError("ZIP executable differs from the expected standalone executable")
     resources = pe_resources(executable)
-    if any((10, resource_id) not in resources for resource_id in EMBEDDED_DOCUMENTS):
-        raise ValueError("Executable is missing complete embedded license documents")
-    manifest = None
-    if manifest_path is not None:
+    for resource_id, source in EMBEDDED_DOCUMENTS.items():
+        document = resources.get((10, resource_id))
+        if document is None:
+            raise ValueError(f"Executable is missing complete embedded documents: {source}")
+        limit = MAX_INSTALL_DOCUMENT_BYTES if resource_id == README_RESOURCE_ID else MAX_LICENSE_BYTES
+        if not 0 < len(document) <= limit:
+            raise ValueError(f"Invalid embedded document size for {source}: expected 1 to {limit} bytes")
+    if manifest_path is None:
+        version, _ = executable_version(resources)
+        if expected_root != f"SZUConnect-{version}-win-x64":
+            raise ValueError("Executable version differs from the package root")
+    else:
         manifest_path = Path(manifest_path)
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if (manifest.get("schemaVersion") != 2 or manifest.get("architecture") != "x64"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+        if (not isinstance(manifest, dict) or not count(manifest.get("schemaVersion"), 2) or manifest.get("architecture") != "x64"
                 or manifest.get("configuration") != "Release" or manifest.get("packageRoot") != expected_root
                 or expected_root != f"SZUConnect-{manifest['version']}-win-x64"):
             raise ValueError("Invalid external package manifest")

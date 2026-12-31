@@ -1,4 +1,5 @@
 #include "szu/win/system.hpp"
+#include "locked_files.hpp"
 
 #include <bcrypt.h>
 #include <shellapi.h>
@@ -8,6 +9,8 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <string_view>
 #include <vector>
 
 #include "szu/portal_wire.hpp"
@@ -108,13 +111,37 @@ bool Autostart::set(bool enable) {
 }
 
 // ---------------- single instance ----------------
-SingleInstance::SingleInstance(const wchar_t* key) {
-    mutex_ = CreateMutexW(nullptr, FALSE, key);
+SingleInstance::SingleInstance(const wchar_t* key, bool existing_only) {
+    if (existing_only) {
+        mutex_ = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, key);
+        return;
+    }
+    // Existence identifies the instance. Ownership covers only its window startup.
+    SetLastError(ERROR_SUCCESS);
+    mutex_ = CreateMutexW(nullptr, TRUE, key);
     primary_ = mutex_ != nullptr && GetLastError() != ERROR_ALREADY_EXISTS;
+    starting_ = primary_;
 }
 
 SingleInstance::~SingleInstance() {
+    if (starting_) ReleaseMutex(mutex_);
     if (mutex_) CloseHandle(mutex_);
+}
+
+bool SingleInstance::window_ready() {
+    if (!starting_ || !ReleaseMutex(mutex_)) return false;
+    starting_ = false;
+    return true;
+}
+
+bool SingleInstance::forward_activation(bool background, const std::function<bool()>& activate, DWORD timeout_ms) const {
+    if (!valid() || primary_) return false;
+    if (background) return true;
+    // Only the secondary launcher waits. The primary never waits on its UI thread.
+    const DWORD status = WaitForSingleObject(mutex_, timeout_ms);
+    if (status != WAIT_OBJECT_0 && status != WAIT_ABANDONED) return false;
+    if (!ReleaseMutex(mutex_) || status == WAIT_ABANDONED) return false;
+    return activate && activate();
 }
 
 UINT SingleInstance::activation_message() {
@@ -122,13 +149,18 @@ UINT SingleInstance::activation_message() {
     return message;
 }
 
-void SingleInstance::activate_existing(const wchar_t* window_class) {
-    HWND existing = FindWindowW(window_class, nullptr);
-    if (!existing) return;
+bool SingleInstance::activate_existing(const wchar_t* window_class) {
+    if (!window_class || !*window_class) return false;
+    const HWND existing = FindWindowW(window_class, nullptr);
     DWORD process = 0;
-    GetWindowThreadProcessId(existing, &process);
-    if (process) AllowSetForegroundWindow(process);
-    PostMessageW(existing, activation_message(), 0, 0);
+    wchar_t name[128]{};
+    const UINT message = activation_message();
+    if (!message || !existing || !GetWindowThreadProcessId(existing, &process) || !process ||
+        process == GetCurrentProcessId() || GetWindow(existing, GW_OWNER) ||
+        !GetClassNameW(existing, name, 128) || std::wstring_view(name) != window_class ||
+        FindWindowExW(nullptr, existing, window_class, nullptr)) return false;
+    AllowSetForegroundWindow(process);
+    return PostMessageW(existing, message, 0, 0) != FALSE;
 }
 
 // ---------------- storage ----------------
@@ -179,6 +211,58 @@ bool Storage::write(const wchar_t* name, const std::string& data) const {
     return ok != FALSE;
 }
 
+bool Storage::replace_recovery(const std::string& expected, const std::string& replacement) const {
+    constexpr std::size_t max_original = 8 * 1024 * 1024;
+    if (access_ != Access::writable || folder_.empty() || expected.size() > max_original ||
+        replacement.empty() || replacement.size() > 65536) return false;
+    try {
+        using namespace locked_files;
+        const auto target = local_path(folder_ + L"\\recovery.json");
+        Pins pins;
+        if (!target || !pins.pin(target->parent_path())) return false;
+        auto source = open_file(*target, true, true);
+        Identity identity;
+        const auto matches = [](HANDLE file, const std::string& bytes) {
+            std::string actual;
+            const bool same = read_all(file, actual, bytes.size()) && actual == bytes;
+            wipe(actual);
+            return same;
+        };
+        OVERLAPPED lock{};
+        if (!source || !ordinary(source.value, *target, &identity) ||
+            !LockFileEx(source.value, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0,
+                        static_cast<DWORD>(max_original + 1), 0, &lock) ||
+            !matches(source.value, expected)) return false;
+
+        static std::atomic<unsigned long long> sequence{0};
+        const auto backup_path = target->native() + L".corrupt-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+            std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(++sequence);
+        auto backup = create_like(source.value, backup_path, 0);
+        if (!backup) return false;
+        PendingRemoval discard_backup{backup.value};
+        if (!ordinary(backup.value, backup_path) || !write_all(backup.value, expected) ||
+            !matches(backup.value, expected)) return false;
+
+        const auto temp_path = backup_temporary_path(*target);
+        auto temp = create_like(source.value, temp_path, 0);
+        if (!temp) return false;
+        PendingRemoval discard_temp{temp.value};
+        if (!ordinary(temp.value, temp_path) || !write_all(temp.value, replacement) ||
+            !matches(temp.value, replacement)) return false;
+
+        // Reopen the named entry as well as retaining the original deny-write handle.
+        // A renamed or replaced source must not authorize a different file.
+        auto current = open_file(*target, false, true);
+        Identity current_identity;
+        if (!current || !ordinary(current.value, *target, &current_identity) || current_identity != identity ||
+            !matches(source.value, expected) || !rename_from_handle(temp.value, *target, true)) return false;
+        discard_temp.committed = discard_backup.committed = true;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 bool Storage::write_preserving_existing(const wchar_t* name, const std::string& data, bool preserve_existing) const {
     if (access_ != Access::writable) return false;
     if (!preserve_existing) return write(name, data);
@@ -213,8 +297,8 @@ SystemAppearance read_appearance() {
     a.taskbar_dark = read_dword(personalize, L"SystemUsesLightTheme", 0) == 0;
     HIGHCONTRASTW contrast{sizeof contrast};
     if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof contrast, &contrast, 0)) a.high_contrast = (contrast.dwFlags & HCF_HIGHCONTRASTON) != 0;
-    BOOL animation = TRUE;
-    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animation, 0)) a.reduce_motion = animation == FALSE;
+    BOOL animation = FALSE;
+    a.reduce_motion = !SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animation, 0) || !animation;
     const DWORD scale = read_dword(L"Software\\Microsoft\\Accessibility", L"TextScaleFactor", 100);
     a.text_scale = static_cast<float>(scale < 100 ? 100 : (scale > 225 ? 225 : scale)) / 100.0f;
     return a;

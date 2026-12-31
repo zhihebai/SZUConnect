@@ -24,6 +24,26 @@ inline constexpr ColorPair kColors[] = {
     {"neutralSurface", 0xEDF0F5FFu, 0x212A36FFu},
     {"onAccent", 0xFFFFFFFFu, 0x071633FFu},
     {"onSelection", 0xFFFFFFFFu, 0xFFFFFFFFu},
+    {"panelAcrylic", 0xF9F9F9ADu, 0x2B2B2BBAu},
+    {"panelBackground", 0xF9F9F9FFu, 0x2B2B2BFFu},
+    {"panelBlue", 0x0A6CFFFFu, 0x1369E4FFu},
+    {"panelDialogAcrylic", 0xFBFBFBD6u, 0x2C2C2CE0u},
+    {"panelField", 0xF0F3F6FFu, 0x363A3EFFu},
+    {"panelFieldFocused", 0xF8FAFCFFu, 0x24272BFFu},
+    {"panelGreen", 0x28A745FFu, 0x30D158FFu},
+    {"panelGuideAcrylic", 0xF9F9F999u, 0x202020ADu},
+    {"panelInk", 0x1D1D1FFFu, 0xF5F5F7FFu},
+    {"panelLinkInk", 0x002965FFu, 0xCCF4FFFFu},
+    {"panelMenuAcrylic", 0xFCFCFCB5u, 0x2C2C2CC2u},
+    {"panelOrange", 0xEE8500FFu, 0xFF9F0AFFu},
+    {"panelRed", 0xD9342BFFu, 0xFF5A50FFu},
+    {"panelRim", 0x132D4219u, 0xE1EEFF24u},
+    {"panelScrim", 0x0A1D3038u, 0x0000004Du},
+    {"panelSecondaryInk", 0x000000B2u, 0xFFFFFFDFu},
+    {"panelTertiary", 0x00000057u, 0xFFFFFF5Cu},
+    {"panelToolAcrylic", 0xF3F3F39Eu, 0x202020B5u},
+    {"panelToolCard", 0xFFFFFF59u, 0xFFFFFF0Du},
+    {"panelToolFooter", 0x0B223A09u, 0x00000025u},
     {"selectionFill", 0x2456B8FFu, 0x315FC4FFu},
     {"sidebar", 0xEAEEF5FFu, 0x131A22FFu},
     {"success", 0x1E7A3CFFu, 0x5CC47DFFu},
@@ -104,6 +124,8 @@ inline constexpr float kFontCalloutStrongSize = 13.0f;
 inline constexpr int kFontCalloutStrongWeight = 500;
 inline constexpr float kFontCaptionSize = 12.0f;
 inline constexpr int kFontCaptionWeight = 400;
+inline constexpr float kFontPanelTitleSize = 20.0f;
+inline constexpr int kFontPanelTitleWeight = 600;
 inline constexpr float kFontLineHeight = 1.45f;
 inline constexpr float kFontHeadingLineHeight = 1.25f;
 inline constexpr std::string_view kFontFamilies[] = {"Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI Variable Text", "Segoe UI"};

@@ -676,6 +676,7 @@ void verify_preflight_backoff(Checks& t) {
 }
 
 void verify_session_expiry_recovery(Checks& t) {
+    for (const bool wifi : {true, false})
     for (const auto target : {CampusArea::teaching, CampusArea::dormitory})
     for (const auto mode : {ProbeMode::quick, ProbeMode::complete})
     for (const bool tunnel : {false, true})
@@ -702,9 +703,10 @@ void verify_session_expiry_recovery(Checks& t) {
         });
         service.configure({{"fixture-site", "https://website.fixture.invalid/", true}}, true);
         auto attachment = route("A");
-        attachment.descriptor.kind = "wifi";
-        attachment.descriptor.raw = {{"ssid", "fixture-campus"}, {"gw", "02:00:00:00:00:07"},
+        attachment.descriptor.kind = wifi ? "wifi" : "ethernet";
+        attachment.descriptor.raw = {{"gw", "02:00:00:00:00:07"},
             {"gwip", "192.0.2.254"}, {"net", "192.0.2.0/24"}};
+        if (wifi) attachment.descriptor.raw["ssid"] = "fixture-campus";
         double now = 1000, wall = 1800000000;
         ConnectionEngine::Hooks hooks;
         hooks.now = [&] { return now; }; hooks.wall_now = [&] { return wall; };
@@ -726,7 +728,7 @@ void verify_session_expiry_recovery(Checks& t) {
         engine.receive_path(path); engine.automatic_round();
         const auto epoch = engine.snapshot().epoch;
         t.check(engine.snapshot().online && backend.count("/eportal/portal/login") == 0 && backend.count("/cgi-bin/srun_portal") == 0,
-            "healthy remembered Wi-Fi does not submit credentials with or without a tunnel");
+            "healthy remembered Wi-Fi or Ethernet never submits credentials with or without a tunnel");
         const int dormitory_reads = backend.count("/eportal");
         expired = true; now += 61; wall += 61;
         engine.automatic_round();
@@ -804,8 +806,239 @@ void verify_unsent_preparation_recovery(Checks& t) {
     }
 }
 
+void verify_required_login_evidence(Checks& t) {
+    for (const bool use_proxy : {false, true}) {
+        for (const auto& failure : {std::string("forbidden"), std::string("redirected"), std::string("tls")}) {
+            Backend backend; auto transport = backend.hooks();
+            std::atomic<int> calls{0};
+            transport.unbound_get = [&](const HttpRequest&, const CancelToken&) {
+                ++calls;
+                HttpResponse r;
+                if (failure == "tls") r.error = HttpError::tls;
+                else r.status = failure == "forbidden" ? 403 : 302;
+                return r;
+            };
+            WinHttpService service(std::move(transport));
+            InternetCheckService decorated(service, [&](const auto& url, bool proxy, const auto& token) {
+                return service.check_website(url, proxy, token);
+            });
+            decorated.configure({{"site", "https://fixture.invalid/", true}}, use_proxy);
+            auto attachment = route("A");
+            attachment.descriptor.kind = "wired";
+            attachment.descriptor.raw = {{"gw", "02:00:00:00:00:07"}, {"gwip", "192.0.2.254"}, {"net", "192.0.2.0/24"}};
+            double now = 1000, wall = 1800000000;
+            ConnectionEngine::Hooks hooks;
+            hooks.now = [&] { return now; }; hooks.wall_now = [&] { return wall; };
+            hooks.persist_recovery = [](const std::string&) { return true; };
+            hooks.persist_memory = [](const std::string&) { return true; };
+            hooks.random_hex = [] { return "00112233445566778899aabbccddeeff"; };
+            ConnectionEngine engine(decorated, hooks); engine.restore_recovery(std::nullopt);
+            engine.configure(MonitoringMode::recover, CampusArea::teaching, ProbeMode::complete, Credentials{"fixture-account", "not-a-real-password"});
+            NetworkMemory memory("00112233445566778899aabbccddeeff");
+            memory.remember(attachment.descriptor, "teaching", true, false, wall - 100, "abcde107");
+            engine.restore_memory(memory.encode());
+            PathSnapshot path; path.identity = "fixture-network"; path.tunnel = true;
+            path.usable = path.link_active = path.requires_physical_binding = true;
+            path.physical_candidates = {attachment}; path.descriptors = {attachment.descriptor};
+            engine.receive_path(path);
+            const auto before = engine.snapshot();
+            for (int i = 0; i < 3; ++i) {
+                engine.automatic_round();
+                now += 30; wall += 30;
+            }
+            engine.check_complete();
+            const auto after = engine.snapshot();
+            const auto site = decorated.latest();
+            t.check(calls >= 1 && site && site->website_only_issues() && site->websites.size() == 1 &&
+                site->websites.front().result.state == failure && site->websites.front().result.recovery_signal == WebsiteRecoverySignal::none &&
+                site->base.website_only_issues() && !site->base.has_recovery_evidence() && after.online &&
+                before.remembered && after.remembered && before.trusted == after.trusted && !after.paused && !after.last_attempt &&
+                backend.count("/cgi-bin/get_challenge") == 0 && backend.count("/cgi-bin/srun_portal") == 0,
+                "ordinary 403, non-campus redirects and TLS failures are isolated from authentication under both website strategies");
+            const auto before_deferred = calls.load();
+            const auto base = decorated.probe_with_scope(ProbeMode::complete, CancelToken{}, true, true);
+            const auto deferred = decorated.latest();
+            t.check(deferred && deferred->websites_deferred && deferred->websites.empty() && deferred->selected_count == 1 &&
+                deferred->verdict() == InternetVerdict::basicPassed && !deferred->website_only_issues() &&
+                !base.website_only_issues() && !base.has_recovery_evidence() && calls == before_deferred,
+                "deferred sites are neither failed sites nor campus recovery evidence");
+        }
+    }
+}
+
+void verify_tls_recovery_gate(Checks& t) {
+    for (const auto stage : {HttpFailureStage::none, HttpFailureStage::dns, HttpFailureStage::transport}) {
+        Backend backend; WinHttpService service(backend.hooks());
+        backend.respond = [stage](const HttpRequest& request, const auto&, const auto&) {
+            const auto url = wire::parse_url(request.url);
+            if (url->host == "www.apple.com" || url->host == "www.msftconnecttest.com") {
+                HttpResponse r; r.error = HttpError::timeout; return r;
+            }
+            if (url->path == "/cgi-bin/get_challenge") {
+                HttpResponse r; r.error = HttpError::tls; r.failure_stage = stage; return r;
+            }
+            return normal(request);
+        };
+        auto attachment = route("A");
+        attachment.descriptor.kind = "wired";
+        attachment.descriptor.raw = {{"gw", "02:00:00:00:00:07"}, {"gwip", "192.0.2.254"}, {"net", "192.0.2.0/24"}};
+        double now = 1000, wall = 1800000000;
+        bool writable = true;
+        std::string journal;
+        ConnectionEngine::Hooks hooks;
+        hooks.now = [&] { return now; }; hooks.wall_now = [&] { return wall; };
+        hooks.persist_recovery = [&](const std::string& data) {
+            if (!writable) return false;
+            journal = data;
+            return true;
+        };
+        hooks.persist_memory = [](const std::string&) { return true; };
+        hooks.random_hex = [] { return "00112233445566778899aabbccddeeff"; };
+        ConnectionEngine engine(service, hooks); engine.restore_recovery(std::nullopt);
+        engine.configure(MonitoringMode::recover, CampusArea::teaching, ProbeMode::complete, Credentials{"fixture-account", "not-a-real-password"});
+        NetworkMemory memory("00112233445566778899aabbccddeeff");
+        memory.remember(attachment.descriptor, "teaching", true, false, wall - 100, "abcde107");
+        engine.restore_memory(memory.encode());
+        PathSnapshot path; path.identity = "fixture-tls"; path.tunnel = true;
+        path.usable = path.link_active = path.requires_physical_binding = true;
+        path.physical_candidates = {attachment}; path.descriptors = {attachment.descriptor};
+        engine.receive_path(path);
+        engine.automatic_round(); engine.automatic_round();
+        auto status = engine.snapshot();
+        const bool eligible = stage == HttpFailureStage::transport;
+        t.check(status.pause_reason == HoldReason::security && !status.can_release_tls &&
+            status.can_recheck_tls == eligible && !engine.resume_auto_login() && !engine.release_tls_hold(status),
+            "a fresh proof, never general resume, is required for a bound teaching TLS pause");
+        backend.respond = {};
+        const auto verify = [&] {
+            const auto request = engine.prepare_verify_campus();
+            return request && engine.verify_campus(*request) == ConnectionEngine::CampusVerificationResult::confirmed;
+        };
+        t.check(verify() && engine.snapshot().can_release_tls == eligible && engine.snapshot().paused &&
+            backend.count("/cgi-bin/get_challenge") == 1 && !backend.count("/cgi-bin/srun_portal"),
+            "explicit read-only verification never clears protection or submits credentials");
+        if (!eligible) {
+            t.check(!engine.release_tls_hold(engine.snapshot()) && journal.find("teachingTLS") == std::string::npos,
+                "unknown and DNS trust failures never offer a transport-only release");
+            continue;
+        }
+        const auto saved_journal = journal;
+        t.check(saved_journal.find("teachingTLS") != std::string::npos && saved_journal.find("abcde107") == std::string::npos &&
+            saved_journal.find("fixture-") == std::string::npos && saved_journal.find("192.0.") == std::string::npos &&
+            saved_journal.find("verified") == std::string::npos && saved_journal.find("password") == std::string::npos,
+            "the TLS marker contains no raw network, account, record ID or successful verification");
+        const auto restore = [&](const std::string& source, const NetworkMemory& memories) {
+            auto restored = std::make_unique<ConnectionEngine>(service, hooks);
+            restored->configure(MonitoringMode::recover, CampusArea::teaching, ProbeMode::complete,
+                Credentials{"fixture-account", "not-a-real-password"});
+            restored->restore_recovery(source);
+            restored->restore_memory(memories.encode());
+            restored->receive_path(path);
+            return restored;
+        };
+        {
+            auto restarted = restore(saved_journal, memory);
+            auto current = restarted->snapshot();
+            t.check(current.paused && current.can_recheck_tls && !current.can_release_tls &&
+                !restarted->release_tls_hold(engine.snapshot()) && !restarted->resume_auto_login(),
+                "restart restores the failure origin but discards all verification and confirmation authority");
+            restarted->check_complete();
+            t.check(restarted->snapshot().online && !restarted->snapshot().can_release_tls,
+                "public connectivity and background service checks do not restore release authorization");
+            const auto proof = restarted->prepare_verify_campus();
+            t.check(proof && restarted->verify_campus(*proof) == ConnectionEngine::CampusVerificationResult::confirmed &&
+                restarted->snapshot().can_release_tls && restarted->snapshot().paused,
+                "a new explicit verification on the same remembered attachment enables confirmation only");
+            current = restarted->snapshot();
+            now += 300;
+            t.check(!restarted->release_tls_hold(current) && !restarted->snapshot().can_release_tls &&
+                restarted->snapshot().can_recheck_tls, "verification expires exactly at 300 seconds");
+            now -= 300;
+            const auto fresh = restarted->prepare_verify_campus();
+            if (fresh) restarted->verify_campus(*fresh);
+            const auto approved = restarted->snapshot();
+            t.check(approved.can_release_tls && restarted->release_tls_hold(approved) &&
+                !restarted->snapshot().paused && restarted->snapshot().cooldown_remaining &&
+                journal.find("teachingTLS") == std::string::npos && backend.count("/cgi-bin/srun_portal") == 0,
+                "new proof and explicit approval release this TLS pause without any submission or cooldown reset");
+        }
+        {
+            auto restarted = restore(saved_journal, memory);
+            restarted->set_area(CampusArea::dormitory);
+            t.check(!restarted->snapshot().can_recheck_tls, "a different portal cannot claim this TLS failure");
+            restarted->set_area(CampusArea::teaching);
+            auto proof = restarted->prepare_verify_campus();
+            if (proof) restarted->verify_campus(*proof);
+            const auto approved = restarted->snapshot();
+            restarted->set_sleeping(true);
+            restarted->set_sleeping(false);
+            restarted->receive_path(path);
+            t.check(approved.can_release_tls && !restarted->release_tls_hold(approved) &&
+                !restarted->snapshot().can_release_tls, "sleep invalidates the previous explicit proof");
+            auto other = path;
+            auto second = route("B");
+            second.descriptor = attachment.descriptor;
+            second.descriptor.raw["gw"] = "02:00:00:00:00:08";
+            other.identity = "fixture-foreign"; other.descriptors = {second.descriptor}; other.physical_candidates = {second};
+            restarted->receive_path(other);
+            t.check(!restarted->snapshot().can_recheck_tls && !restarted->release_tls_hold(approved),
+                "an unapproved attachment at the old gateway address cannot inherit the TLS marker");
+        }
+        {
+            NetworkMemory other("00112233445566778899aabbccddeeff");
+            other.remember(attachment.descriptor, "teaching", true, false, wall - 100, "abcde108");
+            auto replaced = restore(saved_journal, other);
+            t.check(replaced->snapshot().remembered && !replaced->snapshot().can_recheck_tls,
+                "forgetting and granting a new approval does not transfer the old TLS marker");
+            auto mixed = restore(saved_journal, memory);
+            mixed->pause_auto_login();
+            t.check(mixed->snapshot().holds.size() == 2 && !mixed->snapshot().can_recheck_tls &&
+                !mixed->resume_auto_login() && !mixed->release_tls_hold(engine.snapshot()),
+                "a user pause combined with a security hold remains protected");
+        }
+        {
+            const auto origin = saved_journal.find(",\"teachingTLS\":");
+            const auto tail = saved_journal.find('}', origin);
+            std::string old = saved_journal;
+            if (origin != std::string::npos && tail != std::string::npos) old.erase(origin, tail - origin + 1);
+            auto legacy = restore(old, memory);
+            auto proof = legacy->prepare_verify_campus();
+            if (proof) legacy->verify_campus(*proof);
+            t.check(!legacy->snapshot().recovery_unreadable && legacy->snapshot().paused &&
+                !legacy->snapshot().can_recheck_tls && !legacy->snapshot().can_release_tls && !legacy->resume_auto_login(),
+                "legacy security holds have no reliable origin and cannot be reclassified as a TLS pause");
+            auto malformed = saved_journal;
+            const auto marker = malformed.find("\"memory\":\"");
+            if (marker != std::string::npos) malformed[marker + 10] = 'X';
+            journal = malformed;
+            auto invalid = restore(malformed, memory);
+            t.check(invalid->snapshot().recovery_unreadable && !invalid->snapshot().can_recheck_tls &&
+                !invalid->resume_auto_login() && journal == malformed, "malformed provenance is never rewritten or used");
+        }
+        const auto stale = engine.snapshot();
+        engine.set_draft({"fixture-account","draft"}); engine.revert_draft();
+        t.check(!engine.release_tls_hold(stale) && verify() && !engine.release_tls_hold(stale),
+            "draft edits and a newer verification invalidate an old release confirmation");
+        status = engine.snapshot();
+        writable = false;
+        t.check(!engine.release_tls_hold(status) && engine.snapshot().paused && engine.snapshot().recovery_write_failed,
+            "a failed durable release keeps the original TLS hold");
+        writable = true;
+        engine.check_complete();
+        t.check(engine.snapshot().online && engine.snapshot().paused && !engine.resume_auto_login(),
+            "restored storage and healthy public endpoints leave the TLS hold in place");
+        const bool confirmed = verify();
+        status = engine.snapshot();
+        t.check(confirmed && status.can_release_tls && engine.release_tls_hold(status) && !engine.snapshot().paused &&
+            engine.snapshot().cooldown_remaining && !engine.release_tls_hold(status) && !backend.count("/cgi-bin/srun_portal"),
+            "only one explicit current-path release succeeds and preserves the cooldown");
+    }
+}
+
 int main() {
     Checks t;
+    verify_required_login_evidence(t);
+    verify_tls_recovery_gate(t);
     verify_website_transport(t);
     verify_compatibility_current_path(t);
     verify_config_boundary_requests(t);
@@ -850,6 +1083,8 @@ int main() {
         t.check(discovery.teaching == Discovery::unconfirmed && backend.count("/eportal") == 0, "TLS identity failure never downgrades discovery to HTTP dormitory");
         t.check(attempt.outcome == Outcome::security && attempt.error == PortalError::tls && !attempt.credential_submission_started &&
                 backend.count("/eportal/portal/login") == 0 && backend.count("/cgi-bin/srun_portal") == 0, "TLS preflight failure cannot submit or create uncertain submission");
+        t.check(attempt.campus_tls_failure == (area == CampusArea::teaching && stage == HttpFailureStage::transport),
+            "only a bound teaching TLS transport error carries a fresh verification recovery marker");
     }
     {
         Backend backend;

@@ -133,13 +133,14 @@ template<class Check> void run_automatic_campus_verification_runtime_tests(Check
             "late Controller success cannot revive automatically nested proof or feedback after leaving recover mode");
         app.shutdown();
     }
-    {
+    for (bool targeted : {false, true}) {
         auto services = std::make_unique<automaticcampusruntime::Fake>(); auto* fake = services.get(); fake->hold = true;
         AppController app(nullptr, RuntimeMode::normal, std::move(services)); app.start();
         const auto memory = fake->files[L"network-memory.json"];
         app.check(); const bool entered = fake->wait(); check(entered, "Controller cancel fixture reaches its automatically nested campus verification");
         if (entered) {
-            app.cancel();
+            if (targeted) check(app.cancel_check(app.active_check()), "active check cancellation during automatic verification");
+            else app.cancel();
             check(!app.snapshot().busy && !app.snapshot().verifying_campus &&
                 app.memory_verification_message() == "campus.verify.cancelled",
                 "cancelling automatic campus verification uses campus-service feedback rather than memory-save cancellation feedback");

@@ -29,6 +29,12 @@ public:
         report.apple = {szu::EndpointState::timeout, 1.234, std::nullopt};
         report.microsoft = {szu::EndpointState::tls, 0.875, std::nullopt}; return report;
     }
+    szu::WebsiteCheckResult check_website(const std::string& url, bool, const szu::CancelToken&) override {
+        ++sites;
+        if (url == "https://first.invalid/") return {"accessible", 204, 0.17};
+        return {"timeout", 0, 0.62};
+    }
+    std::atomic<int> sites{0};
     std::atomic<bool> flip_proxy_on_capture{false}, proxy_off{false};
 };
 }
@@ -94,6 +100,9 @@ template<class Check> void run_history_detail_runtime_tests(Check& check) {
         auto automatic_services = std::make_unique<historydetailruntime::Fake>(); auto* automatic = automatic_services.get();
         AppController automatic_app(nullptr, RuntimeMode::normal, std::move(automatic_services), [](UINT) { return true; });
         automatic_app.start(); automatic_app.set_mode(MonitoringMode::recover);
+        check(automatic_app.replace_website_targets({{"first","https://first.invalid/",true},
+            {"second","https://second.invalid/",true}}), "two optional sites selected before automatic recovery");
+        automatic_app.pause();
         automatic->flip_proxy_on_capture = true;
         automatic_app.on_timer(kTimerAuto);
         wifiruntime::wait_for([&] { return automatic->probes > 0 && !automatic_app.snapshot().busy && automatic_app.internet_report().has_value(); });
@@ -106,6 +115,28 @@ template<class Check> void run_history_detail_runtime_tests(Check& check) {
             automatic_history[0].context->environment.tun == "detected" &&
             automatic->evidence().fake_auth_submissions == 0 && automatic->evidence().network_calls == 0,
             "a fresh automatic attachment snapshot never labels its round with queued UI proxy state that changed before worker capture");
+        const auto deferred = automatic_app.internet_report();
+        check(deferred && deferred->base.mode == ProbeMode::complete && deferred->websites_deferred &&
+            deferred->selected_count == 2 && deferred->websites.empty() && !automatic->sites,
+            "a paused automatic check still runs the complete base probe and defers both sites after its failure");
+        check(automatic_history.size() == 1 && automatic_history[0].site_total == -1 && automatic_history[0].site_passed == -1,
+            "sites deferred by a failed base probe are not recorded as two website failures");
+        automatic_app.set_mode(MonitoringMode::manual);
+        automatic_app.check_complete();
+        wifiruntime::wait_for([&] {
+            automatic_app.on_changed();
+            return !automatic_app.snapshot().busy && automatic_history.size() >= 2;
+        });
+        check(automatic->sites == 2 && automatic_history.size() == 2 &&
+            automatic_history.back().site_total == 2 && automatic_history.back().site_passed == 1 &&
+            !automatic->evidence().fake_auth_submissions && !automatic->evidence().network_calls,
+            "a later complete manual check counts the two actual results without changing the skipped round");
+        automatic_app.on_timer(kTimerPersist);
+        const auto saved_history = records::HealthLog::from_json(automatic->files.at(L"health.json"));
+        check(saved_history && saved_history->items().size() == 2 &&
+            saved_history->items().front().site_total == -1 && saved_history->items().front().site_passed == -1 &&
+            saved_history->items().back().site_total == 2 && saved_history->items().back().site_passed == 1,
+            "stored history keeps untested sites unknown and preserves actual pass counts on reload");
         automatic_app.shutdown();
     }
 }

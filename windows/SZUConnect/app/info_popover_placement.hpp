@@ -20,4 +20,13 @@ struct InfoPopoverPlacement {
 InfoPopoverPlacement place_info_popover(PopoverRect work, PopoverRect anchor, PopoverRect protected_rect,
     float desired_width, float desired_height, float min_width, float min_height, float gap = 8.0f);
 
+PopoverRect place_guide_note(PopoverRect work, PopoverRect anchor, PopoverRect panel,
+    float desired_width, float desired_height, float scale, bool tray);
+
+struct GuideLeader {
+    float start_x, start_y, end_x, end_y;
+    bool horizontal;
+};
+GuideLeader guide_leader(PopoverRect anchor, PopoverRect note, float scale);
+
 }  // namespace szu::app

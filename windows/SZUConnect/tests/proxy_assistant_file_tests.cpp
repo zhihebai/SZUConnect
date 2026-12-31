@@ -1,4 +1,5 @@
 #include "szu/win/proxy_assistant.hpp"
+#include "szu/win/system.hpp"
 
 #include <windows.h>
 #include <aclapi.h>
@@ -17,6 +18,17 @@
 #include <system_error>
 #include <utility>
 #include <vector>
+
+namespace szu::win {
+struct StorageFixture {
+    static Storage at(const std::wstring& folder, Storage::Access access = Storage::Access::writable) {
+        Storage storage(Storage::Access::disabled);
+        storage.folder_ = folder;
+        storage.access_ = access;
+        return storage;
+    }
+};
+}
 
 namespace {
 namespace fs = std::filesystem;
@@ -207,7 +219,72 @@ bool restore_in_new_process(const fs::path& data) {
     CloseHandle(process.hProcess);
     return waited == WAIT_OBJECT_0 && code == 0;
 }
+void recovery_file_checks() {
+    using szu::win::Storage;
+    using szu::win::StorageFixture;
+    Fixture f;
+    if (!isolated_data_path(f.data)) throw 3;
+    const auto journal = f.data / L"recovery.json";
+    const auto store = StorageFixture::at(f.data.native());
+    const std::string original("broken\0sample\r\n",15);
+    const std::string replacement = R"({"schema":1,"generation":1,"holds":[{"reason":0,"origin":3}]})";
+    check(!store.replace_recovery("",replacement) && fs::is_empty(f.data), "a missing journal cannot be repaired");
+    check(write(journal,original), "create isolated journal bytes");
+    const auto busy = CreateFileW(journal.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    check(busy != INVALID_HANDLE_VALUE && !store.replace_recovery(original,replacement),
+        "a journal in exclusive use cannot be repaired");
+    if (busy != INVALID_HANDLE_VALUE) CloseHandle(busy);
+    const auto acl = security(journal,true);
+    check(!acl.empty(), "protect the isolated journal ACL");
+    check(!StorageFixture::at(f.data.native(),Storage::Access::readOnly).replace_recovery(original,replacement) &&
+        !store.replace_recovery("broken",replacement) && !store.replace_recovery(original,"") &&
+        !store.replace_recovery(original,std::string(65537,'x')) && read(journal) == original,
+        "read-only mode, stale expectations and invalid replacement lengths preserve the original");
+    check(SetFileAttributesW(journal.c_str(),FILE_ATTRIBUTE_READONLY) && !store.replace_recovery(original,replacement) &&
+        read(journal) == original && SetFileAttributesW(journal.c_str(),FILE_ATTRIBUTE_NORMAL),
+        "read-only recovery files are never replaced");
+    const auto alias = f.root / L"alias";
+    if (junction(alias,f.data)) {
+        check(!StorageFixture::at(alias.native()).replace_recovery(original,replacement) && read(journal) == original,
+            "journal repair rejects junction ancestors");
+        check(RemoveDirectoryW(alias.c_str()) != FALSE, "remove isolated journal junction");
+    } else ++unavailable;
+    const auto second = f.root / L"other.json";
+    if (CreateHardLinkW(second.c_str(),journal.c_str(),nullptr)) {
+        check(!store.replace_recovery(original,replacement) && read(second) == original && read(journal) == original,
+            "journal repair rejects hard links");
+        check(DeleteFileW(second.c_str()) != FALSE, "remove isolated journal link");
+    } else ++unavailable;
+    {
+        DenyCreate denied(f.data);
+        check(denied.ready && !store.replace_recovery(original,replacement) && read(journal) == original,
+            "an unavailable backup prevents journal replacement");
+    }
+    check(store.replace_recovery(original,replacement) && read(journal) == replacement && acl == security(journal),
+        "journal publication preserves the original permissions");
+    std::size_t backups = 0;
+    for (const auto& entry : fs::directory_iterator(f.data)) {
+        if (entry.path() == journal) continue;
+        ++backups;
+        check(entry.path().filename().native().starts_with(L"recovery.json.corrupt-") &&
+            read(entry.path()) == original && security(entry.path()) == acl,
+            "the only additional file is an exact, equally protected backup");
+    }
+    check(backups == 1 && !store.replace_recovery(original,replacement) && read(journal) == replacement,
+        "a repeated repair cannot overwrite a newer journal");
+    check(write(journal,"") && store.replace_recovery("",replacement) && read(journal) == replacement,
+        "an existing empty journal is distinct from a missing file");
+    bool empty_backup = false, old_backup = false;
+    for (const auto& entry : fs::directory_iterator(f.data)) {
+        if (!entry.path().filename().native().starts_with(L"recovery.json.corrupt-")) continue;
+        empty_backup |= entry.file_size() == 0;
+        old_backup |= read(entry.path()) == original;
+    }
+    check(empty_backup && old_backup, "empty and nonempty backups coexist without replacing the previous copy");
+}
+
 void run() {
+    recovery_file_checks();
     {
         Fixture parent;
         const auto long_temp = parent.root / L"ordinary long temporary directory";

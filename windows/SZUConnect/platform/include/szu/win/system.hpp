@@ -2,6 +2,7 @@
 // LocalAppData storage with atomic writes and quarantine, theme/accessibility settings,
 // clipboard and opening official links.
 #pragma once
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -28,18 +29,21 @@ public:
 
 class SingleInstance {
 public:
-    explicit SingleInstance(const wchar_t* key = L"Local\\SZUConnect.Instance.v1");
+    explicit SingleInstance(const wchar_t* key = L"Local\\SZUConnect.Instance.v1", bool existing_only = false);
     ~SingleInstance();
     SingleInstance(const SingleInstance&) = delete;
     SingleInstance& operator=(const SingleInstance&) = delete;
     bool primary() const { return primary_; }
     bool valid() const { return mutex_ != nullptr; }
-    static void activate_existing(const wchar_t* window_class);
+    bool window_ready();
+    bool forward_activation(bool background, const std::function<bool()>& activate, DWORD timeout_ms = 10000) const;
+    static bool activate_existing(const wchar_t* window_class);
     static UINT activation_message();
 
 private:
     HANDLE mutex_ = nullptr;
     bool primary_ = false;
+    bool starting_ = false;
 };
 
 class Storage {
@@ -51,12 +55,14 @@ public:
     enum class ReadStatus { ok, missing, failed };
     ReadStatus read(const wchar_t* name, std::string& out) const;
     bool write(const wchar_t* name, const std::string& data) const;
+    bool replace_recovery(const std::string& expected, const std::string& replacement) const;
     bool quarantine(const wchar_t* name) const;
     // Explicit repair only: preserve a copy first, then atomically replace. Any failure leaves
     // the original file in place, unlike startup quarantine used by legacy log recovery.
     bool write_preserving_existing(const wchar_t* name, const std::string& data, bool preserve_existing) const;
 
 private:
+    friend struct StorageFixture;
     std::wstring folder_;
     Access access_;
 };

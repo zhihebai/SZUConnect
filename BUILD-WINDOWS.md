@@ -10,17 +10,18 @@ MSVC 运行库与固定版本的 libcurl、yaml-cpp 静态链接，证书由系�
 
 - Windows 11 x64。
 - Visual Studio 2022 的“使用 C++ 的桌面开发”，包含 MSVC v143、Windows SDK 和 CMake 3.21+。
-- Python 3，用于共享资源、测试数据和 ZIP 完整性检查。脚本统一使用 `-B -X utf8`，避免生成缓存或受终端编码影响。
+- Python 3，用于共享资源、测试数据和 ZIP 完整性检查。脚本使用 `-B -X utf8`，CI 使用 Python 3.12。
+- 安装 Node.js 后，CMake 还会注册校园直连脚本测试。缺少 Node.js 时该项不会出现在 CTest 清单中。
 
 ## 一次构建与打包
 
-在仓库根目录的 Developer PowerShell for VS 2022 中运行：
+在 Developer PowerShell for VS 2022 中进入仓库根目录，运行打包脚本。
 
 ```powershell
 .\windows\SZUConnect\scripts\package-windows.ps1
 ```
 
-默认构建目录位于系统临时目录，按源目录区分；报告与包分别位于其中的 `reports` 和 `dist`。构建、报告和输出目录均须在仓库外。再次打包时指定新的输出目录，保留已有产物。
+默认构建目录位于系统临时目录，按源目录区分。报告与包分别位于其中的 `reports` 和 `dist`。构建、报告和输出目录均须在仓库外。再次打包时指定新的输出目录，保留已有产物。
 
 ```powershell
 $build = Join-Path $env:TEMP 'SZUConnect-build'
@@ -29,95 +30,118 @@ $dist = Join-Path $env:TEMP 'SZUConnect-dist'
 .\windows\SZUConnect\scripts\package-windows.ps1 -BuildDir $build -ReportDir $reports -OutputDir $dist
 ```
 
-只构建或检查已有构建：
+下面两条命令分别构建和检查 Debug 版。
 
 ```powershell
 .\windows\SZUConnect\scripts\build-windows.ps1 -Configuration Debug -BuildDir $build
 .\windows\SZUConnect\scripts\test-windows.ps1 -Configuration Debug -BuildDir $build -ReportDir $reports -SkipBuild
 ```
 
-`test-windows.ps1` 默认先构建；加 `-SkipBuild` 后仍运行核心测试、共享资源检查及原生离线自检。打包只使用 Release，已有构建时也可加 `-SkipBuild`。
+`test-windows.ps1` 默认先构建。加 `-SkipBuild` 后仍运行 CTest、共享资源检查和原生离线自检。打包只使用 Release。只有源码、资源和内嵌文档与已有构建一致时才使用 `-SkipBuild`。
 
-缺少依赖、检查失败或回执无效时，脚本返回非零退出码。报告分别记录通过、失败和跳过的检查。
+缺少必需依赖、检查失败或回执无效时，脚本返回非零退出码。报告分别记录通过、失败和跳过的检查。
 
-直接使用 CMake 时也指定仓库外目录：
+直接使用 CMake 时也要指定仓库外目录。
 
 ```powershell
 cmake -S windows/SZUConnect -B $build -G 'Visual Studio 17 2022' -A x64 -DBUILD_TESTING=ON
 cmake --build $build --config Release
-ctest --test-dir $build -C Release --output-on-failure
+ctest --test-dir $build -C Release --no-tests=error --output-on-failure
 ```
 
-其他系统可检查业务核心：
+在其他系统上可单独编译和测试业务核心。
 
 ```sh
 cmake -S windows/SZUConnect -B /tmp/SZUConnect-core -DCMAKE_BUILD_TYPE=Release
 cmake --build /tmp/SZUConnect-core
-ctest --test-dir /tmp/SZUConnect-core --output-on-failure
+ctest --test-dir /tmp/SZUConnect-core --no-tests=error --output-on-failure
 ```
 
 原生构建、UI Automation、凭据管理器、无线接口和校园认证需在 Windows 上验证。
 
 ## 原生离线自检
 
-脚本运行 `--offline-smoke --smoke-output <绝对 JSON 路径>`，独立实例绘制连接、记录、设置三页并执行一次假认证。正式数据、凭据、联网、网络观察和开机启动写入的计数必须为零。
+单独检查已有构建时运行以下命令。脚本在新的 `smoke-<随机标识>` 目录中生成 `receipt.json` 和位图。
 
-每次检查生成独立报告目录。通过条件：
+```powershell
+.\windows\SZUConnect\scripts\self-check-windows.ps1 -Configuration Release -BuildDir $build -ReportDir $reports
+```
 
-- 进程退出码为零，回执版本匹配。
-- 绘制与假认证检查通过。
-- 正式服务的隔离计数均为零。
+自检以 `--offline-smoke --smoke-output <绝对 JSON 路径>` 启动独立实例，仅使用假数据和模拟服务。回执采用 `schemaVersion 3`。进程须正常退出，版本和构建号匹配，检查前后的 EXE 哈希一致。
 
-窗口检查另覆盖反复从托盘唤回、最小化恢复及最大化状态保留，核对显示前的完整绘制与显示后的同步重绘。顶栏帮助与系统按钮之间保留 24 DIP 拖动区，并检查原生命中结果。
+| 检查 | 通过条件 |
+| --- | --- |
+| 服务隔离 | 恰好一次模拟认证。正式服务创建、正式存储与凭据访问、联网、Wi-Fi 调用、启动监听和开机启动写入均为零 |
+| 原生窗口 | 在实际 HWND 中绘制主面板、历史记录、设置、帮助、关于。后三项使用独立窗口。检查搜索、密码遮盖、草稿和逐层返回 |
+| 按下与取消 | 在设置窗口执行 200 轮关闭按钮按下，轮换系统取消、Esc、丢失鼠标捕获和移出后松开。页面不重建，原生 EDIT 的焦点、内容和选区不变 |
+| 隐藏与唤回 | 检查 6 次窗口呈现。隐藏或最小化期间处理 40 条变更消息，不重建页面。唤回时显示最新状态，隐藏时拒绝旧 UI Automation 操作 |
+| 离屏绘制 | Direct2D 和 WIC 生成 24 张 `receipt.json.ui-<场景>.bmp`。核对顺序、尺寸、主题、缩放和像素，位图合计不超过 48 MiB |
 
-窗口按钮的悬停、按下和取消只更新按钮反馈。离线自检执行 200 轮交互，检查未重建页面，并保留输入框内容、选区和焦点；耗时另记入回执，不设机器相关的速度门槛。
+离屏样本包括 300 DIP 主面板、560／680 DIP 分栏、短窗、三个设置页、搜索、许可和校园直连设置。主面板检查 96／120／144／168／192 DPI，另用 150% 和 200% 文字检查选定页面。CI 在校验后将 BMP 转为 PNG 供查看。
 
-离线界面检查还会以 125%、150%、175%、200% 配置原生 Direct2D／DirectWrite 渲染目标，在 480／500 DIP 和两档文字倍率下检查顶栏、三页布局及网络对比列。正常窗口默认宽度和最小客户端宽度均为 500 DIP，480 DIP 用于边界回归。字体测试另查实际字形、基线及 ClearType／灰阶策略；回执区分当前显示器 DPI 和配置目标，不代替跨屏及系统缩放切换实测。
+如需逐帧对比，先完成 Release 构建，再为离屏图指定一个不存在的目录。
 
-内部默认 10 秒截止，脚本外层 15 秒；超时或失败保留 stdout、stderr 及已有回执。核心测试的 JUnit 位于报告目录中的 `ctest-<Configuration>-<随机标识>/core-tests.xml`。
+```powershell
+$frames = Join-Path $reports ("views-" + [guid]::NewGuid().ToString('N'))
+& (Join-Path $build 'Release\szu_compact_view_native_tests.exe') --screenshots $frames
+```
 
-校园认证、无线接口及 VPN／代理环境下的恢复按[实机测试](WINDOWS-TESTING.md)验证。
+图像由测试程序绘制，不截取桌面。四组记录分别检查托盘四个方向的开合与中途反向。
+
+- `tray-evidence.csv` 记录圆心位置、像素和开合进度。
+- `tray-markers-online.csv` 记录在线时线条两端与圆点的位置。
+- `tray-markers.csv` 记录断线、提示点和暂停标记的各段轨迹。
+- `tray-endpoints.csv` 对比托盘图标、动画首帧及空心和实心的交接。可对照 `tray-endpoints.png` 查看。
+
+这些结果可复查绘制与命中范围。图标溢出、多屏切换及实际任务栏遮挡仍需在桌面检查。
+
+自检模拟通知区域的鼠标和键盘回调。真实托盘、系统通知、跨屏缩放、输入法、讲述人和联网恢复按[实机测试](WINDOWS-TESTING.md)另行验证。
+
+内部默认 10 秒截止，脚本外层 15 秒。超时或失败保留 stdout、stderr 及已有回执。CTest 的 JUnit 位于报告目录中的 `ctest-<Configuration>-<随机标识>/core-tests.xml`。
 
 校园直连设置的配置变换和文件事务测试使用假配置与临时目录，覆盖规则顺序、DNS 模式、解析限制、加密备份、并发修改及撤销。自动测试不读取实际订阅，不改正在运行的代理配置，也不代替客户端重新加载后的实测。
 
 ## 发行包
 
-下载文件名只保留产品版本，如 `SZUConnect-1.1.0-win-x64.exe`；构建号保留在内部版本元数据、诊断文件及打包回执中，界面只显示产品版本。打包核对资源文件、应用常量、manifest、EXE 版本资源及 x64 PE 标识，生成独立 EXE、内部验证 ZIP 与回执。Windows 公开下载仅提供 EXE。
+发行文件名采用 `SZUConnect-<版本>-win-x64.exe`。构建号保留在内部元数据、诊断文件和回执中。脚本核对 CMake、应用常量、资源文件、应用清单、EXE 版本及 x64 PE 标识。
 
-内部 ZIP 仅包含 `SZUConnect.exe`，须与独立 EXE 字节一致，不对外发布。原生离线回执、独立包清单和校验文件保存在仓库外的构建产物中，不放入 ZIP。
+GitHub 正式版同时提供 Windows EXE 和对应的 `SZUConnect-<版本>-win-x64.exe.sig`。签名必须对应最终发布的 EXE 字节。替换 EXE 后要重新生成签名并核对长度和 SHA-256。签名私钥不进入源码、安装包、公开附件或测试回执。
 
-程序内嵌使用说明、项目 MIT 许可、第三方声明及 curl 许可。第三方声明包含 AutoSZUWeb 和 yaml-cpp 的完整 MIT 文本。完整许可可在“设置 → 关于 → 开源许可”中离线查看、复制，便携模式同样可用，无需读取下载目录中的其他文件。
+签名输入为 ASCII 文本 `SZUConnect-Windows-x64-v1\n<版本>\n<字节数>\n<小写 SHA-256>\n`，版本不含 v，长度取十进制，换行用 LF。使用 ECDSA P-256 和 SHA-256。将 64 字节的 IEEE P1363 签名编码为 128 个十六进制字符，不加换行。
+
+内部 ZIP 仅包含 `SZUConnect-<版本>-win-x64/SZUConnect.exe`，须与独立 EXE 字节一致。包清单采用 `schemaVersion 2`，与原生离线回执分别校验。打包还比对 EXE、内嵌文档和回执的哈希。清单、回执及校验文件保存在 ZIP 外。
+
+程序内嵌[使用说明](docs/PACKAGE-WINDOWS.md)、项目 MIT 许可、第三方声明及 curl 许可。第三方声明包含 AutoSZUWeb 和 yaml-cpp 的完整 MIT 文本。在“设置 → 通用 → 关于深大随连”中点“许可”可离线查看和复制，便携模式同样可用。
 
 安装器仍将上述四份文档部署到 `%LOCALAPPDATA%\Programs\SZUConnect\current\开源许可`，沿用清单校验、升级备份和回滚流程。构建与测试文档保留在仓库中。
 
-打包使用独立临时目录，检查完整性后输出。保留已有包，失败只清理当前操作创建的临时或未完成产物。脚本不执行代码签名。
+打包使用独立临时目录，检查完整性后输出。保留已有包，失败只清理当前操作创建的临时或未完成产物。EXE 没有 Windows Authenticode 代码签名。应用内更新使用项目公钥验证独立签名，首次运行仍可能出现系统安全提示。
 
 ## 运行
 
-- 普通启动时安装或更新 `%LOCALAPPDATA%\Programs\SZUConnect`，创建开始菜单入口，并迁移已启用的登录时启动与已识别的旧快捷方式。程序自动请求旧实例正常退出后更新，失败时恢复旧程序。未知文件与旧下载保留，不扫描其他目录。
-- 旧版“说明与许可”目录通过原有清单与哈希校验后，随程序更新为“开源许可”；旧程序及目录保留在升级备份中。
-- `--portable`：从当前目录运行，不自动部署。
-- `--background`：仅显示通知区域图标。
-- `--observe-only`：只检测，不提交账号密码，不部署程序或改写正式数据、快捷方式和启动项；离线自检同样不部署。
-- 关闭主窗口后应用保留在托盘；从托盘菜单退出。
-- 窗口内按 `Ctrl+Q` 可正常退出，输入框获得焦点时也可用。
-- `Ctrl+1/2/3` 切换连接、记录和设置，`Ctrl+R` 或 `F5` 检测连接；输入框获得焦点时同样可用。
-- 设置和记录保存在 `%LOCALAPPDATA%\SZUConnect`，账号保存在 Windows 凭据管理器，可在“设置 → 关于”中删除。
+- 普通启动时安装或更新 `%LOCALAPPDATA%\Programs\SZUConnect`，创建开始菜单入口，并迁移已启用的登录时启动与已识别的旧快捷方式。升级前先保存修改，等登录或导出完成后从托盘退出旧版。旧实例不支持安全退出协商或拒绝退出时，安装会停止并提示重试。替换失败时先核对原版本的备份。备份有缺失或内容不符时，保留现有文件并停止回滚。未知文件和旧下载保留。
+- 验证原有清单和哈希后，将“说明与许可”目录更新为“开源许可”。旧程序和目录保留在升级备份中。
+- `--portable` 仅跳过自动部署，仍可能访问正式账号、设置和网络。需要隔离时使用离线自检。
+- `--background` 启动后仅显示通知区域图标。
+- `--observe-only` 可进行真实联网检测，不提交账号密码，不部署程序或改写正式数据、快捷方式和启动项。只读和离线自检均不检查新版本。
+- 左击托盘图标打开主面板，拖离后成为独立窗口。关闭窗口仍在托盘运行。按 `Esc` 逐层返回，按 `Ctrl+Q` 或从托盘菜单退出。其他操作见[键盘与辅助功能](docs/WINDOWS-UI-PARITY.md#键盘与辅助功能)。
+- 设置和记录保存在 `%LOCALAPPDATA%\SZUConnect`，账号保存在 Windows 凭据管理器，可在“设置 → 通用”中删除。
+- “设置 → 通用”提供通知和检查更新两个独立开关。默认自动检查 GitHub 正式版。用户查看更新说明并点“下载并安装”后，应用通过 HTTPS 下载 Windows x64 EXE 和独立签名，核对固定项目来源、长度、SHA-256 和项目签名，通过后才启动安装。用户也可前往 GitHub 手动下载。
 - 开机启动仅在用户启用设置后注册。
 
-Windows 可找回选定的已记住 Wi-Fi：开放网络使用临时连接，需要无线密码的网络使用 Windows 已保存的连接，不读取密码或改写无线配置。是否允许打开 Wi-Fi 电源单独设置。网络核验、权限及设备检查见[实机测试](WINDOWS-TESTING.md)。发行者使用自己的证书，并说明签名状态。
+自动找网只连接已记住且选定的 Wi-Fi。开放网络可用临时连接，加密网络使用 Windows 已保存的配置。应用不读取无线密码或改写无线配置。允许打开 Wi-Fi 的选项单独设置。网络核验、权限及设备检查见[实机测试](WINDOWS-TESTING.md)。
 
 ## 卸载
 
-普通安装在当前用户的卸载注册项中登记应用。系统“设置 → 应用 → 已安装的应用 → 深大随连 → 卸载”和应用内“设置 → 关于 → 卸载应用”打开同一原生确认窗口。
+普通安装在当前用户的卸载注册项中登记应用。系统“设置 → 应用 → 已安装的应用 → 深大随连 → 卸载”和应用内“设置 → 通用 → 卸载深大随连”打开同一原生确认窗口。
 
-卸载命令在创建正式运行时前处理。确认后正常退出应用，清理受管程序、所属快捷方式和开机启动项。默认保留账号及本机数据；勾选“同时删除已保存账号、设置、网络记忆和记录”后才清理凭据与数据目录。
+卸载命令在创建正式运行时前处理。确认后正常退出应用，清理受管程序、所属快捷方式和开机启动项。默认保留账号及本机数据。勾选“同时删除已保存账号、设置、网络记忆和记录”后才清理凭据与数据目录。
 
 删除前核对固定目录、清单及文件类型。遇到未知文件、链接、文件占用或权限错误时保留未完成部分，报告原因，允许重试。不扫描下载包、导出报告、源码或用户备份。
 
-卸载前先确认退出后清理程序能够运行。清理程序等待本轮卸载实例退出，再核对并删除其临时 EXE 和空目录；不创建计划任务，不调整脚本执行策略。
+卸载前先确认退出后清理程序能够运行。清理程序等待本轮卸载实例退出，再核对并删除其临时 EXE 和空目录。不创建计划任务，不调整脚本执行策略。
 
-自动卸载回归使用隔离目录、假账号和模拟数据，不接触正式凭据；临时清理程序就绪后，继续检查正式卸载所用的映像和目录校验。实机回归使用已备份的安装并保留本机数据，删除账号由用户确认。
+自动卸载回归使用隔离目录、假账号和模拟数据，不接触正式凭据。临时清理程序就绪后，继续检查正式卸载所用的映像和目录校验。实机回归使用已备份的安装并保留本机数据，删除账号由用户确认。
 
 ## Windows 本机验收
 

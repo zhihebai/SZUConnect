@@ -39,7 +39,7 @@ try {
     if ($process.ExitCode -ne 0) { throw "Native smoke failed (exit $($process.ExitCode)). Logs are retained in the report directory." }
     if (-not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) { throw 'Native smoke did not write its receipt.' }
     $receipt = (Read-SzuUtf8 $receiptPath) | ConvertFrom-Json
-    Assert-SzuReceipt $receipt $version
+    Assert-SzuReceipt $receipt $version -ReceiptPath $receiptPath
     $after = (Get-FileHash -LiteralPath $exe.Path -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($after -ne $exe.Sha256) { throw 'Executable changed during the smoke check.' }
     Write-Host "Native offline smoke passed: $receiptPath"

@@ -265,7 +265,9 @@
         {"do": "saveCredentials", "account": "fixture-A", "password": "pw-new"},
         {"do": "expect", "expect": {"paused": false, "holdCount": 0}},
         {"do": "advance", "seconds": 91},
-        {"do": "configure", "attempts": {"teaching": "success"}, "probes": ["offline", "online"]},
+        {"do": "configure", "attempts": {"teaching": "success"}, "probes": ["offline", "offline", "online"]},
+        {"do": "automaticRound", "count": 1},
+        {"do": "expect", "expect": {"submissionCount": 1}},
         {"do": "automaticRound", "count": 1},
         {"do": "expect", "expect": {"submissions": [["teaching", "fixture-A"], ["teaching", "fixture-A"]], "online": true, "paused": false}}
       ]
@@ -288,8 +290,8 @@
     },
     {
       "id": "AR-16",
-      "title": "固定区域的拒绝跨换网、休眠和相同内容再次保存仍保持",
-      "legacy": "preserved",
+      "title": "固定区域拒绝后，换网、休眠、重复保存和恢复均不解除限制，修正密码后才可重试",
+      "legacy": "changed",
       "initial": {"area": "teaching", "mode": "recover", "saved": ["fixture-A", "pw-a"], "trusted": false},
       "steps": [
         {"do": "configure", "discovery": {"teaching": "confirmed", "dormitory": "notChecked"}, "attempts": {"teaching": "rejected:unspecified"}},
@@ -302,7 +304,14 @@
         {"do": "expect", "expect": {"paused": true, "submissionCount": 1}},
         {"do": "resume"},
         {"do": "automaticRound", "count": 2},
-        {"do": "expect", "expect": {"paused": true, "submissionCount": 2}}
+        {"do": "expect", "expect": {"paused": true, "submissionCount": 1}},
+        {"do": "saveCredentials", "account": "fixture-A", "password": "pw-b"},
+        {"do": "expect", "expect": {"paused": false, "holdCount": 0, "submissionCount": 1}},
+        {"do": "configure", "attempts": {"teaching": "success"}, "probes": ["offline", "offline", "online"]},
+        {"do": "automaticRound", "count": 1},
+        {"do": "expect", "expect": {"submissionCount": 1}},
+        {"do": "automaticRound", "count": 1},
+        {"do": "expect", "expect": {"paused": false, "online": true, "submissionCount": 2}}
       ]
     }
   ]

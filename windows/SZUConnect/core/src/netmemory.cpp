@@ -257,7 +257,7 @@ std::optional<std::string> NetworkMemory::remember(const NetworkDescriptor& d, c
                 if (const auto prior = r.features.find(key); prior != r.features.end()) refreshed[key] = prior->second;
         r.features = std::move(refreshed);
         r.verified = now;
-        if (!area.empty()) r.area = area;
+        r.area = area;  // A new verification may have no reliable entry preference.
         // Proofs belong to this verification, not to any record being replaced.
         r.proof_teaching = pt;
         r.proof_dormitory = pd;

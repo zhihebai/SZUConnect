@@ -2,12 +2,14 @@
 // Cleanup probes run copies of this test executable; they never start the app,
 // inspect credentials, change registry values or use the network.
 #include "installation.hpp"
+#include "shared_copy.hpp"
 
 #include <windows.h>
 #include <winioctl.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -18,8 +20,10 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -53,6 +57,60 @@ void check(bool passed, const char* message) {
         std::printf("FAIL [%s]: %s\n", active_case, message);
     }
 }
+
+struct MaintenanceWindow {
+    using Mode = installation::MaintenanceCase;
+    std::atomic<Mode> mode{Mode::legacy};
+    UINT message = RegisterWindowMessageW(L"SZUConnect.Tests.SafeExit.v1");
+    std::wstring mutex = L"Local\\SZUConnect.Tests.SafeExit." + std::to_wstring(GetCurrentProcessId()) +
+                         L"." + std::to_wstring(std::random_device{}());
+    NativeHandle done{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    NativeHandle destroyed{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    unsigned received = 0, legacy_quits = 0;
+    bool acknowledged = false;
+
+    static LRESULT CALLBACK dispatch(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
+        if (msg == WM_NCCREATE)
+            SetWindowLongPtrW(window, GWLP_USERDATA,
+                reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams));
+        auto* self = reinterpret_cast<MaintenanceWindow*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (self && msg == self->message) {
+            ++self->received;
+            const auto mode = self->mode.load();
+            if (mode == Mode::legacy) return 0;
+            bool exit = false;
+            const auto reply = installation::reply_window_exit(self->mutex.c_str(), wp, lp,
+                mode != Mode::reject_probe, exit);
+            if (mode == Mode::reject_commit) self->mode.store(Mode::reject_probe);
+            if (exit) {
+                self->acknowledged = ReplyMessage(reply) != FALSE;
+                DestroyWindow(window);
+            }
+            return reply;
+        }
+        if (self && msg == WM_COMMAND) ++self->legacy_quits;
+        if (self && msg == WM_DESTROY) SetEvent(self->destroyed.value);
+        return DefWindowProcW(window, msg, wp, lp);
+    }
+
+    void listen(std::promise<HWND> created) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = dispatch;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"SZUConnect.Tests.MaintenanceWindow";
+        if (!RegisterClassW(&wc)) { created.set_value(nullptr); return; }
+        const auto window = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE,
+                                             nullptr, wc.hInstance, this);
+        created.set_value(window);
+        while (window && IsWindow(window) &&
+               MsgWaitForMultipleObjects(1, &done.value, FALSE, 8000, QS_SENDMESSAGE) == WAIT_OBJECT_0 + 1) {
+            MSG pending{};
+            PeekMessageW(&pending, window, 0, 0, PM_NOREMOVE);
+        }
+        if (window && IsWindow(window)) DestroyWindow(window);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    }
+};
 
 void write_file(const fs::path& path, const std::string& content) {
     fs::create_directories(path.parent_path());
@@ -428,6 +486,78 @@ int main(int argc, char** argv) {
             "invalid readiness token is rejected before resolving a real installation");
     });
 
+    test_case("an installed image waiting for a concurrent launch never starts a stale copy", [] {
+        using Action = szu::app::InstallationAction;
+        NativeHandle gate{CreateMutexW(nullptr, TRUE, nullptr)};
+        if (!gate.value) throw std::runtime_error("cannot create isolated launch gate");
+        auto check_gate = std::async(std::launch::async, [&] {
+            return std::pair{installation::contended_launch(gate.value, true, 0),
+                             installation::contended_launch(gate.value, false, 0)};
+        });
+        const auto [background, busy] = check_gate.get();
+        check(background == Action::handled && busy == Action::failed, "quiet background and bounded foreground contention");
+        check(ReleaseMutex(gate.value) != FALSE, "release isolated launch gate");
+        check(installation::contended_launch(gate.value, false, 0) == Action::activateOnly,
+              "foreground retry can only activate an existing instance");
+    });
+
+    test_case("maintenance rejects unconfirmed or stale exit requests without a legacy quit", [] {
+        using Case = installation::MaintenanceCase;
+        const auto idle = installation::maintenance_exchange(Case::idle);
+        check(idle.stopped && idle.accepted && idle.probes == 1 && idle.commits == 1 && !idle.stale_accepted,
+              "an idle process may exit once after a matching offer and a verified process exit");
+        for (const auto mode : {Case::legacy, Case::reject_probe, Case::missing_lock, Case::wrong_pid,
+                                Case::failed_send, Case::unknown_reply, Case::target_replaced}) {
+            const auto result = installation::maintenance_exchange(mode);
+            check(!result.stopped && !result.accepted && result.probes == 1 && !result.commits,
+                  "no exit is sent for an unverified instance or declined capability");
+        }
+        for (const auto mode : {Case::reject_commit, Case::expired, Case::unknown_command}) {
+            const auto result = installation::maintenance_exchange(mode);
+            check(!result.stopped && !result.accepted && result.commits == 1 && !result.stale_accepted,
+                  "a fresh draft, expired offer or unexpected command prevents exit and consumes the offer");
+        }
+        const auto delayed = installation::maintenance_exchange(Case::failed_exit);
+        check(!delayed.stopped && delayed.accepted && !delayed.stale_accepted,
+              "a reply alone cannot stand in for a verified normal process exit");
+    });
+
+    test_case("maintenance exchanges synchronous messages with a private window on another thread", [] {
+        using Case = installation::MaintenanceCase;
+        MaintenanceWindow fixture;
+        NativeHandle gate{CreateMutexW(nullptr, FALSE, fixture.mutex.c_str())};
+        if (!gate.value || GetLastError() == ERROR_ALREADY_EXISTS || !fixture.message ||
+            !fixture.done.value || !fixture.destroyed.value) {
+            check(false, "could not allocate private maintenance fixture");
+            return;
+        }
+        std::promise<HWND> created;
+        auto ready = created.get_future();
+        std::jthread receiver(&MaintenanceWindow::listen, &fixture, std::move(created));
+        const HWND window = ready.get();
+        check(window != nullptr, "message-only window is available");
+        const auto attempt = [&](Case mode) {
+            fixture.mode.store(mode);
+            return installation::request_window_exit(window, fixture.message, fixture.destroyed.value);
+        };
+        if (window) {
+            check(!attempt(Case::idle), "an unlocked mutex does not authorize an exit");
+            const bool locked = WaitForSingleObject(gate.value, 0) == WAIT_OBJECT_0;
+            check(locked, "test thread acquired its own gate");
+            if (locked) {
+                check(!attempt(Case::legacy), "legacy window stays open");
+                check(!attempt(Case::reject_probe), "an edit blocks maintenance");
+                check(!attempt(Case::reject_commit), "a draft appearing after an offer prevents exit");
+                check(attempt(Case::idle), "an idle receiver replies before destroying the test window");
+                ReleaseMutex(gate.value);
+            }
+        }
+        SetEvent(fixture.done.value);
+        receiver.join();
+        check(fixture.received == 7 && fixture.legacy_quits == 0 && fixture.acknowledged,
+              "five probes, two commits, one acknowledgement and no normal quit commands");
+    });
+
     test_case("SHA-256 has known file results", [] {
         Fixture fixture;
         const auto path = fixture.base / L"hash-input.txt";
@@ -545,6 +675,11 @@ int main(int argc, char** argv) {
         check(result.activation_calls == 1, "identical payload activates the existing managed instance");
         check(result.stop_calls == 0 && result.apply_calls == 0 && result.restore_calls == 0 &&
             result.launch_calls == 0 && result.restart_calls == 0, "existing managed instance is never stopped, rewritten or relaunched");
+        fixture.hooks.background = true;
+        const auto quiet = installation::run_transaction(fixture.hooks);
+        check(quiet.success && !quiet.activation_calls && !quiet.launch_calls && !quiet.stop_calls &&
+            !quiet.apply_calls && !quiet.restart_calls && snapshot(fixture.current()) == before,
+            "a background launch with an identical running payload stays silent");
     });
 
     test_case("same payload still migrates a legacy or absent instance", [] {
@@ -588,6 +723,7 @@ int main(int argc, char** argv) {
         fixture.hooks.stop_old_succeeds = false;
         const auto result = installation::run_transaction(fixture.hooks);
         rejected(result);
+        check(result.error_key == "installation.closeFailed", "exit refusal gives a manual retry path");
         check(result.stop_calls == 1 && result.apply_calls == 0 && result.launch_calls == 0 &&
             result.restore_calls == 0 && result.restart_calls == 0, "failed normal exit cannot proceed to link changes or launch");
         check(snapshot(fixture.current()) == before, "old instance exit failure preserves every installed payload byte");
@@ -622,6 +758,9 @@ int main(int argc, char** argv) {
         check(result.restore_calls == 1, "failed link restoration is attempted once");
         check(snapshot(fixture.current()) == before && installation::owned_payload(fixture.current()),
             "link restoration failure does not leave the new payload installed");
+        check(!fs::exists(fixture.previous()) && result.error_key == "installation.restoreFailed" &&
+              result.message_key == "maintenance.recoveryRequired",
+              "a version restored in place is no longer a separate backup");
     });
 
     for (const bool bad_marker : {true, false}) {
@@ -690,6 +829,106 @@ int main(int argc, char** argv) {
         check(snapshot(fixture.previous()) == second, "latest complete old payload replaces the earlier owned backup");
     });
 
+    test_case("a protected backup remains complete and can be rotated after release", [] {
+        enum class Block { sharedFile, readOnly, sharedDirectory };
+        for (auto block : {Block::sharedFile, Block::readOnly, Block::sharedDirectory}) {
+            Fixture fixture;
+            if (!fixture.install()) return;
+            fixture.write_source("second");
+            if (!fixture.install()) return;
+            const auto before = snapshot(fixture.hooks.root);
+            const auto second = snapshot(fixture.current());
+            const auto directory = fixture.previous() / L"开源许可";
+            const auto file = directory / L"curl-COPYING.txt";
+            const auto attrs = GetFileAttributesW(file.c_str());
+            fixture.write_source("third");
+            NativeHandle locked;
+            if (block == Block::readOnly) {
+                if (attrs == INVALID_FILE_ATTRIBUTES || !SetFileAttributesW(file.c_str(), attrs | FILE_ATTRIBUTE_READONLY))
+                    throw std::runtime_error("cannot mark isolated license read-only");
+            } else {
+                const bool folder = block == Block::sharedDirectory;
+                locked.value = CreateFileW((folder ? directory : file).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                           nullptr, OPEN_EXISTING, folder ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (locked.value == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot lock an isolated backup");
+            }
+            const auto result = installation::run_transaction(fixture.hooks);
+            locked.close();
+            if (block == Block::readOnly) {
+                check((GetFileAttributesW(file.c_str()) & FILE_ATTRIBUTE_READONLY) != 0, "installer does not remove read-only protection");
+                check(SetFileAttributesW(file.c_str(), attrs) != FALSE, "release isolated read-only fixture");
+            }
+            rejected(result);
+            check(result.error_key == "installation.backupFailed" && result.apply_calls == 0 && result.launch_calls == 0,
+                  "cannot publish over an inaccessible backup");
+            check(snapshot(fixture.hooks.root) == before && installation::owned_payload(fixture.previous()),
+                  "old executable, documents, manifest and active installation all survive backup failure");
+            check(installation::run_transaction(fixture.hooks).success && snapshot(fixture.previous()) == second,
+                  "retry after releasing the backup succeeds without manual repairs");
+        }
+    });
+    test_case("a protected file during rollback reports only an actual backup", [] {
+        for (const bool upgrade : {false, true}) {
+            Fixture fixture;
+            if (upgrade && !fixture.install()) return;
+            const auto before = snapshot(fixture.current());
+            if (upgrade) fixture.write_source("second");
+            fixture.hooks.ready_succeeds = false;
+            NativeHandle locked;
+            fixture.hooks.before_launch = [&] {
+                locked.value = CreateFileW((fixture.documents() / L"LICENSE").c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (locked.value == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot lock isolated published license");
+            };
+            const auto result = installation::run_transaction(fixture.hooks);
+            locked.close();
+            rejected(result);
+            check(result.error_key == "installation.restoreFailed" && result.restart_calls == 0,
+                  "rollback reports the blocked restoration and never starts the wrong version");
+            check(installation::owned_payload(fixture.current()), "the blocked installation remains intact");
+            if (upgrade) {
+                check(snapshot(fixture.previous()) == before && installation::owned_payload(fixture.previous()) &&
+                      result.message_key == "installation.rollbackFailed",
+                      "the displaced version is still available after the blocked rollback");
+            } else {
+                check(!fs::exists(fixture.previous()) && result.message_key == "maintenance.recoveryRequired",
+                      "a blocked first rollback has no backup");
+            }
+            fixture.hooks.before_launch = {};
+            fixture.hooks.ready_succeeds = true;
+            check(installation::run_transaction(fixture.hooks).success, "an identical retry can launch the intact program");
+        }
+    });
+    test_case("the active payload or sole recovery backup prevents downgrade before mutation", [] {
+        using Version = std::array<unsigned short, 4>;
+        for (bool interrupted : {false, true}) {
+            Fixture fixture;
+            if (!fixture.install()) return;
+            if (interrupted) fs::rename(fixture.current(), fixture.previous());
+            const auto expected = (interrupted ? fixture.previous() : fixture.current()) / L"SZUConnect.exe";
+            const auto before = snapshot(fixture.hooks.root);
+            fixture.write_source("candidate");
+            Version candidate{1, 2, 0, 35};
+            bool unreadable = false;
+            fixture.hooks.read_version = [&](const fs::path& path) -> std::optional<Version> {
+                if (path == fixture.hooks.source_executable) return candidate;
+                check(path == expected, "version check uses the existing managed payload before any recovery rename");
+                if (unreadable) return std::nullopt;
+                return Version{1, 2, 0, 36};
+            };
+            const auto older = installation::run_transaction(fixture.hooks);
+            check(!older.success && older.error_key == "installation.newerInstalled" && older.stop_calls == 0 &&
+                  snapshot(fixture.hooks.root) == before, "a lower build cannot displace the last valid payload");
+            candidate = Version{1, 2, 0, 37};
+            unreadable = true;
+            const auto unknown = installation::run_transaction(fixture.hooks);
+            check(!unknown.success && unknown.error_key == "installation.unrecognizedFiles" && unknown.stop_calls == 0 &&
+                  snapshot(fixture.hooks.root) == before, "an unreadable baseline cannot authorize an upgrade");
+            unreadable = false;
+            check(installation::run_transaction(fixture.hooks).success && installation::owned_payload(fixture.previous()),
+                  "a newer build may recover the interrupted installation");
+        }
+    });
     test_case("interrupted rename recovers from complete previous", [] {
         Fixture fixture;
         if (!fixture.install()) return;
@@ -706,6 +945,143 @@ int main(int argc, char** argv) {
     test_case("publish failure restores old payload", [] { interrupted_upgrade(FailurePoint::after_publish, true, true); });
     test_case("launch failure restores old payload", [] { interrupted_upgrade(FailurePoint::none, false, true); });
     test_case("readiness failure restores old payload", [] { interrupted_upgrade(FailurePoint::none, true, false); });
+
+    test_case("a new process declining exit must not invent a backup", [] {
+        enum class Install { first, identical, upgrade };
+        for (auto mode : {Install::first, Install::identical, Install::upgrade}) {
+            Fixture fixture;
+            if (mode != Install::first && !fixture.install()) return;
+            const auto before = snapshot(fixture.current());
+            if (mode == Install::upgrade) fixture.write_source("second");
+            fixture.hooks.ready_succeeds = false;
+            fixture.hooks.stop_new_succeeds = false;
+            const auto result = installation::run_transaction(fixture.hooks);
+            rejected(result);
+            check(result.launch_calls == 1 && result.stop_new_calls == 1 && result.restart_calls == 0 &&
+                  result.restore_calls == 1 && installation::owned_payload(fixture.current()),
+                  "a live child retains the complete current payload without a forced exit or restart");
+            if (mode == Install::upgrade) {
+                check(result.error_key == "installation.closeFailedBackupRetained" && result.message_key == "installation.rollbackFailed" &&
+                      installation::owned_payload(fixture.previous()) && snapshot(fixture.previous()) == before,
+                      "a displaced version remains available when the installer reports its backup");
+            } else {
+                check(!fs::exists(fixture.previous()) && result.error_key == "installation.closeFailed" &&
+                      result.message_key == "maintenance.exitRequired",
+                      mode == Install::first ? "first launch refusal has no backup" : "same-version refusal has no backup");
+            }
+            fixture.hooks.ready_succeeds = true;
+            fixture.hooks.stop_new_succeeds = true;
+            check(installation::run_transaction(fixture.hooks).success,
+                  "a later retry can use the managed installation after normal exit");
+        }
+    });
+
+    test_case("a damaged backup cannot be advertised on exit refusal", [] {
+        Fixture fixture;
+        if (!fixture.install()) return;
+        fixture.write_source("second");
+        fixture.hooks.ready_succeeds = false;
+        fixture.hooks.stop_new_succeeds = false;
+        const auto manifest = fixture.previous() / L"INSTALLATION-MANIFEST.txt";
+        fixture.hooks.before_launch = [&] { write_file(manifest, "changed during startup\n"); };
+        const auto result = installation::run_transaction(fixture.hooks);
+        rejected(result);
+        check(result.message_key == "maintenance.keepDirectory" && result.stop_new_calls == 1 &&
+              result.restart_calls == 0 && installation::owned_payload(fixture.current()) &&
+              !installation::owned_payload(fixture.previous()) && read_file(manifest) == "changed during startup\n",
+              "a failed exit leaves both directories untouched without claiming a usable backup");
+    });
+
+    test_case("rollback preserves both directories if the displaced version changed", [] {
+        enum class Change { manifest, executable, legacyLayout, replacement, refusedExit };
+        for (const auto change : {Change::manifest, Change::executable, Change::legacyLayout,
+                                  Change::replacement, Change::refusedExit}) {
+            Fixture fixture;
+            if (!fixture.install()) return;
+            if (change == Change::legacyLayout) fixture.use_legacy_documents();
+            fixture.write_source("second");
+            fixture.hooks.ready_succeeds = false;
+            fixture.hooks.stop_new_succeeds = change != Change::refusedExit;
+            Snapshot before;
+            fixture.hooks.before_launch = [&] {
+                const auto manifest = fixture.previous() / L"INSTALLATION-MANIFEST.txt";
+                const auto executable = fixture.previous() / L"SZUConnect.exe";
+                if (change == Change::manifest) write_file(manifest, "changed during startup\n");
+                if (change == Change::executable) write_file(executable, "damaged test payload\n");
+                if (change == Change::legacyLayout) {
+                    fs::rename(fixture.previous() / L"说明与许可", fixture.previous() / L"开源许可");
+                    check(installation::owned_payload(fixture.previous()), "the altered layout still matches the file hashes");
+                }
+                if (change == Change::replacement || change == Change::refusedExit) {
+                    write_file(executable, read_file(fixture.executable()));
+                    write_file(manifest, read_file(fixture.manifest()));
+                    check(installation::owned_payload(fixture.previous()), "the substituted version has a consistent manifest");
+                }
+                before = snapshot(fixture.hooks.root);
+            };
+            const auto result = installation::run_transaction(fixture.hooks);
+            rejected(result);
+            check(result.stop_new_calls == 1 && result.restore_calls == 1 && !result.restart_calls,
+                  "a changed backup cannot authorize a restart");
+            if (change == Change::refusedExit) {
+                check(result.error_key == "installation.closeFailed" && result.message_key == "maintenance.exitRequired",
+                      "a substitute cannot be reported as the displaced version after exit refusal");
+            } else {
+                const bool broken = change == Change::manifest || change == Change::executable;
+                check(result.error_key == "installation.restoreFailed" && result.message_key ==
+                      (broken ? "maintenance.keepDirectory" : "maintenance.recoveryRequired"),
+                      "a changed backup cannot authorize a backup claim");
+            }
+            check(snapshot(fixture.hooks.root) == before && installation::owned_payload(fixture.current()),
+                  "a damaged or replaced backup cannot displace a complete new version");
+        }
+    });
+
+    test_case("same-version recovery does not restart a changed program", [] {
+        Fixture fixture;
+        if (!fixture.install()) return;
+        fixture.hooks.ready_succeeds = false;
+        fixture.hooks.before_launch = [&] { write_file(fixture.executable(), "damaged test payload\n"); };
+        const auto result = installation::run_transaction(fixture.hooks);
+        rejected(result);
+        check(!result.restart_calls && result.message_key == "maintenance.keepDirectory" &&
+              read_file(fixture.executable()) == "damaged test payload\n",
+              "a previously verified program must still be intact at restart");
+    });
+
+    test_case("blocked recovery offers an installed shortcut only when both remain usable", [] {
+        enum class State { usable, noShortcut, uninstall, background, damagedCurrent, damagedMarker, first };
+        for (const auto state : {State::usable, State::noShortcut, State::uninstall, State::background,
+                                 State::damagedCurrent, State::damagedMarker, State::first}) {
+            Fixture fixture;
+            if (state != State::first && !fixture.install()) return;
+            if (state != State::noShortcut) fixture.hooks.start_menu_arguments = L"";
+            if (state == State::uninstall) fixture.hooks.start_menu_arguments = L"--uninstall";
+            if (state == State::background) fixture.hooks.start_menu_arguments = L"--background";
+            fixture.hooks.stop_new_succeeds = state != State::first;
+            fixture.write_source("second");
+            fixture.hooks.ready_succeeds = false;
+            Snapshot retained;
+            fixture.hooks.before_launch = [&] {
+                write_file(fixture.previous() / L"INSTALLATION-MANIFEST.txt", "damaged fixture\n");
+                if (state == State::damagedCurrent)
+                    write_file(fixture.manifest(), "unrecognized program\n");
+                if (state == State::damagedMarker) write_file(fixture.hooks.root / L"installation.id", "invalid marker\n");
+                retained = snapshot(fixture.hooks.root);
+            };
+            const auto outcome = installation::run_transaction(fixture.hooks);
+            rejected(outcome);
+            const auto expected = state == State::usable ? "maintenance.openInstalled" : "maintenance.keepDirectory";
+            check(outcome.message_key == expected && !outcome.restart_calls,
+                  "an invalid installation root does not give unverified launch or retry advice");
+            if (state == State::first) fixture.hooks.start_menu_arguments.reset();
+            fixture.hooks.before_launch = {};
+            const auto retry = installation::run_transaction(fixture.hooks);
+            check(!retry.success && retry.message_key == expected && retry.error_key == "installation.unrecognizedFiles" &&
+                  !retry.stop_calls && !retry.launch_calls && !retry.restart_calls && snapshot(fixture.hooks.root) == retained,
+                  "repeating a blocked installation preserves the files and gives the same recovery advice");
+        }
+    });
 
     const std::array first_failures{
         std::pair{FailurePoint::after_stage, "first stage failure"},
@@ -941,6 +1317,7 @@ int main(int argc, char** argv) {
         if (!fixture.install()) return;
         const auto data = fixture.base / L"本机数据";
         write_file(data / L"settings.json", "saved offline settings\n");
+        write_file(data / L"update-preferences.json", "saved offline notification preferences\n");
         write_file(data / L"unrecognized-user-file.txt", "keep this user file\n");
         const auto before = snapshot(data);
         installation::UninstallHooks hooks{fixture.hooks.root, data};
@@ -954,7 +1331,7 @@ int main(int argc, char** argv) {
         Fixture fixture;
         if (!fixture.install()) return;
         const auto data = fixture.base / L"本机数据";
-        for (const auto* name : {L"settings.json", L"recovery.json", L"network-memory.json", L"network-labels.json", L"wifi-recovery.json",
+        for (const auto* name : {L"settings.json", L"update-preferences.json", L"recovery.json", L"network-memory.json", L"network-labels.json", L"wifi-recovery.json",
             L"websites.json", L"events.json", L"health.json", L"proxy-assistant.backup", L"events.json.corrupt-20261018-123456",
             L"settings.json.tmp-123-456", L"proxy-assistant.backup.tmp-123-456", L"websites.json.corrupt-123-456-1", L"websites.json.corrupt-123-456-1.tmp-123-789"})
             write_file(data / name, "isolated fake data only\n");
@@ -980,7 +1357,73 @@ int main(int argc, char** argv) {
         installation::UninstallHooks hooks{fixture.hooks.root, data}; hooks.remove_data = true; hooks.erase_succeeds = false;
         const auto result = installation::run_uninstall_transaction(hooks);
         check(!result.success && result.erase_calls == 1 && result.cleanup_calls == 0, "failed erasure retains the uninstall registration for retry");
+        check(result.progress_key.empty(), "a failed credential operation never claims that credentials were erased");
         check(snapshot(data) == before && snapshot(fixture.hooks.root) == program, "credential failure does not partially uninstall or clear settings");
+    });
+    test_case("inaccessible data cannot be reported as absent or fully removed", [] {
+        for (unsigned denied : {1u, 2u, 3u}) {
+            Fixture fixture; if (!fixture.install()) return;
+            const auto data = fixture.base / L"data";
+            write_file(data / L"events.json", "isolated records\n");
+            const auto program = snapshot(fixture.hooks.root);
+            installation::UninstallHooks hooks{fixture.hooks.root, data};
+            hooks.remove_data = true; hooks.deny_data_inspection = denied;
+            const auto result = installation::run_uninstall_transaction(hooks);
+            check(!result.success && result.error_key == "uninstall.dataFailed" &&
+                  result.cleanup_calls == 0 && snapshot(fixture.hooks.root) == program,
+                  "access denied during inventory, removal or verification retains the program for retry");
+            check(result.erase_calls == (denied == 1 ? 0 : 1) &&
+                  result.progress_key == (denied == 1 ? "" : "uninstall.accountRemoved"),
+                  "only confirmed progress is reported on access denied");
+            check(fs::exists(data / L"events.json") == (denied == 1) && fs::exists(data) == (denied != 3),
+                  "isolated storage reflects the stage at which inspection was denied");
+        }
+    });
+    test_case("confirmed missing data directory permits explicit credential removal", [] {
+        Fixture fixture; if (!fixture.install()) return;
+        installation::UninstallHooks hooks{fixture.hooks.root, fixture.base / L"absent" / L"data"};
+        hooks.remove_data = true;
+        const auto result = installation::run_uninstall_transaction(hooks);
+        check(result.success && result.erase_calls == 1 && result.cleanup_calls == 1 && !fs::exists(hooks.data_root),
+              "an absent parent is not an access failure and does not require creating any directory");
+    });
+    test_case("data cleanup failure reports prior credential removal without claiming full data removal", [] {
+        for (bool directory : {false, true}) {
+            Fixture fixture; if (!fixture.install()) return;
+            const auto data = fixture.base / L"data";
+            write_file(data / L"settings.json", "isolated settings\n");
+            const auto program = snapshot(fixture.hooks.root);
+            installation::UninstallHooks hooks{fixture.hooks.root, data};
+            hooks.remove_data = true; hooks.fail_data_file = !directory; hooks.fail_data_directory = directory;
+            const auto result = installation::run_uninstall_transaction(hooks);
+            check(!result.success && result.erase_calls == 1 && result.cleanup_calls == 0 &&
+                  result.error_key == "uninstall.dataFailed" && result.progress_key == "uninstall.accountRemoved",
+                  "data failure is distinguished from account removal");
+            check(szu::copy::contains(result.progress_key) && result.message.find(L"\n\n") != std::wstring::npos &&
+                  result.message.ends_with(L"已清除保存的账号。部分本机数据可能已删除。"), "both the original guidance and the account warning reach the final dialog");
+            check(snapshot(fixture.hooks.root) == program && fs::exists(data) && fs::is_empty(data) == directory,
+                  "the installation and any remaining data survive a data cleanup failure");
+        }
+    });
+    test_case("late failures report full data removal even if program restoration fails", [] {
+        enum class Failure { payload, restore, integration };
+        for (auto failure : {Failure::payload, Failure::restore, Failure::integration}) {
+            Fixture fixture; if (!fixture.install()) return;
+            const auto data = fixture.base / L"data";
+            write_file(data / L"events.json", "isolated records\n");
+            const auto program = snapshot(fixture.hooks.root);
+            installation::UninstallHooks hooks{fixture.hooks.root, data};
+            hooks.remove_data = true; hooks.fail_after_first_payload_file = failure != Failure::integration;
+            hooks.cleanup_succeeds = failure != Failure::integration; hooks.fail_restore = failure == Failure::restore;
+            const auto result = installation::run_uninstall_transaction(hooks);
+            check(!result.success && result.erase_calls == 1 && !fs::exists(data) &&
+                  result.error_key == (hooks.fail_restore ? "uninstall.restoreFailed" : "uninstall.failed") &&
+                  result.progress_key == "uninstall.dataRemoved", "rollback preserves error and data removal evidence separately");
+            check(szu::copy::contains(result.progress_key) && result.message.find(L"\n\n") != std::wstring::npos &&
+                  result.message.ends_with(L"已清除保存的账号和本机数据。"), "the dialog does not imply that restoring the program restores user data");
+            check((snapshot(fixture.hooks.root) == program) == !hooks.fail_restore,
+                  "program rollback follows the selected fault independently of data deletion");
+        }
     });
     test_case("data lock prevents credential erasure and program removal", [] {
         Fixture fixture; if (!fixture.install()) return;
@@ -1026,6 +1469,7 @@ int main(int argc, char** argv) {
         installation::UninstallHooks hooks{fixture.hooks.root, fixture.base / L"data"}; hooks.cleanup_succeeds = false;
         const auto result = installation::run_uninstall_transaction(hooks);
         check(!result.success && result.cleanup_calls == 1 && snapshot(fixture.hooks.root) == before, "integration failure retains a runnable uninstaller for retry");
+        check(result.progress_key.empty() && result.erase_calls == 0, "default removal never reports an account or data deletion");
     });
     test_case("legacy license directory can be uninstalled safely", [] {
         Fixture fixture; if (!fixture.install()) return; fixture.use_legacy_documents();

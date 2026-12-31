@@ -3,6 +3,7 @@
 // which block on the injected ConnectionService. Stale results can never publish: every
 // operation owns a policy ticket and a CancelToken, and loses both on cancel/path change.
 #pragma once
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -18,6 +19,12 @@
 #include "szu/types.hpp"
 
 namespace szu {
+
+inline constexpr double kReportFreshSeconds = 300;
+inline bool report_is_fresh(std::optional<double> stamp, double now) {
+    return stamp && std::isfinite(*stamp) && std::isfinite(now) && *stamp >= 0 && *stamp <= now &&
+        now - *stamp < kReportFreshSeconds;
+}
 
 class CancelToken {
 public:
@@ -90,13 +97,21 @@ struct PathSnapshot {
     std::vector<physical::Route> physical_candidates;
 };
 
+bool repair_portal_prompt(CampusArea choice, const ConnectivityReport& report, bool bound);
+
 struct EngineSnapshot {
+    bool repair_only() const;
+    bool repair_login_allowed() const;
+    bool can_preflight_login(double now) const;
     EngineStatus status = EngineStatus::idle;
     std::optional<Diagnosis> diagnosis;
     std::optional<ConnectivityReport> last_report;
     bool online = false;
     bool busy = false;
     std::optional<OperationKind> busy_kind;
+    // RAM-only completion marker for observers that coalesce busy and idle updates.
+    std::uint64_t completed_automatic_id = 0;
+    bool automatic_recovery_verified = false;
     MonitoringMode mode = MonitoringMode::manual;
     CampusArea area = CampusArea::automatic;
     ProbeMode probe_mode = ProbeMode::quick;
@@ -110,7 +125,9 @@ struct EngineSnapshot {
     std::optional<HoldReason> pause_reason;
     std::vector<Hold> holds;
     std::optional<double> cooldown_remaining;
+    std::optional<int> manual_recheck_seconds;
     bool trusted = false;
+    std::uint64_t trust_revision = 0;
     bool can_trust = false;
     bool multiple_networks = false; // physical route ambiguity; never resolved by granting trust
     bool network_available = false;
@@ -124,6 +141,13 @@ struct EngineSnapshot {
     std::optional<LoginAttempt> last_attempt;
     std::optional<CampusArea> last_success_area;
     std::optional<CampusDiscovery> last_discovery;
+    std::optional<double> checked_at, current_attempt_at, current_verification_at;
+    bool recovery_write_failed = false;
+    bool recovery_unreadable = false;
+    bool recovery_repairable = false;
+    bool recovery_repaired = false;
+    bool submission_pending = false;
+    bool can_recheck_tls = false, can_release_tls = false;
     int next_check_seconds = 30;
     std::uint64_t epoch = 1;
     std::optional<std::uint64_t> generation;
@@ -135,7 +159,9 @@ struct EngineSnapshot {
     bool required_campus_confirmed = false;
     Discovery required_campus_verification = Discovery::notChecked;
     bool needs_selection = false;
-    std::uint64_t discovery_revision = 0;
+    bool dormitory_required = false;
+    std::uint64_t discovery_revision = 0, report_revision = 0;
+    bool can_login_and_remember = false;
     bool can_remember = false;         // an idle, reliable path may start fresh credential-free verification
     bool verifying_memory = false;
     bool verifying_campus = false;
@@ -176,6 +202,7 @@ public:
     // ---- configuration (any thread) ----
     void configure(MonitoringMode mode, CampusArea area, ProbeMode probe, std::optional<Credentials> saved);
     bool restore_recovery(const std::optional<std::string>& journal);
+    bool repair_recovery(const std::function<bool(const std::string&)>& replace);
     void set_mode(MonitoringMode mode);
     void set_area(CampusArea area);
     void set_probe_mode(ProbeMode mode);
@@ -187,9 +214,11 @@ public:
     SaveResult save_draft();
     bool delete_account();  // cancels old work; a vault failure pauses automatic login and remains retryable
     void pause_auto_login();
-    void resume_auto_login();
+    bool resume_auto_login();
+    bool release_tls_hold(const EngineSnapshot& before);
     bool trust_current_network();
     void revoke_trust();
+    bool revoke_current_trust(const EngineSnapshot& expected);
     // ---- network memory ----
     bool restore_memory(const std::optional<std::string>& text);  // false: unreadable / unknown schema (keep the file)
     enum class RememberResult { remembered, needsProof, unreliable, readOnly, unreadable, nameConflict, failed, busy, cancelled };
@@ -238,8 +267,25 @@ public:
     void set_sleeping(bool sleeping);
 
     // ---- operations (worker thread; blocking). false = not admitted ----
+    struct ManualLoginContext {
+        std::uint64_t epoch, draft, account, memory, discovery, report;
+        CampusArea area;
+        MonitoringMode mode;
+        bool operator==(const ManualLoginContext&) const = default;
+    };
+    ManualLoginContext manual_login_context() const;
+    enum class LoginPurpose { standard, preflight, forced, rememberNetwork };
+    bool connect(const ManualLoginContext& expected, LoginPurpose purpose, const std::function<bool()>& claim);
+    bool connect(const ManualLoginContext& expected, bool force, const std::function<bool()>& claim);
     bool connect();                 // probe; log in only when needed and allowed
     bool check();                   // probe only; never authenticates
+    bool check_complete();          // probe once without changing the selected mode
+    struct CheckRequest {
+        std::uint64_t id, epoch;
+        std::function<bool()> claim;
+    };
+    bool check_once(std::optional<ProbeMode> scope, const CheckRequest& request);
+    bool cancel_check(std::uint64_t id);
     bool connect_even_if_online();  // explicit forced login after an online probe
     bool automatic_round();
     void cancel();
@@ -247,10 +293,12 @@ public:
 
     // ---- queries (any thread) ----
     EngineSnapshot snapshot() const;
+    std::optional<double> checked_at() const;
     bool paused() const;
     AutoLoginState auto_login_state() const;
     int next_check_delay() const;
     Credentials draft() const;
+    bool draft_matches_saved() const;
 
 private:
     static constexpr double kCampusServiceRefreshSeconds = 15 * 60;
@@ -261,6 +309,22 @@ private:
         std::optional<physical::Route> route;
         bool operator==(const CampusServiceContext&) const = default;
     };
+    // Never restored from the journal. Only a verified submission can create a new window.
+    struct EarlyRecovery {
+        CampusServiceContext context;
+        CampusArea target;
+        std::string record;
+        std::uint64_t credentials, draft, trust, revision;
+        double success_at;
+        std::optional<double> last_signal;
+    };
+    std::optional<EarlyRecovery> early_;
+    std::uint64_t recovery_revision_ = 0;
+    bool fast_recheck_ = false, manual_recheck_ = false;
+    void invalidate_early_locked();
+    bool fast_recheck_allowed_locked() const;
+    bool matches_success_locked(const EarlyRecovery& success) const;
+    bool observe_early_locked(const ConnectivityReport& report, bool automatic);
     struct CampusServiceRetry {
         CampusServiceContext context;
         double after = 0;
@@ -276,8 +340,11 @@ private:
         unsigned failures = 0;
         double after = 0;
     };
-    bool run(OperationKind kind, bool may_authenticate, bool force);
-    void perform(const ConnectionPolicy::Operation& op, const CancelToken& token, bool may_authenticate, bool force);
+    bool run(OperationKind kind, bool request_authentication, LoginPurpose purpose, std::optional<ProbeMode> check_mode = std::nullopt,
+             const ManualLoginContext* expected = nullptr, const std::function<bool()>& claim = {},
+             const CheckRequest* request = nullptr);
+    void perform(const ConnectionPolicy::Operation& op, const CancelToken& token, bool may_authenticate, LoginPurpose purpose,
+                 std::optional<ProbeMode> check_mode, const ManualLoginContext* expected);
     void confirm_remembered_campus_service(const ConnectionPolicy::Operation& op, const CancelToken& token,
                                           const ConnectivityReport& report, std::uint64_t memory_generation);
     void flush();
@@ -285,7 +352,13 @@ private:
     double now() const { return hooks_.now(); }
 
     // helpers; caller holds mutex_
-    bool persist_recovery_locked(bool require_write = false);
+    ManualLoginContext manual_login_context_locked() const;
+    EngineSnapshot snapshot_locked() const;
+    bool persist_recovery_locked(bool require_write = false,
+                                 const std::function<bool(const std::string&)>& replace = {});
+    std::optional<std::string> teaching_memory_token_locked() const;
+    bool can_recheck_tls_locked() const;
+    bool can_release_tls_locked() const;
     bool paused_locked() const;
     std::optional<HoldReason> pause_reason_locked() const;
     AutoLoginState auto_login_locked() const;
@@ -318,6 +391,8 @@ private:
     bool preparation_retry_current_locked(CampusArea target) const;
     std::string remember_blocker_locked() const;
     RememberResult remember_rejection_locked() const;
+    bool new_network_locked() const;
+    RememberResult remember_verified_locked(CampusArea scope, const std::vector<std::string>& merging);
     bool owns_remember_locked(const RememberRequest& request) const;
     void touch_memory_locked(CampusArea area, bool authenticated = false);
     bool owns_campus_verification_locked(const CampusVerificationRequest& request) const;
@@ -333,9 +408,13 @@ private:
     const bool read_only_;
     mutable std::mutex mutex_;
     ConnectionPolicy policy_;
+    std::uint64_t completed_automatic_id_ = 0;
+    std::uint64_t verified_recovery_id_ = 0;
+    std::uint64_t active_check_id_ = 0;
     CancelToken token_;
     EngineStatus status_ = EngineStatus::idle;
     std::optional<ConnectivityReport> last_report_;
+    std::optional<double> checked_at_;
     bool online_ = false;
     int consecutive_partial_ = 0;
     int consecutive_transport_passes_ = 0;
@@ -346,6 +425,7 @@ private:
     ProbeMode probe_mode_ = ProbeMode::quick;
     std::optional<Credentials> saved_;
     Credentials draft_;
+    std::uint64_t draft_revision_ = 0, report_revision_ = 0;
     std::uint64_t generation_ = 0;
     std::uint64_t epoch_ = 1;
     std::optional<std::string> identity_;
@@ -363,12 +443,24 @@ private:
     bool full_check_pending_ = false;
     bool offer_forced_login_ = false;
     std::optional<LoginAttempt> last_attempt_;
+    std::optional<double> current_attempt_at_, current_verification_at_;
+    bool recovery_write_failed_ = false;
+    struct TlsHold {
+        std::string memory;
+        std::uint64_t account;
+        CampusServiceContext context{};
+        std::optional<double> verified_at = std::nullopt;
+        std::uint64_t discovery = 0, draft = 0;
+    };
+    std::optional<TlsHold> tls_hold_;
     std::optional<CampusArea> last_success_area_;
     std::optional<CampusDiscovery> last_discovery_;
     std::vector<std::string> pending_events_;
     bool pending_change_ = false;
     bool recovery_initialized_ = false;
     bool recovery_write_blocked_ = false;
+    bool recovery_repairable_ = false;
+    bool recovery_repaired_ = false;
     bool recovery_submission_pending_ = false;
     std::optional<double> recovery_deadline_wall_;
     struct RecoveryHold {
@@ -382,6 +474,8 @@ private:
         std::uint64_t generation;
         std::optional<double> not_before;
         std::vector<RecoveryHold> holds;
+        std::optional<std::string> teaching_tls = std::nullopt;
+        bool repaired = false;
         bool operator==(const RecoveryJournal&) const = default;
     };
     std::optional<RecoveryJournal> last_recovery_journal_;

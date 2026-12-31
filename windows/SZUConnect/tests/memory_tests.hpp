@@ -926,7 +926,9 @@ inline void records_range_tests(Harness& t) {
     const std::string invalid = "{\"schemaVersion\":1,\"samples\":[{\"date\":\"2026-09-29T08:30:00Z\",\"online\":true,\"websiteTotal\":2,\"websitePassed\":3}]}";
     const auto bad = records::HealthLog::from_json(invalid);
     t.check(bad && bad->items()[0].site_total == -1 && bad->items()[0].site_passed == -1, "impossible counts are dropped, not trusted");
-    const std::string exported = json::serialize(records::diagnostics_export(records::ExportContext{}, log, records::EventLog{}));
+    records::ExportContext export_context;
+    export_context.now = log.items().back().time;
+    const std::string exported = json::serialize(records::diagnostics_export(export_context, log, records::EventLog{}));
     t.check(exported.find("http") == std::string::npos && exported.find("websiteTotal") != std::string::npos, "export carries counts but no address");
 }
 

@@ -31,6 +31,7 @@ public:
     virtual compat::Input proxy_config_check(bool proxy, const std::string& tunnel, const CancelToken& token) { return compatibility(proxy, tunnel, token); }
     virtual win::Storage::ReadStatus read(const wchar_t*, std::string&) = 0;
     virtual bool write(const wchar_t*, const std::string&) = 0;
+    virtual bool replace_recovery(const std::string&, const std::string&) { return false; }
     virtual bool write_preserving(const wchar_t*, const std::string&, bool) = 0;
     virtual bool quarantine(const wchar_t*) = 0;
     virtual bool storage_available() const = 0;
@@ -57,7 +58,9 @@ public:
     virtual void start_watchers(std::function<void()>) = 0;
     virtual void stop_watchers() = 0;
     virtual wifi::Result recover_wifi(const std::vector<wifi::Network>&, bool, const CancelToken&) { return wifi::Result::unavailable; }
+    virtual std::optional<bool> wifi_power_state() { return std::nullopt; }
     virtual bool fake_auth_passed() const { return false; }
 };
 std::unique_ptr<RuntimeServices> make_runtime(RuntimeMode mode);
+std::unique_ptr<RuntimeServices> make_offline_portal_runtime();
 }  // namespace szu::app

@@ -1,8 +1,11 @@
 #include "canvas.hpp"
+#include "szu_kit.hpp"
+#include "theme.hpp"
 
 #include <cstdlib>
 #include <cwchar>
 #include <algorithm>
+#include <utility>
 
 #include "shared_icons.hpp"
 #include "shared_tokens.hpp"
@@ -17,23 +20,61 @@ using Microsoft::WRL::ComPtr;
 namespace szu::app {
 namespace {
 struct FontSpec { float size; int weight; bool heading = false; bool mono = false; };
-FontSpec font_spec(TextStyle style) {
+FontSpec font_spec(TextStyle style, bool compact) {
     switch (style) {
         case TextStyle::hero: return {tokens::kFontHeroSize, tokens::kFontHeroWeight, true};
-        case TextStyle::title: return {tokens::kFontTitleSize, tokens::kFontTitleWeight, true};
-        case TextStyle::headline: return {tokens::kFontHeadlineSize, tokens::kFontHeadlineWeight, true};
+        case TextStyle::panel_title: return {tokens::kFontPanelTitleSize, tokens::kFontPanelTitleWeight, true};
+        case TextStyle::title: return {compact ? tokens::kFontPanelTitleSize : tokens::kFontTitleSize, tokens::kFontTitleWeight, true};
+        case TextStyle::headline: return {compact ? 16.0f : tokens::kFontHeadlineSize, tokens::kFontHeadlineWeight, true};
         case TextStyle::body_strong: return {tokens::kFontBodySize, 600};
-        case TextStyle::callout: return {tokens::kFontCalloutSize, tokens::kFontCalloutWeight};
-        case TextStyle::callout_strong: return {tokens::kFontCalloutStrongSize, tokens::kFontCalloutStrongWeight};
+        case TextStyle::callout: return {compact ? tokens::kFontBodySize : tokens::kFontCalloutSize, tokens::kFontCalloutWeight};
+        case TextStyle::callout_strong: return {compact ? tokens::kFontBodySize : tokens::kFontCalloutStrongSize, tokens::kFontCalloutStrongWeight};
         case TextStyle::caption: return {tokens::kFontCaptionSize, tokens::kFontCaptionWeight};
         case TextStyle::caption_strong: return {tokens::kFontCaptionSize, 600};
-        case TextStyle::mono: return {tokens::kFontCalloutSize, 400, false, true};
+        case TextStyle::mono: return {compact ? tokens::kFontCaptionSize : tokens::kFontCalloutSize, 400, false, true};
         default: return {tokens::kFontBodySize, tokens::kFontBodyWeight};
     }
 }
 }  // namespace
 
-bool Canvas::init() {
+Canvas::Canvas() = default;
+Canvas::~Canvas() = default;
+
+design::Kit& Canvas::kit(const Palette& p) {
+    if (!kit_ || kit_dark_ != p.dark || kit_contrast_ != p.high_contrast ||
+        kit_glass_ != p.glass_ink || kit_scale_ != text_scale_) {
+        kit_dark_ = p.dark; kit_contrast_ = p.high_contrast; kit_scale_ = text_scale_;
+        kit_glass_ = p.glass_ink;
+        auto colors = p.high_contrast ? design::system_colors() : p.dark ? design::kDark : design::kLight;
+        if (!p.high_contrast) colors.flyout_edge = p.panel_rim;
+        if (p.glass_ink && !p.high_contrast) {
+            colors.text2 = p.glass_secondary;
+            colors.accent_text = p.glass_link;
+            colors.field = p.glass_field;
+            colors.field_focus = p.glass_field_focus;
+        }
+        if (glass_cards_ && !p.high_contrast) {
+            colors.card = p.tool_card;
+            colors.foot = p.tool_footer;
+        }
+        kit_ = std::make_unique<design::Kit>(target_.Get(), dwrite_.Get(), colors, p.dark, design::Fonts{}, text_scale_);
+    }
+    return *kit_;
+}
+
+bool Canvas::init(const Canvas* source) {
+    // The projection runs on the host's UI thread. Only device-independent
+    // resources are shared, never edit state, text layouts or painted content.
+    if (source && source->d2d_ && source->dwrite_) {
+        d2d_ = source->d2d_;
+        dwrite_ = source->dwrite_;
+        round_stroke_ = source->round_stroke_;
+        dot_stroke_ = source->dot_stroke_;
+        family_ = source->family_;
+        primary_font_has_cjk_ = source->primary_font_has_cjk_;
+        font_metrics_ = source->font_metrics_;
+        return true;
+    }
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_.GetAddressOf()))) return false;
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                    reinterpret_cast<IUnknown**>(dwrite_.GetAddressOf()))))
@@ -41,6 +82,10 @@ bool Canvas::init() {
     d2d_->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
                                                         D2D1_LINE_JOIN_ROUND),
                             nullptr, 0, round_stroke_.GetAddressOf());
+    constexpr float pattern[]{0.0f, 6.0f / 1.8f};
+    d2d_->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+                            D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND, 10, D2D1_DASH_STYLE_CUSTOM),
+                            pattern, 2, dot_stroke_.GetAddressOf());
     // Prefer an installed Chinese UI family rather than relying on the Latin
     // family's implicit CJK fallback. The fallback remains usable on minimal OS images.
     ComPtr<IDWriteFontCollection> fonts;
@@ -89,30 +134,84 @@ bool Canvas::init() {
     return true;
 }
 
-bool Canvas::attach(HWND hwnd, float dpi) {
-    if (!d2d_ || !dwrite_) return false;
-    hwnd_ = hwnd;
-    dpi_ = dpi;
+void Canvas::release_target() {
+    kit_.reset();   // 画刷属于旧的渲染目标，必须先释放
+    retained_ = frame_valid_ = partial_frame_ = limit_next_frame_ = false;
     target_.Reset();
+    content_layer_.Reset();
+    window_target_.Reset();
     brush_.Reset();
     brand_icon_.reset();
-    RECT rc{};
-    GetClientRect(hwnd, &rc);
-    // The window is fully repainted on an opaque surface.
-    const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), dpi, dpi);
-    const auto hwnd_props = D2D1::HwndRenderTargetProperties(hwnd, D2D1::SizeU(static_cast<UINT32>(rc.right - rc.left),
-                                                                               static_cast<UINT32>(rc.bottom - rc.top)));
-    if (FAILED(d2d_->CreateHwndRenderTarget(props, hwnd_props, target_.GetAddressOf()))) return false;
+    caption_icon_.reset();
+}
+
+bool Canvas::prepare_target() {
     refresh_text_rendering();
     if (FAILED(target_->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0), brush_.GetAddressOf()))) {
-        target_.Reset(); brush_.Reset(); return false;
+        release_target();
+        return false;
     }
     return true;
 }
 
+bool Canvas::attach(HWND hwnd, float dpi) {
+    if (!d2d_ || !dwrite_) return false;
+    hwnd_ = hwnd;
+    dpi_ = dpi;
+    release_target();
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    // Restrict successive signal frames to the line strip when the target retains its pixels.
+    const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, translucent_ ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE), dpi, dpi);
+    auto hwnd_props = D2D1::HwndRenderTargetProperties(hwnd,
+        D2D1::SizeU(static_cast<UINT32>(rc.right - rc.left), static_cast<UINT32>(rc.bottom - rc.top)),
+        translucent_ ? D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS | D2D1_PRESENT_OPTIONS_IMMEDIATELY :
+                       D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS);
+    retained_ = SUCCEEDED(d2d_->CreateHwndRenderTarget(props, hwnd_props, window_target_.GetAddressOf()));
+    if (!retained_) {
+        hwnd_props.presentOptions = D2D1_PRESENT_OPTIONS_NONE;
+        if (FAILED(d2d_->CreateHwndRenderTarget(props, hwnd_props, window_target_.ReleaseAndGetAddressOf()))) return false;
+    }
+    target_ = window_target_;
+    return prepare_target();
+}
+
+bool Canvas::use_backdrop(bool enable) {
+    if (translucent_ == enable) return true;
+    if (!hwnd_ || !window_target_) {
+        if (!enable) translucent_ = false;
+        return false;
+    }
+    translucent_ = enable;
+    if (attach(hwnd_, dpi_)) return true;
+    translucent_ = false;
+    if (enable) attach(hwnd_, dpi_);
+    return false;
+}
+
+bool Canvas::attach_bitmap(HWND hwnd, float dpi, IWICBitmap* bitmap) {
+    if (!d2d_ || !dwrite_ || !bitmap || !(dpi > 0.0f)) return false;
+    WICPixelFormatGUID format{};
+    if (FAILED(bitmap->GetPixelFormat(&format)) ||
+        (format != GUID_WICPixelFormat32bppBGR && format != GUID_WICPixelFormat32bppPBGRA)) return false;
+    const auto alpha = format == GUID_WICPixelFormat32bppBGR ? D2D1_ALPHA_MODE_IGNORE : D2D1_ALPHA_MODE_PREMULTIPLIED;
+    const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, alpha), dpi, dpi);
+    hwnd_ = hwnd;
+    dpi_ = dpi;
+    release_target();
+    if (FAILED(d2d_->CreateWicBitmapRenderTarget(bitmap, &props, target_.GetAddressOf()))) return false;
+    retained_ = true;
+    return prepare_target();
+}
+
 void Canvas::resize(UINT width, UINT height) {
-    if (target_) target_->Resize(D2D1::SizeU(width, height));
+    frame_valid_ = false;
+    if (!window_target_) return;
+    const auto current = window_target_->GetPixelSize();
+    if (current.width == width && current.height == height) return;
+    if (FAILED(window_target_->Resize(D2D1::SizeU(width, height)))) release_target();
 }
 
 void Canvas::set_dpi(float dpi) {
@@ -122,6 +221,7 @@ void Canvas::set_dpi(float dpi) {
 }
 
 void Canvas::refresh_text_rendering() {
+    frame_valid_ = false;
     if (!target_ || !dwrite_) return;
     text_monitor_ = hwnd_ ? MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST) : nullptr;
     rendering_params_.Reset();
@@ -199,6 +299,7 @@ TextRenderingInfo Canvas::text_rendering_info() const {
 
 void Canvas::set_text_scale(float scale) {
     if (scale != text_scale_) {
+        frame_valid_ = false;
         text_scale_ = scale;
         reset_formats();
     }
@@ -206,54 +307,137 @@ void Canvas::set_text_scale(float scale) {
 
 void Canvas::reset_formats() { formats_.clear(); text_layout_cache_.clear(); widest_text_cache_.clear(); }
 
-bool Canvas::begin() {
+void Canvas::set_dirty_rect(RECT pixels, bool animation_damage) noexcept {
+    limit_next_frame_ = !IsRectEmpty(&pixels) && (animation_damage || EqualRect(&pixels, &signal_bounds_)) && dpi_ > 0;
+    if (!limit_next_frame_) return;
+    const float scale = 96.0f / dpi_;
+    damage_ = D2D1::RectF(pixels.left * scale, pixels.top * scale, pixels.right * scale, pixels.bottom * scale);
+}
+
+bool Canvas::begin(float content_opacity) {
     if ((!target_ || !brush_) && (!hwnd_ || !attach(hwnd_, dpi_))) return false;
     // Same-DPI monitor moves do not necessarily produce WM_DPICHANGED.
-    if (MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST) != text_monitor_) refresh_text_rendering();
+    if (hwnd_ && MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST) != text_monitor_) refresh_text_rendering();
     target_->BeginDraw();
     app_icon_painted_ = false;
+    content_opacity_ = std::clamp(content_opacity, 0.f, 1.f);
+    reveal_frame_ = content_opacity_ < 1;
     target_->SetTransform(D2D1::Matrix3x2F::Identity());
+    partial_frame_ = std::exchange(limit_next_frame_, false) && frame_valid_ && retained_ && !reveal_frame_;
+    if (partial_frame_) target_->PushAxisAlignedClip(damage_, D2D1_ANTIALIAS_MODE_ALIASED);
     scroll_ = 0;
     return true;
 }
 
 bool Canvas::end() {
+    if (std::exchange(fading_content_, false)) target_->PopLayer();
+    if (partial_frame_) target_->PopAxisAlignedClip();
     const HRESULT hr = target_->EndDraw();
+    frame_valid_ = SUCCEEDED(hr) && !reveal_frame_;
     if (hr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
-        target_.Reset();
-        brush_.Reset();
+        release_target();
         return false;
     }
     return SUCCEEDED(hr);
 }
 
-void Canvas::clear(const D2D1_COLOR_F& color) { target_->Clear(color); }
+void Canvas::clear(const D2D1_COLOR_F& color, bool glass_cards) {
+    if (std::exchange(glass_cards_, glass_cards) != glass_cards) kit_.reset();
+    target_->Clear(color);
+    if (!reveal_frame_ || color.a >= 1 || fading_content_) return;
+    if (!content_layer_ && FAILED(target_->CreateLayer(nullptr, content_layer_.GetAddressOf()))) return;
+    auto layer = D2D1::LayerParameters();
+    layer.opacity = content_opacity_;
+    target_->PushLayer(layer, content_layer_.Get());
+    fading_content_ = true;
+}
+
+void Canvas::reveal(const D2D1_COLOR_F& background, float alpha) {
+    if (background.a < 1 || !(alpha >= 0 && alpha < 1) || partial_frame_) return;
+    // Keep the HWND and its hit regions fixed. A dimmed frame must never
+    // become the retained background for a later signal-only update.
+    reveal_frame_ = true;
+    set_scroll(0);
+    const auto size = target_->GetSize();
+    auto shade = background;
+    shade.a = 1 - alpha;
+    fill_rect(D2D1::RectF(0, 0, size.width, size.height), shade);
+}
+
+bool Canvas::tick_motion(HWND hwnd, bool& covered) {
+    covered = false;
+    if (!signal_motion_.active()) return false;
+    if (!hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd) || IsRectEmpty(&signal_bounds_)) {
+        signal_motion_.stop();
+        return false;
+    }
+    if (occluded()) {
+        covered = true;
+        signal_motion_.suspend();
+        return false;
+    }
+    if (limit_motion()) {
+        signal_motion_.stop();
+        InvalidateRect(hwnd, &signal_bounds_, FALSE);
+        return false;
+    }
+    if (signal_motion_.step(motion_clock())) InvalidateRect(hwnd, &signal_bounds_, FALSE);
+    return signal_motion_.active();
+}
+
+bool Canvas::signal_pointer(SignalPointer phase, float local_x, float local_y) {
+    if (!signal_motion_.pointer(phase, local_x, local_y)) return false;
+    pointer_dirty_ = true;
+    return true;
+}
+
+void Canvas::signal(const motion::LineInput& input, const D2D1_RECT_F& rect, const Palette& palette) {
+    if (defer_signal_) return;
+    D2D1_MATRIX_3X2_F previous{};
+    target_->GetTransform(&previous);
+    target_->SetTransform(D2D1::Matrix3x2F::Translation(rect.left, rect.top) * previous);
+    target_->PushAxisAlignedClip(D2D1::RectF(0, 0, rect.right - rect.left, 60), D2D1_ANTIALIAS_MODE_ALIASED);
+    signal_motion_.draw(kit(palette), input);
+    target_->PopAxisAlignedClip();
+    target_->SetTransform(previous);
+}
 
 void Canvas::app_icon(const D2D1_RECT_F& rect) {
-    if (target_ && brand_icon_.draw(target_.Get(), rect, dpi_)) app_icon_painted_ = true;
+    auto& icon = rect.right - rect.left <= 24 ? caption_icon_ : brand_icon_;
+    if (target_ && icon.draw(target_.Get(), rect, dpi_)) app_icon_painted_ = true;
 }
 
 void Canvas::fill_round(const D2D1_RECT_F& rect, float radius, const D2D1_COLOR_F& color) {
-    brush_->SetColor(color);
+    brush_->SetColor(faded(color));
     if (radius <= 0) target_->FillRectangle(rect, brush_.Get());
     else target_->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), brush_.Get());
 }
 
 void Canvas::stroke_round(const D2D1_RECT_F& rect, float radius, const D2D1_COLOR_F& color, float width) {
-    brush_->SetColor(color);
+    brush_->SetColor(faded(color));
     const float inset = width / 2;
     const D2D1_RECT_F r = D2D1::RectF(rect.left + inset, rect.top + inset, rect.right - inset, rect.bottom - inset);
     if (radius <= 0) target_->DrawRectangle(r, brush_.Get(), width);
     else target_->DrawRoundedRectangle(D2D1::RoundedRect(r, radius, radius), brush_.Get(), width);
 }
 
+void Canvas::flyout_rim(const Palette& palette, float width, float height, float opacity) {
+    if (width < 2 || height < 2 || opacity <= 0) return;
+    set_zoom(1, {});
+    set_scroll(0);
+    auto color = palette.high_contrast ? palette.text_primary : palette.role("panelRim");
+    color.a *= opacity;
+    const float corner = std::min({design::size::panel_radius, width * .5f, height * .5f});
+    stroke_round({0, 0, width, height}, palette.high_contrast ? 0.f : corner - .5f, color, 1.f);
+}
+
 void Canvas::fill_rect(const D2D1_RECT_F& rect, const D2D1_COLOR_F& color) {
-    brush_->SetColor(color);
+    brush_->SetColor(faded(color));
     target_->FillRectangle(rect, brush_.Get());
 }
 
 void Canvas::line(float x1, float y1, float x2, float y2, const D2D1_COLOR_F& color, float width) {
-    brush_->SetColor(color);
+    brush_->SetColor(faded(color));
     target_->DrawLine(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2), brush_.Get(), width, round_stroke_.Get());
 }
 
@@ -262,7 +446,7 @@ float Canvas::line_height(TextStyle style) const {
 }
 
 FontMetricsInfo Canvas::font_metrics(TextStyle style) const {
-    const auto spec = font_spec(style);
+    const auto spec = font_spec(style, compact_type_);
     FontMetricsInfo info;
     info.size = spec.size * text_scale_;
     info.line_height = info.size * (spec.heading ? tokens::kFontHeadingLineHeight : tokens::kFontLineHeight);
@@ -288,7 +472,7 @@ FontMetricsInfo Canvas::font_metrics(TextStyle style) const {
 IDWriteTextFormat* Canvas::format(TextStyle style) {
     auto found = formats_.find(style);
     if (found != formats_.end()) return found->second.Get();
-    const auto spec = font_spec(style);
+    const auto spec = font_spec(style, compact_type_);
     const auto metrics = font_metrics(style);
     const wchar_t* family = spec.mono ? L"Consolas" : family_.c_str();
     ComPtr<IDWriteTextFormat> fmt;
@@ -355,7 +539,7 @@ void Canvas::text(std::wstring_view text, TextStyle style, const D2D1_RECT_F& re
 #endif
     layout->SetTextAlignment(center ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_LEADING);
     layout->SetUnderline(underline, DWRITE_TEXT_RANGE{0, static_cast<UINT32>(text.size())});
-    brush_->SetColor(color);
+    brush_->SetColor(faded(color));
     const float left = rect.left + (center ? std::max(0.0f, (width - result.facts.layout_width) / 2) : 0.0f);
     target_->DrawTextLayout(D2D1::Point2F(left, rect.top), layout.Get(), brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
@@ -377,7 +561,7 @@ void Canvas::text_single_line(std::wstring_view text, TextStyle style, const D2D
         const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
         layout->SetTrimming(&trimming, ellipsis.Get());
     }
-    brush_->SetColor(color);
+    brush_->SetColor(faded(color));
     target_->PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_ALIASED);
     target_->DrawTextLayout(D2D1::Point2F(rect.left, rect.top), layout.Get(), brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     target_->PopAxisAlignedClip();
@@ -430,6 +614,19 @@ ID2D1PathGeometry* Canvas::geometry(std::string_view name) {
 }
 
 void Canvas::icon(std::string_view name, const D2D1_RECT_F& rect, const D2D1_COLOR_F& color, float rotation_degrees) {
+    if (name.starts_with("tray.")) {
+        motion::Drawing drawing;
+        TrayGlyphs::draw_sample(name.substr(5), drawing);
+        const float scale = (rect.right - rect.left) / float(design::TrayMark::box);
+        D2D1_MATRIX_3X2_F previous;
+        target_->GetTransform(&previous);
+        target_->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale) *
+            D2D1::Matrix3x2F::Translation(rect.left, rect.top) * previous);
+        render_motion(d2d_.Get(), target_.Get(), brush_.Get(), round_stroke_.Get(), nullptr,
+                      drawing, SignalColors{faded(color)});
+        target_->SetTransform(previous);
+        return;
+    }
     ID2D1PathGeometry* geo = geometry(name);
     if (!geo) return;
     const float size = rect.right - rect.left;
@@ -440,7 +637,7 @@ void Canvas::icon(std::string_view name, const D2D1_RECT_F& rect, const D2D1_COL
     if (rotation_degrees != 0)
         local = local * D2D1::Matrix3x2F::Rotation(rotation_degrees, D2D1::Point2F(rect.left + size / 2, rect.top + size / 2));
     target_->SetTransform(local * previous);
-    brush_->SetColor(color);
+    brush_->SetColor(faded(color));
     target_->DrawGeometry(geo, brush_.Get(), 1.75f, round_stroke_.Get());
     target_->SetTransform(previous);
 }
@@ -450,7 +647,9 @@ void Canvas::pop_clip() { target_->PopAxisAlignedClip(); }
 
 void Canvas::set_scroll(float dy) {
     scroll_ = dy;
-    target_->SetTransform(D2D1::Matrix3x2F::Translation(0, -dy));
+    auto place = D2D1::Matrix3x2F::Translation(0, -dy);
+    if (zoom_ != 1) place = place * D2D1::Matrix3x2F::Scale(zoom_, zoom_, zoom_center_);
+    target_->SetTransform(place);
 }
 
 }  // namespace szu::app

@@ -151,6 +151,76 @@ struct Fixture {
 
 inline void r11_engine_sync_tests(Harness& t) {
     using namespace r11enginetest;
+    t.begin("partial-login-preflight");
+    for (const std::string scene : {"healthy", "current", "deferred", "stale", "late", "unfinished", "expired", "abort"}) {
+        Fixture f(scene == "late" ? CampusArea::automatic : CampusArea::teaching);
+        auto& engine = *f.engine;
+        engine.set_probe_mode(ProbeMode::quick);
+        auto& report = f.service.reports.at(f.wifi.interface_key);
+        report.microsoft.state = EndpointState::timeout;
+        report.websites_deferred = scene == "deferred";
+        engine.check_complete();
+        const auto before = engine.snapshot();
+        const auto consent = engine.manual_login_context();
+        t.check(before.can_preflight_login(f.wall) && !before.offer_forced_login &&
+                before.probe_mode == ProbeMode::quick && f.service.submissions.empty(),
+                "complete partial base evidence is usable even when optional sites were deferred");
+        if (scene == "healthy") report = connectivity(true);
+        if (scene == "deferred") report.websites_deferred = false;
+        if (scene == "unfinished") report.microsoft.state = EndpointState::notCompleted;
+        if (scene == "stale") engine.check_complete();
+        if (scene == "expired") f.wall += kReportFreshSeconds;
+        if (scene == "late") f.service.during_discovery = [&](const std::string&) { f.wall += kReportFreshSeconds; };
+        int claims = 0;
+        const auto accepted = engine.connect(consent, ConnectionEngine::LoginPurpose::preflight, [&] {
+            ++claims;
+            return scene != "abort";
+        });
+        const auto after = engine.snapshot();
+        const bool submit = scene == "current" || scene == "deferred";
+        const bool outdated = scene == "expired" || scene == "stale";
+        t.check(accepted == (!outdated && scene != "abort") && claims == (outdated ? 0 : 1) &&
+            f.service.submissions.size() == (submit ? 1u : 0u) && !after.offer_forced_login && !after.busy &&
+            after.cooldown_remaining.has_value() == submit && !after.submission_pending &&
+            after.probe_mode == ProbeMode::quick && after.last_report && after.last_report->mode == ProbeMode::complete &&
+            (!accepted || after.report_revision > before.report_revision),
+            "one full manual preflight uses the original report and respects expiry through discovery: " + scene);
+    }
+    t.begin("preflight-fixed-scope");
+    for (const auto area : {CampusArea::teaching, CampusArea::dormitory}) {
+        for (bool offline : {false, true}) {
+            for (const std::string missing : {"none", "teaching", "dormitory", "expired"}) {
+                const bool dorm = area == CampusArea::dormitory;
+                Fixture f(area, dorm ? "dormitory" : "teaching");
+                auto& engine = *f.engine;
+                auto& report = f.service.reports.at(f.wifi.interface_key);
+                report.microsoft.state = EndpointState::timeout;
+                engine.check_complete();
+                const auto before = engine.snapshot();
+                const auto previous = f.memory_bytes;
+                const auto before_wall = f.wall;
+                const auto discovery_count = f.service.discoveries.size();
+                auto& proof = f.service.proofs.at(f.wifi.interface_key);
+                if (missing == "teaching") proof.teaching = Discovery::unconfirmed;
+                if (missing == "dormitory") proof.dormitory = Discovery::unconfirmed;
+                if (missing == "expired") f.service.during_discovery = [&](const std::string&) { f.wall += kReportFreshSeconds; };
+                if (offline) report = connectivity(false);
+                const auto accepted = engine.connect(engine.manual_login_context(), ConnectionEngine::LoginPurpose::preflight,
+                    [] { return true; });
+                const auto after = engine.snapshot();
+                const bool verified = missing == "none" || (!dorm && missing == "dormitory");
+                t.check(before.can_preflight_login(before_wall) && accepted &&
+                    f.service.discoveries.size() == discovery_count + 1 && f.service.discoveries.back() == f.wifi.interface_key,
+                    "a manual partial recheck discovers the selected campus service on the original physical attachment");
+                t.check(f.service.attempts.size() == (verified ? 1u : 0u) && f.service.submissions.size() == (verified ? 1u : 0u) &&
+                    after.cooldown_remaining.has_value() == verified && !after.submission_pending && !after.busy &&
+                    (verified ? f.service.targets.back() == area : f.memory_bytes == previous &&
+                    (missing == "expired" ? after.status == EngineStatus::cancelled :
+                     after.status == EngineStatus::unconfirmed && !after.required_campus_confirmed)),
+                    "a fixed login area cannot replace fresh service proof or extend consent through discovery");
+            }
+        }
+    }
     t.begin("r11-dual-physical-handoff");
     for (const bool reverse : {false, true}) {
         Fixture f; f.round();

@@ -30,6 +30,7 @@
 #include "szu/srun.hpp"
 #include "test_support.hpp"
 #include "history_statistics_tests.hpp"
+#include "diagnostic_event_privacy_tests.hpp"
 #include "../platform/include/szu/win/http.hpp"
 #include "../app/smoke_options.hpp"
 
@@ -828,10 +829,11 @@ void policy_tests(Harness& t) {
     q.pause_by_user();
     t.check(q.global_hold(2, 5)->reason == HoldReason::userPaused, "user pause has priority");
     t.check(!q.settle_uncertain(), "no uncertain to settle");
-    q.resume();
-    t.check(q.holds().empty(), "resume clears holds");
+    t.check(!q.resume() && q.holds().size() == 2 && q.global_hold(2, 5)->reason == HoldReason::userPaused,
+        "resuming a user pause cannot discard a concurrent security hold");
+    ConnectionPolicy clear;
     const CampusDiscovery both{Discovery::confirmed, Discovery::confirmed};
-    t.check(plan(OperationKind::automatic, CampusArea::automatic, both, false, q, 1, 1).decision == PlanDecision::needsTrust, "auto dorm needs trust");
+    t.check(plan(OperationKind::automatic, CampusArea::automatic, both, false, clear, 1, 1).decision == PlanDecision::needsTrust, "auto dorm needs trust");
     t.check(plan(OperationKind::manual, CampusArea::automatic, both, false, q, 1, 1).target == CampusArea::dormitory, "manual dorm allowed");
     t.check(plan(OperationKind::automatic, CampusArea::teaching, {Discovery::unconfirmed, Discovery::notChecked}, true, q, 1, 1).decision == PlanDecision::unconfirmed, "unconfirmed teaching");
 }
@@ -857,8 +859,390 @@ struct EngineFixture {
     }
 };
 
+void credential_probe_history_tests(Harness& t) {
+    t.begin("credential-probe-history");
+    for (const bool still_offline : {false, true}) {
+        EngineFixture f(MonitoringMode::recover, CampusArea::teaching, true);
+        auto& e = *f.engine;
+        auto& service = f.service;
+        service.attempts["teaching"] = "rejected:unspecified";
+        e.automatic_round();
+        e.automatic_round();
+        PathSnapshot path;
+        path.usable = path.link_active = true;
+        path.identity = "net-b";
+        e.receive_path(path);
+        e.set_sleeping(true);
+        e.set_sleeping(false);
+        e.receive_path(path);
+        e.set_draft({"20260001", "pw"});
+        t.check(e.save_draft() == ConnectionEngine::SaveResult::unchanged && e.snapshot().paused,
+                "AR-16: unchanged credentials cannot release rejection");
+        f.clock += 91;
+        for (int i = 0; i < 3; ++i) e.automatic_round();
+        e.resume_auto_login();
+        for (int i = 0; i < 2; ++i) e.automatic_round();
+        t.check(service.probe_calls == 7 && service.submissions.size() == 1 && e.snapshot().paused,
+                "AR-16: five offline probes during a rejection cannot resubmit");
+        e.set_draft({"20260001", "corrected"});
+        t.check(e.save_draft() == ConnectionEngine::SaveResult::saved && !e.snapshot().paused && e.snapshot().status == EngineStatus::idle &&
+                e.snapshot().holds.empty() && service.submissions.size() == 1 && service.probe_calls == 7,
+                "AR-16: saving a correction removes only the obsolete credential hold");
+        service.attempts["teaching"] = "success";
+        service.probes = {"offline", still_offline ? "offline" : "online", "online"};
+        e.automatic_round();
+        t.check(service.probe_calls == 8 && service.probes.size() == 2 && service.discoveries == 1 &&
+                service.submissions.size() == 1 && e.snapshot().status == EngineStatus::confirming,
+                "AR-16: the first offline probe for new credentials cannot trigger discovery or login");
+        e.automatic_round();
+        if (still_offline) {
+            t.check(service.probe_calls == 10 && service.probes.empty() && service.discoveries == 2 &&
+                    service.submissions.size() == 2 && e.snapshot().online && e.snapshot().cooldown_remaining,
+                    "AR-16: two new failures trigger one submission and consume one verification probe");
+        } else {
+            t.check(service.probe_calls == 9 && service.probes.size() == 1 && service.discoveries == 1 &&
+                    service.submissions.size() == 1 && e.snapshot().online && !e.snapshot().cooldown_remaining,
+                    "AR-16: an online second probe leaves the third unused and needs no login");
+        }
+    }
+    for (const auto& failure : {"rejected:password", "security", "uncertain"}) {
+        EngineFixture f(MonitoringMode::recover, CampusArea::teaching, true);
+        auto& e = *f.engine;
+        f.service.attempts["teaching"] = failure;
+        e.automatic_round();
+        e.automatic_round();
+        if (std::string_view(failure) == "rejected:password") e.pause_auto_login();
+        e.automatic_round();
+        const auto before = e.snapshot();
+        e.set_draft({"20260001", "corrected"});
+        const auto result = e.save_draft();
+        const auto after = e.snapshot();
+        t.check(result == ConnectionEngine::SaveResult::saved && before.paused && after.paused &&
+                before.pause_reason == after.pause_reason && after.status == EngineStatus::paused &&
+                after.cooldown_remaining == before.cooldown_remaining && after.holds.size() == 1,
+                std::string("credential replacement cannot hide or release an independent hold: ") + failure);
+    }
+    for (const bool write_failure : {false, true}) {
+        szutest::ScriptedService service;
+        ConnectionEngine::Hooks hooks;
+        int writes = 0;
+        hooks.persist_credentials = [&](const Credentials&) { ++writes; return false; };
+        ConnectionEngine e(service, hooks);
+        e.configure(MonitoringMode::recover, CampusArea::teaching, ProbeMode::quick, Credentials{"fixture", "old"});
+        PathSnapshot path;
+        path.usable = path.link_active = true;
+        path.identity = "fixture-network";
+        e.receive_path(path);
+        service.discovery = {{{"teaching", "confirmed"}, {"dormitory", "notChecked"}}};
+        service.attempts["teaching"] = "success";
+        service.probes = {"offline", "offline", "online"};
+        e.automatic_round();
+        const auto before = e.snapshot();
+        e.set_draft({"fixture", write_failure ? "new" : "old"});
+        const auto result = e.save_draft();
+        t.check(result == (write_failure ? ConnectionEngine::SaveResult::failed : ConnectionEngine::SaveResult::unchanged) &&
+                writes == (write_failure ? 1 : 0) && e.snapshot().generation == before.generation &&
+                e.snapshot().unsaved_changes == write_failure && before.status == EngineStatus::confirming,
+                "unchanged and failed saves preserve credential generation and any unsaved input");
+        e.revert_draft();
+        e.automatic_round();
+        t.check(service.submissions.size() == 1 && service.probe_calls == 3 && e.snapshot().online,
+                "unchanged and failed saves retain the previous generation's first failure");
+    }
+    ConnectionPolicy policy;
+    policy.observe_probe(false);
+    policy.observe_probe(false);
+    policy.attempt_started(1000);
+    policy.failed();
+    policy.pause_by_user();
+    for (const auto outcome : {Outcome::security, Outcome::uncertain}) {
+        LoginAttempt attempt;
+        attempt.outcome = outcome;
+        policy.record_failure(false, CampusArea::teaching, 1, 1, attempt);
+    }
+    policy.credentials_changed(2);
+    t.check(policy.consecutive_probe_failures() == 0 && policy.cooldown_remaining(1010) == 80 &&
+            policy.failures() == 1 && policy.holds().size() == 3,
+            "new credentials restart confirmation without clearing cooldown, retry backoff, user pause or global holds");
+}
+
+void forced_login_expiry_tests(Harness& t) {
+    t.begin("forced-login-expiry");
+    for (const double age : {-1., 299., 300., 301.}) {
+        EngineFixture f(MonitoringMode::manual, CampusArea::teaching, true);
+        auto& e = *f.engine;
+        auto& service = f.service;
+        service.probes = {"online", "online", "online"};
+        service.attempts["teaching"] = "success";
+        e.connect();
+        const auto before = e.snapshot();
+        const auto consent = e.manual_login_context();
+        f.clock += age;
+        const bool fresh = age == 299;
+        const bool offered = e.snapshot().offer_forced_login;
+        int claims = 0;
+        const bool admitted = e.connect(consent, true, [&] { ++claims; return true; });
+        const auto after = e.snapshot();
+        t.check(before.offer_forced_login && offered == fresh && admitted == fresh && claims == (fresh ? 1 : 0) &&
+                service.submissions.size() == (fresh ? 1u : 0u) && !after.busy && !after.submission_pending &&
+                (fresh || (service.probe_calls == 1 && !after.cooldown_remaining && after.checked_at == before.checked_at)),
+                "force admission requires original evidence aged [0,300) seconds: " + std::to_string(age));
+    }
+    for (const bool before_send : {true, false}) {
+        double wall = 1000;
+        std::string journal;
+        bool reserved = false;
+        szutest::ScriptedService service;
+        service.probes = {"online", "online"};
+        service.attempts["teaching"] = "uncertain";
+        service.during_attempt = [&] { if (!before_send) ++wall; };
+        ConnectionEngine::Hooks hooks;
+        hooks.now = [&] { return wall; };
+        hooks.persist_recovery = [&](const std::string& data) {
+            journal = data;
+            if (!reserved && journal.find("notBefore") != std::string::npos) {
+                reserved = true;
+                if (before_send) ++wall;
+            }
+            return true;
+        };
+        ConnectionEngine e(service, hooks);
+        e.configure(MonitoringMode::manual, CampusArea::teaching, ProbeMode::quick, Credentials{"fixture", "pw"});
+        e.restore_recovery(std::nullopt);
+        PathSnapshot path; path.usable = true; path.identity = "fixture-consent";
+        e.receive_path(path);
+        e.connect();
+        const auto original = journal;
+        wall += 299;
+        const bool admitted = e.connect(e.manual_login_context(), true, [] { return true; });
+        const auto after = e.snapshot();
+        const bool completed = reserved && admitted && wall == 1300 && !after.busy;
+        if (before_send) {
+            t.check(completed && journal == original && service.attempt_log.empty() && !after.cooldown_remaining &&
+                    !after.submission_pending && after.holds.empty(),
+                    "expiry during the journal write restores only the unsent reservation");
+        } else {
+            const bool held = after.holds.size() == 1 && after.holds.front().reason == HoldReason::uncertain;
+            ConnectionEngine restarted(service, hooks);
+            restarted.configure(MonitoringMode::recover, CampusArea::teaching, ProbeMode::quick, Credentials{"fixture", "pw"});
+            const bool restored = restarted.restore_recovery(journal);
+            const auto recovered = restarted.snapshot();
+            t.check(completed && journal != original && service.submissions.size() == 1 && after.cooldown_remaining &&
+                    held && restored && recovered.pause_reason == HoldReason::uncertain && recovered.cooldown_remaining,
+                    "expiry after submission preserves uncertainty and cooldown even after restarting in automatic mode");
+        }
+    }
+    for (const std::string phase : {"probe", "discovery", "fallback", "ordinary"}) {
+        EngineFixture f(MonitoringMode::manual, CampusArea::automatic, true);
+        auto& e = *f.engine;
+        auto& service = f.service;
+        service.probes = {"online", "offline", "online"};
+        service.attempts = {{"teaching", phase == "fallback" ? "unavailable" : "success"}, {"dormitory", "success"}};
+        service.discovery = {{{"teaching", "confirmed"}, {"dormitory", "unconfirmed"}},
+                             {{"teaching", "confirmed"}, {"dormitory", "confirmed"}}};
+        e.connect();
+        const auto consent = e.manual_login_context();
+        const bool ordinary = phase == "ordinary";
+        f.clock += ordinary ? 301 : 299;
+        service.during_probe = [&] { if (phase == "probe") ++f.clock; };
+        service.during_discovery = [&] {
+            if (phase == "discovery" || (phase == "fallback" && service.discoveries == 2)) ++f.clock;
+        };
+        const bool admitted = e.connect(consent, !ordinary, [] { return true; });
+        const auto after = e.snapshot();
+        t.check(admitted && !after.busy && !after.submission_pending && after.cooldown_remaining.has_value() == ordinary &&
+                service.submissions.size() == (ordinary ? 1u : 0u) && service.probe_calls >= 2 &&
+                (phase != "fallback" || (service.discoveries == 2 && service.attempt_log.size() == 1)),
+                "the original report bounds force consent through preflight and unsent fallback only: " + phase);
+    }
+}
+
+void authentication_admission_tests(Harness& t) {
+    t.begin("authentication-admission");
+    for (const auto kind : {OperationKind::automatic, OperationKind::manual}) {
+        for (const bool force : {false, true}) {
+            if (force && kind == OperationKind::automatic) continue;
+            EngineFixture f(MonitoringMode::recover, CampusArea::teaching, true);
+            auto& e = *f.engine;
+            auto& service = f.service;
+            service.attempts["teaching"] = "success";
+            service.probes = {"offline", force ? "online" : "offline", "online"};
+            e.automatic_round();
+            e.set_mode(MonitoringMode::observe);
+            const bool admitted = kind == OperationKind::automatic ? e.automatic_round() :
+                                  force ? e.connect_even_if_online() : e.connect();
+            const auto after = e.snapshot();
+            t.check(admitted && service.probe_calls == 2 && !service.discoveries && service.attempt_log.empty() &&
+                    after.mode == MonitoringMode::observe && !after.busy && !after.cooldown_remaining &&
+                    !after.submission_pending && !after.offer_forced_login && after.online == force,
+                    kind == OperationKind::automatic ? "a queued automatic round cannot authenticate in observe mode" :
+                    force ? "a queued forced request cannot authenticate in observe mode" :
+                            "a queued manual request cannot authenticate in observe mode");
+        }
+    }
+    for (const bool pause : {false, true}) {
+        EngineFixture f(MonitoringMode::recover, CampusArea::teaching, true);
+        auto& e = *f.engine;
+        e.automatic_round();
+        if (pause) e.pause_auto_login();
+        else e.set_mode(MonitoringMode::manual);
+        const bool admitted = e.automatic_round();
+        const auto after = e.snapshot();
+        t.check(admitted == pause && f.service.probe_calls == (pause ? 2 : 1) && !f.service.discoveries &&
+                f.service.attempt_log.empty() && !after.submission_pending && !after.busy && after.paused == pause,
+                "manual mode rejects background work and a paused login can only check connectivity");
+    }
+    for (const bool pause : {false, true}) {
+        for (const bool force : {false, true}) {
+            EngineFixture f(MonitoringMode::recover, CampusArea::teaching, true);
+            auto& e = *f.engine;
+            auto& service = f.service;
+            service.attempts["teaching"] = "success";
+            if (force) {
+                service.probes = {"online", "online"};
+                e.connect();
+            }
+            service.during_probe = [&] {
+                if (pause) e.pause_auto_login();
+                else e.set_mode(MonitoringMode::observe);
+            };
+            const bool admitted = e.connect(e.manual_login_context(), force, [] { return true; });
+            const auto after = e.snapshot();
+            t.check(admitted && service.attempt_log.empty() && !after.submission_pending && !after.cooldown_remaining &&
+                    !after.busy && after.paused == pause && !after.offer_forced_login,
+                    "changing mode or pausing during a manual or forced probe blocks submission");
+        }
+    }
+    for (const auto change : {"none", "observe", "pause", "draft"}) {
+        EngineFixture f(MonitoringMode::recover, CampusArea::automatic, true);
+        auto& e = *f.engine;
+        auto& service = f.service;
+        service.probes = {"offline", "online"};
+        service.discovery = {{{"teaching", "confirmed"}, {"dormitory", "unconfirmed"}},
+                             {{"teaching", "confirmed"}, {"dormitory", "confirmed"}}};
+        service.attempts = {{"teaching", "unavailable"}, {"dormitory", "success"}};
+        const std::string transition(change);
+        service.during_discovery = [&] {
+            if (service.discoveries != 2) return;
+            if (transition == "observe") e.set_mode(MonitoringMode::observe);
+            if (transition == "pause") e.pause_auto_login();
+            if (transition == "draft") e.set_draft({"fixture", "replacement"});
+        };
+        const bool admitted = e.connect(e.manual_login_context(), false, [] { return true; });
+        const bool allowed = transition == "none";
+        const auto after = e.snapshot();
+        t.check(admitted && service.discoveries == 2 && service.attempt_log.size() == (allowed ? 2u : 1u) &&
+                service.submissions.size() == (allowed ? 1u : 0u) && !after.busy && !after.submission_pending &&
+                after.cooldown_remaining.has_value() == allowed && after.online == allowed && after.paused == (transition == "pause"),
+                "the unsent teaching request rechecks manual consent before dormitory fallback: " + transition);
+    }
+}
+
+void automatic_credential_handoff_tests(Harness& t) {
+    t.begin("automatic-credential-handoff");
+    enum class Change { replace, remove, unchanged, failed };
+    enum class Phase { probe, discovery, notification, transport };
+    for (auto phase : {Phase::probe, Phase::discovery, Phase::notification, Phase::transport}) {
+        for (auto change : {Change::replace, Change::remove, Change::unchanged, Change::failed}) {
+            szutest::ScriptedService service;
+            ConnectionEngine::Hooks hooks;
+            double clock = 1000;
+            hooks.now = [&] { return clock; };
+            hooks.persist_credentials = [&](const Credentials&) { return change != Change::failed; };
+            hooks.erase_credentials = [] { return true; };
+            std::function<void()> notification;
+            hooks.changed = [&] { if (notification) notification(); };
+            std::string journal;
+            hooks.persist_recovery = [&](const std::string& data) { journal = data; return true; };
+            ConnectionEngine engine(service, hooks);
+            engine.configure(MonitoringMode::recover, CampusArea::teaching, ProbeMode::quick, Credentials{"fixture", "old"});
+            engine.restore_recovery(std::nullopt);
+            PathSnapshot path;
+            path.usable = path.link_active = true;
+            path.identity = "fixture-network";
+            engine.receive_path(path);
+            service.discovery = {{{"teaching", "confirmed"}, {"dormitory", "notChecked"}}};
+            service.attempts["teaching"] = "success";
+            service.probes = {"offline", "offline", "online"};
+            engine.automatic_round();
+            std::binary_semaphore entered{0}, proceed{0};
+            bool stopped = false;
+            auto gate = [&] {
+                if (stopped) return;
+                stopped = true;
+                entered.release();
+                proceed.acquire();
+            };
+            if (phase == Phase::probe) service.during_probe = gate;
+            if (phase == Phase::discovery) service.during_discovery = gate;
+            if (phase == Phase::notification) notification = [&] {
+                if (service.discoveries && engine.snapshot().status == EngineStatus::discovering) gate();
+            };
+            if (phase == Phase::transport) service.during_attempt = gate;
+            std::thread worker([&] { engine.automatic_round(); });
+            const bool reached = entered.try_acquire_for(std::chrono::seconds(3));
+            bool changed = false;
+            if (reached) {
+                const auto current = engine.snapshot();
+                const bool transmitting = phase == Phase::transport;
+                t.check(current.submission_pending == transmitting && (current.status == EngineStatus::loggingIn) == transmitting &&
+                        (journal.find("\"notBefore\"") != std::string::npos) == transmitting,
+                        "the durable reservation and submitting status appear together at transport admission");
+            }
+            if (reached && change == Change::remove) changed = engine.delete_account();
+            else if (reached) {
+                engine.set_draft({"fixture", change == Change::unchanged ? "old" : "new"});
+                const auto saved = engine.save_draft();
+                changed = saved == (change == Change::failed ? ConnectionEngine::SaveResult::failed :
+                    change == Change::unchanged ? ConnectionEngine::SaveResult::unchanged : ConnectionEngine::SaveResult::saved);
+            }
+            proceed.release();
+            worker.join();
+            notification = {};
+            const auto s = engine.snapshot();
+            t.check(reached && changed && !s.busy, "credential change returns while the automatic operation is suspended");
+            if (change == Change::failed || change == Change::unchanged) {
+                t.check(service.submissions.size() == 1 && s.online && !s.submission_pending &&
+                        s.unsaved_changes == (change == Change::failed),
+                        "failed and unchanged saves do not cancel an admitted automatic operation");
+            } else if (phase == Phase::transport) {
+                t.check(service.submissions.size() == 1 && s.submission_pending && s.cooldown_remaining == 90 &&
+                        !s.online && s.holds.size() == 1 && s.holds.front().reason == HoldReason::uncertain,
+                        "a late transport success cannot resolve the previous credential generation");
+                clock += 91;
+                service.probes = {"offline", "offline"};
+                engine.automatic_round();
+                engine.automatic_round();
+                t.check(service.submissions.size() == 1 && engine.snapshot().submission_pending,
+                        "cooldown expiry cannot repeat a submission abandoned on account change");
+            } else {
+                t.check(service.submissions.empty() && !s.submission_pending && !s.cooldown_remaining && !s.online &&
+                        journal.find("\"notBefore\"") == std::string::npos,
+                        "a save or removal during probe or discovery prevents submission of stale credentials");
+                service.probes = {"offline", "offline", "online"};
+                engine.automatic_round();
+                t.check(service.submissions.empty(), "an old in-flight probe is not the replacement's first failure");
+                engine.automatic_round();
+                t.check(change == Change::remove ? service.submissions.empty() :
+                        service.submissions.size() == 1 && engine.snapshot().online,
+                        "only a saved replacement may authenticate on two subsequent failures");
+            }
+        }
+    }
+}
+
 void engine_tests(Harness& t) {
     t.begin("engine");
+    {
+        EngineFixture f(MonitoringMode::recover, CampusArea::teaching, true);
+        const auto epoch = f.engine->snapshot().epoch;
+        int claims = 0;
+        const auto revoked = [&] { ++claims; return false; };
+        t.check(!f.engine->check_once(ProbeMode::complete, {1, epoch, revoked}) &&
+                !f.engine->check_once(std::nullopt, {2, epoch + 1, revoked}) &&
+                claims == 1 && !f.engine->snapshot().busy && f.service.probe_calls == 0,
+                "read-only checks revalidate cancellation and attachment inside engine admission");
+    }
     for (int boundary = 0; boundary < 5; ++boundary) {
         EngineFixture f(MonitoringMode::recover, CampusArea::teaching, true);
         f.service.attempts["teaching"] = boundary == 4 ? "cancelled" : "success";
@@ -1012,6 +1396,7 @@ void engine_tests(Harness& t) {
 void records_tests(Harness& t) {
     t.begin("records");
     run_history_statistics_tests(t);
+    run_diagnostic_event_privacy_tests(t);
     t.equal(records::iso8601(0), std::string("1970-01-01T00:00:00Z"), "epoch iso");
     t.equal(records::iso8601(1790000000), std::string("2026-09-21T14:13:20Z"), "2026 iso");
     for (double v : {0.0, 951782400.0, 1790000000.0, 4102444799.0})
@@ -1047,7 +1432,7 @@ void records_tests(Harness& t) {
     t.check(exported.find("20260001") == std::string::npos && exported.find("pw-secret") == std::string::npos, "export has no credentials");
     t.check(exported.find("\"privacy\"") != std::string::npos && exported.find("\"formatVersion\":1") != std::string::npos, "export envelope");
     t.check(!records::diagnostics_summary_text(ctx, health).empty(), "summary text");
-    t.check(records::diagnostics_summary_text(ctx, health).find("0.7.0 · windows") != std::string::npos &&
+    t.check(records::diagnostics_summary_text(ctx, health).find("0.7.0 (windows)") != std::string::npos &&
         records::diagnostics_summary_text(ctx, health).find("(15)") == std::string::npos,
         "public summary shows the product version without an internal build suffix");
 
@@ -1175,11 +1560,19 @@ void recovery_journal_tests(Harness& t) {
             "an identical same-clock explicit retry checks durable storage before any second credential submission");
         t.check(engine.snapshot().pause_reason == HoldReason::security,
             "failed unchanged checkpoints produce a visible security hold instead of using an encoded cache");
-        writable = true; engine.resume_auto_login();
-        retry.attempts["teaching"] = "success"; retry.probes = {"offline", "online"};
-        engine.connect();
-        t.check(retry.submissions.size() == 2 && engine.snapshot().online && engine.snapshot().cooldown_remaining,
-            "restored storage and explicit resume admit exactly one later fake submission with cooldown");
+        writable = true;
+        t.check(!engine.resume_auto_login(), "resume cannot clear a write failure or an unresolved submission");
+        retry.probes = {"offline", "online"};
+        engine.check_complete();
+        auto after_retry = engine.snapshot();
+        t.check(!after_retry.recovery_write_failed && after_retry.pause_reason == HoldReason::uncertain &&
+            after_retry.cooldown_remaining && retry.submissions.size() == 1,
+            "storage recovery retains the earlier unresolved attempt, original deadline and submission count");
+        t.check(!engine.resume_auto_login(), "resume cannot clear the remaining uncertain hold");
+        engine.check_complete();
+        after_retry = engine.snapshot();
+        t.check(after_retry.online && !after_retry.paused && after_retry.cooldown_remaining &&
+            retry.submissions.size() == 1, "full online evidence alone settles uncertainty, never the cooldown");
     }
     t.begin("durable-recovery");
     szutest::ScriptedService service;
@@ -1232,11 +1625,24 @@ void recovery_journal_tests(Harness& t) {
     auto corrupt = make(std::string("{broken"));
     t.check(corrupt->paused() && corrupt->snapshot().pause_reason == HoldReason::security, "Corrupt journal stops submission");
     const auto before = service.submissions.size();
+    const auto writes_before = writes.size();
+    t.check(!corrupt->resume_auto_login() && corrupt->snapshot().recovery_unreadable, "resume cannot reset an unreadable journal");
+    corrupt->connect();
+    auto still_corrupt = make(std::string("{broken"));
+    still_corrupt->check_complete();
+    t.check(still_corrupt->snapshot().recovery_unreadable && !still_corrupt->resume_auto_login() &&
+        writes.size() == writes_before && service.submissions.size() == before,
+        "two launches preserve unreadable journal bytes and never transmit credentials");
     auto failed = make(); storage_ok = false;
     failed->connect();
     t.check(service.submissions.size() == before && failed->snapshot().pause_reason == HoldReason::security,
             "Storage failure stops credentials before transport");
-    storage_ok = true;
+    t.check(!failed->snapshot().submission_pending && !failed->snapshot().cooldown_remaining &&
+        failed->snapshot().holds.empty(), "a failed preflight checkpoint creates neither uncertainty nor a cooldown");
+    storage_ok = true; failed->check_complete();
+    auto recovered = make(stored);
+    t.check(!failed->snapshot().paused && !recovered->snapshot().paused && !recovered->snapshot().cooldown_remaining &&
+        service.submissions.size() == before, "retry writes the preflight state, never a phantom in-flight login");
     service.attempts["teaching"] = "rejected:password";
     auto rejected = make(); rejected->connect();
     auto rejected_again = make(stored);
@@ -1244,9 +1650,38 @@ void recovery_journal_tests(Harness& t) {
             "Password rejection survives a new process");
     service.default_probe = "online"; rejected_again->check();
     t.check(rejected_again->paused(), "Internet access alone never clears a persisted password rejection");
+    t.check(!rejected_again->resume_auto_login() && rejected_again->snapshot().pause_reason == HoldReason::credentials,
+        "user resume never erases a password rejection");
     clock = 200; wall = 1200;
     auto expired = make(stored);
     t.check(!expired->snapshot().cooldown_remaining, "Expired deadline is not revived on restart");
+
+    t.begin("repaired-journal-restart");
+    auto damaged = make(std::string("{broken"));
+    auto backup = [&](const std::string& replacement) { stored = replacement; return true; };
+    const auto attempts = service.submissions.size();
+    t.check(!damaged->repair_recovery([](const auto&) -> bool { throw 1; }) &&
+        damaged->snapshot().recovery_unreadable && !damaged->resume_auto_login(),
+        "interrupted backup leaves the original block active");
+    t.check(damaged->repair_recovery(backup) && damaged->snapshot().repair_only() &&
+        !damaged->repair_recovery(backup), "the repair transaction commits once");
+    const auto rebuilt = stored;
+    clock += 60; wall += 60;
+    auto reopened = make(rebuilt);
+    t.check(reopened->snapshot().repair_only() && reopened->snapshot().cooldown_remaining.value_or(0) == 30 &&
+        !reopened->resume_auto_login() && !reopened->snapshot().can_release_tls,
+        "restart retains exactly the remaining cooldown without changing the kind of protection");
+    reopened->check_complete();
+    t.check(reopened->snapshot().repair_only() && service.submissions.size() == attempts,
+        "a public website never confirms the saved campus account after repair");
+    clock += 31; wall += 31;
+    auto after_wait = make(rebuilt);
+    t.check(after_wait->snapshot().repair_login_allowed() && !after_wait->snapshot().cooldown_remaining,
+        "expired delay permits manual verification only");
+    after_wait->pause_auto_login();
+    after_wait->connect();
+    t.check(!after_wait->snapshot().repair_login_allowed() && !after_wait->resume_auto_login() &&
+        service.submissions.size() == attempts, "adding a separate pause cannot grant permission to submit");
 }
 
 void internet_check_tests(Harness& t) {
@@ -1462,9 +1897,9 @@ void internet_check_tests(Harness& t) {
         const ProbeMode actual_mode = deferred ? ProbeMode::complete : ProbeMode::quick;
         CancelToken scope_parent;
         std::thread scope_worker([&] { scope_service.probe_with_scope(actual_mode, scope_parent, false, deferred); });
-        const bool entered = entered_scope.try_acquire_for(std::chrono::seconds(2));
+        const bool scope_entered = entered_scope.try_acquire_for(std::chrono::seconds(2));
         const auto scope = scope_service.activity();
-        t.check(entered && scope && scope->mode == actual_mode && scope->websites_deferred == deferred &&
+        t.check(scope_entered && scope && scope->mode == actual_mode && scope->websites_deferred == deferred &&
             scope->websites.size() == (deferred ? 1u : 0u) && scope_site_calls == 0,
             "Actual quick scope has no website targets; explicitly deferred complete scope retains targets but never claims they are running");
         finish_scope.release(); scope_worker.join();
@@ -1655,6 +2090,7 @@ void copy_tests(Harness& t) {
 #include "address_resolver_tests.hpp"
 #include "tun_parity_tests.hpp"
 #include "wired_session_recovery_tests.hpp"
+#include "early_recovery_tests.hpp"
 #include "session_expiry_recovery_tests.hpp"
 #include "recovery_latency_tests.hpp"
 #include "r11_parser_policy_tests.hpp"
@@ -1686,6 +2122,10 @@ int main(int argc, char** argv) {
     json_tests(t);
     wire_tests(t);
     policy_tests(t);
+    credential_probe_history_tests(t);
+    forced_login_expiry_tests(t);
+    authentication_admission_tests(t);
+    automatic_credential_handoff_tests(t);
     engine_tests(t);
     records_tests(t);
     history_detail_tests(t);
@@ -1700,6 +2140,7 @@ int main(int argc, char** argv) {
     address_resolver_tests(t);
     tun_parity_tests(t);
     wired_session_recovery_tests(t);
+    early_recovery_tests(t);
     session_expiry_recovery_tests(t);
     recovery_latency_tests(t);
     r11_parser_policy_tests(t);

@@ -154,6 +154,11 @@ template<class Check> void run_first_use_tun_runtime_tests(Check& check) {
         check(app.snapshot().busy && fake->captures == 2 && fake->probes == 1 && fake->attempts == 0,
             "first one-time and saved-account login reserve the fresh capture stage without requiring a remembered network");
         fake->release_capture();
+        firstusetunruntime::drain(app, [&] { return fake->probes_returned == 2 && !app.snapshot().busy && app.last_checked(); });
+        check(fake->attempts == 0 && fake->discoveries == 0 && !app.snapshot().online && fake->bound == fake->route() &&
+            app.snapshot().epoch != initial.epoch && !fake->files.count(L"network-memory.json"),
+            "a new first-use route is checked without authorizing it from a click on the previous attachment");
+        if (save) app.connect(); else app.login_once();
         firstusetunruntime::drain(app, [&] { return fake->discovery_entered.load(); });
         app.on_timer(kTimerAuto);
         check(app.snapshot().busy && app.snapshot().area == CampusArea::automatic && fake->bound == fake->route() &&
@@ -180,7 +185,7 @@ template<class Check> void run_first_use_tun_runtime_tests(Check& check) {
             fake->evidence().production_storage_accesses == 0 && fake->evidence().fake_wifi_calls == 0,
             "first-use TUN coverage uses injected protocol responses and isolated files and never changes DNS, proxy settings or real Wi-Fi");
     }
-    for (const int interruption : {0, 1, 2}) {
+    for (const int interruption : {0, 1, 2, 3}) {
         auto services = std::make_unique<Fake>(); auto* fake = services.get(); fake->hold_discovery = true;
         AppController app(nullptr, RuntimeMode::normal, std::move(services)); app.start();
         app.set_draft(Fake::credentials().account, Fake::credentials().password); app.login_once();
@@ -190,6 +195,8 @@ template<class Check> void run_first_use_tun_runtime_tests(Check& check) {
             "a truly cold default-manual first login reaches independent discovery without requiring prior checks, settings or memory");
         if (interruption == 2) { fake->changed = true; app.refresh_environment(); }
         else if (interruption == 1) app.cancel();
+        else if (interruption == 3) app.set_draft("fixture-b", "fixture-secret-b");
+        else check(!app.cancel_pending_manual_login(), "closing does not cancel a round the engine has admitted");
         fake->release_all();
         firstusetunruntime::drain(app, [&] { return fake->discoveries_returned == 1 && !app.snapshot().busy &&
             (interruption != 0 || app.snapshot().online); });
@@ -200,6 +207,9 @@ template<class Check> void run_first_use_tun_runtime_tests(Check& check) {
                 !app.snapshot().remembered && !fake->files.count(L"settings.json") &&
                 !fake->files.count(L"network-memory.json") && fake->credential_writes == 0 && !fake->timed_out,
                 "the default-manual first login succeeds once on a non-primary TUN attachment without settings, old success, memory or a saved account");
+        } else if (interruption == 3) {
+            check(fake->attempts == 0 && !app.snapshot().remembered && !fake->timed_out && !app.snapshot().busy,
+                "editing the account while a discovery is in flight blocks the stale submission");
         } else {
             check(fake->attempts == 0 && !app.snapshot().last_discovery && !app.snapshot().remembered &&
                 !app.snapshot().required_campus_confirmed && !fake->files.count(L"network-memory.json") &&

@@ -13,20 +13,20 @@
 | 平台 | 安装包 | 系统要求 |
 | --- | --- | --- |
 | macOS | [下载 DMG（1.2.0）](https://github.com/zhihebai/SZUConnect/releases/download/v1.2.0/SZUConnect-1.2.0-macOS-universal.dmg) | macOS 14+，Apple 芯片或 Intel |
-| Windows | [下载 EXE（1.1.0）](https://github.com/zhihebai/SZUConnect/releases/download/v1.1.0/SZUConnect-1.1.0-win-x64.exe) | Windows 11 x64 |
+| Windows | [下载 EXE（1.2.0）](https://github.com/zhihebai/SZUConnect/releases/download/v1.2.0/SZUConnect-1.2.0-win-x64.exe) | Windows 11 x64 |
 
 [项目说明与使用教程（PDF，10.27 更新）](https://github.com/zhihebai/SZUConnect/raw/refs/heads/main/docs/%E2%80%9C%E6%B7%B1%E5%A4%A7%E9%9A%8F%E8%BF%9E%E2%80%9D%E9%A1%B9%E7%9B%AE%E8%AF%B4%E6%98%8E%E4%B8%8E%E4%BD%BF%E7%94%A8%E6%95%99%E7%A8%8B-v1.0.pdf)
 
-macOS 版已签名并通过 Apple 公证。Windows 版尚未签名，首次打开时可能出现系统提示。
+macOS 版已签名并通过 Apple 公证。Windows EXE 没有 Authenticode 签名，首次打开可能出现系统提示。应用内更新会单独验证项目签名。
 
-Windows 下载 EXE 后运行，就能安装或升级；macOS 把应用拖进“应用程序”即可。升级会保留账号、设置和网络记忆。[安装、升级与卸载](docs/INSTALLATION.md)
+Windows 首次安装或从 1.1 升级，请下载并运行 EXE。新版在“设置 → 通用”里查看更新说明，点“下载并安装”即可升级。macOS 把应用拖进“应用程序”即可。升级会保留账号、设置和网络记忆。[安装、升级与卸载](docs/INSTALLATION.md)
 
 ## 开始使用
 
 先连上校园 Wi-Fi，或接好网线。
 
 - **macOS** 点菜单栏图标，打开“校园网自动登录”，按提示保存账号并允许当前网络。[菜单栏操作指南](macos/README.md)
-- **Windows** 在“连接”页保存账号，点“核验并记住校园网络”，再开启“自动重连”。
+- **Windows** 点任务栏通知区域的图标。首次登录可选“登录并记住”。需要自动登录时，打开“校园网自动登录”并保存账号。[托盘操作指南](windows/README.md)
 
 Wi-Fi 和网线需要分别允许。想在断开后找回校园 Wi-Fi，请在设置里选中要找回的网络，开启自动找网。
 
@@ -38,7 +38,7 @@ Wi-Fi 和网线需要分别允许。想在断开后找回校园 Wi-Fi，请在�
 
 | macOS | Windows |
 | --- | --- |
-| <a href="docs/images/macos-connection.png"><img src="docs/images/macos-connection.png" alt="macOS 菜单栏浮窗" width="300"></a> | <a href="docs/images/windows-connection.png"><img src="docs/images/windows-connection.png" alt="Windows 连接页" width="360"></a> |
+| <a href="docs/images/macos-connection.png"><img src="docs/images/macos-connection.png" alt="macOS 菜单栏浮窗" width="300"></a> | <a href="docs/images/windows-connection.png"><img src="docs/images/windows-connection.png" alt="Windows 托盘浮窗" width="360"></a> |
 
 ## 隐私与许可
 

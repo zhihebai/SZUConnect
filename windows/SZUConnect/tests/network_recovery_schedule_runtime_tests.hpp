@@ -57,10 +57,7 @@ public:
     szu::CampusArea selected_area = szu::CampusArea::automatic;
 };
 inline void finish(szu::app::AppController& app, const std::function<bool()>& completed) {
-    // First let the queued worker enter and finish. Consuming the constructor's
-    // pending UI message before the worker begins would arm an unrelated 0s timer.
-    wifiruntime::wait_for([&] { return completed() && !app.snapshot().busy; });
-    wifiruntime::wait_for([&] { app.on_changed(); return completed() && !app.snapshot().busy && app.next_check(); });
+    wifiruntime::wait_for([&] { app.on_changed(); return completed() && !app.worker_active() && !app.snapshot().busy && app.next_check(); });
     app.on_changed();
 }
 }
@@ -69,6 +66,51 @@ template<class Check> void run_network_recovery_schedule_runtime_tests(Check& ch
     using namespace szu;
     using namespace szu::app;
     using networkrecoveryscheduleruntime::Fake;
+    for (const bool refresh : {false, true}) {
+        auto services = std::make_unique<Fake>(); auto* fake = services.get();
+        int arms = 0;
+        AppController app(nullptr, RuntimeMode::normal, std::move(services), [&](UINT) { ++arms; return true; });
+        // Leave the worker unstarted to hold the exact interval between enqueue and dequeue.
+        app.refresh_environment();
+        const auto epoch = app.snapshot().epoch;
+        check(app.set_mode(MonitoringMode::observe) && app.next_check() && arms == 1, "queue fixture arms the first check");
+        app.on_timer(kTimerAuto);
+        check(app.worker_active() && !app.snapshot().busy && !app.next_check(), "the monitoring job is queued before engine admission");
+        if (refresh) app.on_timer(kTimerNetwork);
+        else app.on_changed();
+        check(app.worker_active() && app.snapshot().epoch == epoch && arms == 1 && !app.next_check() && !fake->probes,
+            refresh ? "a same-link refresh cannot rearm from a queued round's old state" :
+                      "a pending UI update cannot rearm from a queued round's old state");
+        app.shutdown();
+        check(!app.worker_active() && !fake->probes && !fake->evidence().fake_auth_submissions,
+              "shutdown discards work that never acquired a worker slot");
+    }
+    for (const bool refresh : {false, true}) {
+        auto services = std::make_unique<wifiruntime::Fake>(); auto* fake = services.get();
+        fake->block = true;
+        int arms = 0;
+        AppController app(nullptr, RuntimeMode::normal, std::move(services), [&](UINT) { ++arms; return true; });
+        app.start();
+        check(app.set_mode(MonitoringMode::recover) && app.set_wifi_auto_join(true), "enable a blocked fake search beside monitoring");
+        const auto original = app.next_check();
+        const int initial = arms;
+        app.on_timer(kTimerWiFi);
+        wifiruntime::wait_for([&] { return fake->evidence().fake_wifi_calls == 1; });
+        app.on_timer(kTimerAuto);
+        app.on_changed();
+        check(original && app.worker_active() && !app.next_check() && arms == initial,
+            "a due automatic round remains deferred until the unrelated search drains");
+        fake->release_wifi = true;
+        wifiruntime::wait_for([&] { return !app.worker_active(); });
+        if (refresh) app.on_timer(kTimerNetwork);
+        app.on_changed(); app.on_changed();
+        check(!app.worker_active() && app.next_check() == original && arms == initial + 1 &&
+            fake->evidence().fake_wifi_calls == 1 && !fake->evidence().fake_auth_submissions &&
+            !fake->evidence().network_calls && !fake->evidence().wifi_calls,
+            refresh ? "a same-link refresh after worker drain retains the deferred deadline exactly once" :
+                      "the completion wakeup restores a deferred deadline exactly once");
+        app.shutdown();
+    }
     {
         auto services = std::make_unique<Fake>(); auto* fake = services.get();
         AppController app(nullptr, RuntimeMode::normal, std::move(services)); app.start();

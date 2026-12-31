@@ -226,6 +226,19 @@ def generate():
 
     colors = tokens["color"]
     # ---------------- C++ ----------------
+    windows = SHARED / "windows"
+    local_copy = flatten(json.loads((windows / "copy.zh-CN.json").read_text("utf-8")))
+    if any(not isinstance(value, str) or not value.strip() for value in local_copy.values()):
+        raise ValueError("Windows copy must contain non-empty strings")
+    flat = {**flat, **local_copy}
+    panel = json.loads((windows / "design-tokens.json").read_text("utf-8"))
+    colors = {**colors, **panel["color"]}
+    tokens["font"].update(panel["font"])
+    for name, data in load_icons(windows / "icons").items():
+        for alias in {name, camel(name)}:
+            if alias in icon_aliases and icon_aliases[alias] != data:
+                raise ValueError(f"Duplicate icon alias {alias}")
+            icon_aliases[alias] = data
     files[WIN_OUT / "shared_copy.hpp"] = "\n".join([
         f"// {HEADER}", "#pragma once", "#include <string>", "#include <string_view>", "#include <utility>", "#include <vector>", "",
         "namespace szu::copy {", "// UTF-8 text for a dotted key; unknown keys return the key itself (visible, never blank).",
@@ -317,9 +330,11 @@ KEY_PATTERNS = [re.compile(r'SharedCopy\.[tf]\(\s*"([A-Za-z0-9_.]+)"'), re.compi
                 re.compile(r'\b(?:L|Lf)\(\s*"([A-Za-z0-9_.]+)"')]
 
 
-def used_keys():
+def used_keys(platform=None):
     found = {}
     for folder in (ROOT / "macos/SZUConnect/Sources", ROOT / "windows/SZUConnect"):
+        if platform and folder.relative_to(ROOT).parts[0] != platform:
+            continue
         if not folder.exists():
             continue
         for path in folder.rglob("*"):
@@ -363,9 +378,11 @@ def main():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, "utf-8")
             print("wrote", path.relative_to(ROOT))
-    for key, where in sorted(used_keys().items()):
-        if key not in flat:
-            problems.append(f"unknown copy key {key!r} used in {where}")
+    common = flatten(json.loads((SHARED / "copy.zh-CN.json").read_text("utf-8")))
+    for platform, available in (("macos", common), ("windows", flat)):
+        for key, where in sorted(used_keys(platform).items()):
+            if key not in available:
+                problems.append(f"unknown copy key {key!r} used in {where}")
     for key in sorted(fixture_keys()):
         if key not in flat:
             problems.append(f"unknown copy key {key!r} referenced by shared fixtures")

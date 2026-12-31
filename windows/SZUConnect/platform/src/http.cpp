@@ -1,4 +1,5 @@
 #include "szu/win/http.hpp"
+#include "szu/win/release_http.hpp"
 
 #include <windows.h>
 #include <winhttp.h>
@@ -20,7 +21,7 @@
 namespace szu::win {
 namespace {
 
-constexpr wchar_t kAgent[] = L"SZUConnect/1.1.0 (Windows)";
+constexpr wchar_t kAgent[] = L"SZUConnect/1.2.0 (Windows)";
 static_assert(recovery_connection_error(ERROR_WINHTTP_CANNOT_CONNECT));
 static_assert(recovery_connection_error(ERROR_WINHTTP_CONNECTION_ERROR));
 
@@ -116,7 +117,20 @@ private:
     std::thread thread_;
 };
 
-HttpResponse perform(HINTERNET session, bool cookies, const HttpRequest& request, const CancelToken& token) {
+std::string release_header(HINTERNET request, const wchar_t* name) {
+    wchar_t value[4096];
+    DWORD bytes = sizeof(value), index = 0;
+    if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM, name, value, &bytes, &index)) return {};
+    DWORD duplicate = 0;
+    if (WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM, name, nullptr, &duplicate, &index) ||
+        GetLastError() != ERROR_WINHTTP_HEADER_NOT_FOUND) return {};
+    const std::wstring_view text(value, bytes / sizeof(wchar_t));
+    if (std::any_of(text.begin(), text.end(), [](wchar_t c) { return c < 33 || c > 126; })) return {};
+    return narrow(text);
+}
+
+HttpResponse perform(HINTERNET session, bool cookies, const HttpRequest& request, const CancelToken& token,
+                     ReleaseResponse* release = nullptr) {
     HttpResponse response;
     const auto started = std::chrono::steady_clock::now();
     auto finish = [&](HttpError error) {
@@ -141,7 +155,7 @@ HttpResponse perform(HINTERNET session, bool cookies, const HttpRequest& request
     HandleGuard& guard = *lifetime;
     guard.connect = WinHttpConnect(session, widen(url->host).c_str(), port, 0);
     if (!guard.connect) return finish_error(GetLastError());
-    guard.request = WinHttpOpenRequest(guard.connect, L"GET", object.c_str(), nullptr, WINHTTP_NO_REFERER,
+    guard.request = WinHttpOpenRequest(guard.connect, release && request.headers_only ? L"HEAD" : L"GET", object.c_str(), nullptr, WINHTTP_NO_REFERER,
                                        WINHTTP_DEFAULT_ACCEPT_TYPES, secure ? WINHTTP_FLAG_SECURE : 0);
     if (!guard.request) {
         const DWORD code = GetLastError();
@@ -150,13 +164,14 @@ HttpResponse perform(HINTERNET session, bool cookies, const HttpRequest& request
     }
     DWORD features = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_KEEP_ALIVE;
     if (!cookies || !request.allow_cookies) features |= WINHTTP_DISABLE_COOKIES;
-    WinHttpSetOption(guard.request, WINHTTP_OPTION_DISABLE_FEATURE, &features, sizeof features);
     DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-    WinHttpSetOption(guard.request, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof redirect);
     DWORD autologon = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
-    WinHttpSetOption(guard.request, WINHTTP_OPTION_AUTOLOGON_POLICY, &autologon, sizeof autologon);
     const int phase = request.timeout_ms;
-    WinHttpSetTimeouts(guard.request, phase, phase, phase, phase);
+    if (!WinHttpSetOption(guard.request, WINHTTP_OPTION_DISABLE_FEATURE, &features, sizeof features) ||
+        !WinHttpSetOption(guard.request, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof redirect) ||
+        !WinHttpSetOption(guard.request, WINHTTP_OPTION_AUTOLOGON_POLICY, &autologon, sizeof autologon) ||
+        !WinHttpSetTimeouts(guard.request, phase, phase, phase, phase))
+        return finish_error(GetLastError());
 
     const std::uint64_t registration = token.on_cancel([lifetime] { lifetime->close(); });
     Deadline deadline(request.timeout_ms, guard);
@@ -182,7 +197,15 @@ HttpResponse perform(HINTERNET session, bool cookies, const HttpRequest& request
                              &status, &size, WINHTTP_NO_HEADER_INDEX))
         return fail(GetLastError());
     response.status = static_cast<int>(status);
-    if (status >= 300 && status < 400) {
+    if (release) {
+        if (status == 302) release->location = release_header(guard.request, L"Location");
+        if (status == 200 && request.headers_only) release->length = release_header(guard.request, L"Content-Length");
+        if (status == 403 || status == 429 || status == 200) {
+            release->remaining = release_header(guard.request, L"X-RateLimit-Remaining");
+            release->reset = release_header(guard.request, L"X-RateLimit-Reset");
+            release->retry_after = release_header(guard.request, L"Retry-After");
+        }
+    } else if (status >= 300 && status < 400) {
         // Classify one bounded Location in RAM. Missing/oversized/invalid values are
         // not candidates, and the original header never enters HttpResponse or logs.
         DWORD location_bytes = 0;
@@ -200,16 +223,16 @@ HttpResponse perform(HINTERNET session, bool cookies, const HttpRequest& request
             }
         }
     }
-    if (request.headers_only || (status >= 300 && status < 400)) {
+    if (request.headers_only || (release && status != 200) || (status >= 300 && status < 400)) {
         token.remove(registration);
         guard.close();
-        return finish(status >= 300 && status < 400 && !request.headers_only ? HttpError::redirect : HttpError::none);
+        return finish(status >= 300 && status < 400 && !request.headers_only && !release ? HttpError::redirect : HttpError::none);
     }
     DWORD declared = 0;
     size = sizeof declared;
-    if (WinHttpQueryHeaders(guard.request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
-                            &declared, &size, WINHTTP_NO_HEADER_INDEX) &&
-        declared > request.max_bytes) {
+    const bool has_length = WinHttpQueryHeaders(guard.request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_HEADER_NAME_BY_INDEX, &declared, &size, WINHTTP_NO_HEADER_INDEX) != FALSE;
+    if (has_length && declared > request.max_bytes) {
         token.remove(registration);
         guard.close();
         return finish(HttpError::tooLarge);
@@ -233,6 +256,7 @@ HttpResponse perform(HINTERNET session, bool cookies, const HttpRequest& request
     token.remove(registration);
     guard.close();
     if (token.cancelled()) return finish(HttpError::cancelled);
+    if (has_length && status == 200 && response.body.size() != declared) return finish(HttpError::network);
     return finish(HttpError::none);
 }
 
@@ -251,6 +275,15 @@ HttpResponse HttpSession::get(const HttpRequest& request, const CancelToken& tok
 HttpResponse http_get(const HttpRequest& request, const CancelToken& token) {
     HttpSession session(request.proxy, false);
     return session.get(request, token);
+}
+
+ReleaseResponse release_get(const HttpRequest& request, const CancelToken& token) {
+    ReleaseResponse result;
+    const auto session = open_session(ProxyMode::system);
+    if (!session) { result.error = HttpError::network; return result; }
+    const auto close = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>(session, WinHttpCloseHandle);
+    static_cast<HttpResponse&>(result) = perform(session, false, request, token, &result);
+    return result;
 }
 
 }  // namespace szu::win

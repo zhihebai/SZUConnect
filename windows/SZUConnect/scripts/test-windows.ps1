@@ -14,7 +14,7 @@ try {
     $exe = Get-SzuExecutable $BuildDir $Configuration $version
     $testRun = Join-Path $ReportDir ('ctest-' + $Configuration + '-' + [Guid]::NewGuid().ToString('N'))
     [IO.Directory]::CreateDirectory($testRun) | Out-Null
-    Invoke-SzuNative 'ctest' @('--test-dir', $BuildDir, '-C', $Configuration, '--output-on-failure', '--output-junit', (Join-Path $testRun 'core-tests.xml')) 'Core tests'
+    Invoke-SzuNative 'ctest' @('--test-dir', $BuildDir, '-C', $Configuration, '--no-tests=error', '--output-on-failure', '--output-junit', (Join-Path $testRun 'core-tests.xml')) 'Core tests'
     foreach ($tool in 'tools/reference/verify_fixtures.py', 'tools/generate_shared.py', 'tools/check_ui_resources.py') {
         $arguments = @($python.Prefix) + @((Join-Path $context.Repo $tool))
         if ($tool -eq 'tools/generate_shared.py') { $arguments += '--check' }

@@ -32,8 +32,15 @@ public:
         if (mode_ != RuntimeMode::normal || token.cancelled()) return wifi::Result::cancelled;
         ++evidence_.wifi_calls; return win::recover_wifi(networks, power, token);
     }
+    std::optional<bool> wifi_power_state() override {
+        if (mode_ != RuntimeMode::normal) return std::nullopt;
+        ++evidence_.wifi_calls; return win::wifi_power_state();
+    }
     ConnectivityReport probe(ProbeMode mode, const CancelToken& token) override {
         ++evidence_.network_calls; return service_.probe(mode, token);
+    }
+    ConnectivityReport probe_verification_hints(const CancelToken& token) override {
+        return probe(ProbeMode::complete, token);
     }
     CampusDiscovery discover(CampusArea area, const CancelToken& token) override {
         if (mode_ == RuntimeMode::observeOnly) return {};
@@ -69,6 +76,11 @@ public:
     bool write(const wchar_t* name, const std::string& data) override {
         if (mode_ == RuntimeMode::observeOnly) return false;
         ++evidence_.production_storage_accesses; return storage_.write(name, data);
+    }
+    bool replace_recovery(const std::string& expected, const std::string& replacement) override {
+        if (mode_ != RuntimeMode::normal) return false;
+        ++evidence_.production_storage_accesses;
+        return storage_.replace_recovery(expected, replacement);
     }
     bool write_preserving(const wchar_t* name, const std::string& data, bool preserve) override {
         if (mode_ == RuntimeMode::observeOnly) return false;
@@ -195,7 +207,7 @@ private:
 
 class OfflineRuntime final : public RuntimeServices {
 public:
-    OfflineRuntime() {
+    explicit OfflineRuntime(bool portal = false) : portal_(portal) {
         files_[L"settings.json"] = R"({"formatVersion":1,"monitoringMode":"manual","area":"teaching","probeMode":"complete","appearanceMode":"system","tutorial":{"status":"completed"}})";
     }
     RuntimeMode mode() const override { return RuntimeMode::offlineSmoke; }
@@ -206,6 +218,10 @@ public:
     ConnectivityReport probe(ProbeMode mode, const CancelToken& token) override {
         ++evidence_.fake_probe_calls;
         auto r = ConnectivityReport::simple(connected_, connected_); r.mode = mode;
+        if (portal_ && !connected_ && !token.cancelled()) {
+            r.apple.state = EndpointState::redirect;
+            r.apple.campus_area_hint = CampusPortalHint::teaching;
+        }
         if (token.cancelled()) r.apple.state = r.microsoft.state = EndpointState::cancelled;
         return r;
     }
@@ -255,12 +271,17 @@ public:
 private:
     RuntimeEvidence evidence_;
     std::atomic<bool> connected_{false};
+    const bool portal_;
     std::map<std::wstring, std::string> files_; // controller/worker serialize writes through existing engine gates
     std::mutex files_mutex_;
     bool launch_ = false;
     std::optional<Credentials> credentials_{Credentials{"offline-fixture", "offline-password"}};
 };
 }  // namespace
+std::unique_ptr<RuntimeServices> make_offline_portal_runtime() {
+    return std::make_unique<OfflineRuntime>(true);
+}
+
 std::unique_ptr<RuntimeServices> make_runtime(RuntimeMode mode) {
     if (mode == RuntimeMode::offlineSmoke) return std::make_unique<OfflineRuntime>();
     return std::make_unique<NativeRuntime>(mode);

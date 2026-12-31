@@ -293,6 +293,11 @@ bool source_current(Transfer& transfer) {
             GetUnicastIpAddressEntry(&row) != NO_ERROR || row.DadState != IpDadStatePreferred) {
             transfer.stale = true; return false;
         }
+        // Cancellation or a lease change may race the native route lookup.
+        if ((transfer.lease_current && !transfer.lease_current()) || transfer.token.cancelled()) {
+            transfer.stale = true;
+            return false;
+        }
         return within_deadline(transfer);
     } catch (...) { transfer.stale = true; return false; } // Never unwind through libcurl's C callbacks.
 }
@@ -1184,8 +1189,15 @@ bool physical_http_native_socket_test(std::uint32_t index, std::uint64_t luid) {
         current_value = true; transfer.stale = false; transfer.deadline = Clock::now();
         result = result && prerequisite(&transfer,nullptr,good,0,0)==CURL_PREREQFUNC_ABORT && !transfer.request_started &&
             classify(CURLE_ABORTED_BY_CALLBACK,transfer)==HttpError::timeout;
-        token.cancel();
-        result = result && prerequisite(&transfer, nullptr, good, 0, 0) == CURL_PREREQFUNC_ABORT && progress(&transfer,0,0,0,0)==1;
+        transfer.deadline = Clock::time_point::max();
+        transfer.timed_out = false;
+        current = [&] { lease_value = false; return true; };
+        result = result && prerequisite(&transfer, nullptr, good, 0, 0) == CURL_PREREQFUNC_ABORT && !transfer.request_started;
+        lease_value = true;
+        transfer.stale = false;
+        current = [&] { token.cancel(); return true; };
+        result = result && prerequisite(&transfer, nullptr, good, 0, 0) == CURL_PREREQFUNC_ABORT && !transfer.request_started &&
+            token.cancelled() && progress(&transfer,0,0,0,0)==1;
         result = result && classify(CURLE_ABORTED_BY_CALLBACK,transfer)==HttpError::cancelled;
         closesocket(socket_value);
     }

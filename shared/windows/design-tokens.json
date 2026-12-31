@@ -1,0 +1,90 @@
+{
+  "color": {
+    "panelInk": {
+      "light": "#1D1D1F",
+      "dark": "#F5F5F7"
+    },
+    "panelTertiary": {
+      "light": "#00000057",
+      "dark": "#FFFFFF5C"
+    },
+    "panelGreen": {
+      "light": "#28A745",
+      "dark": "#30D158"
+    },
+    "panelOrange": {
+      "light": "#EE8500",
+      "dark": "#FF9F0A"
+    },
+    "panelRed": {
+      "light": "#D9342B",
+      "dark": "#FF5A50"
+    },
+    "panelBlue": {
+      "light": "#0A6CFF",
+      "dark": "#1369E4"
+    },
+    "panelBackground": {
+      "light": "#F9F9F9",
+      "dark": "#2B2B2B"
+    },
+    "panelAcrylic": {
+      "light": "#F9F9F9AD",
+      "dark": "#2B2B2BBA"
+    },
+    "panelGuideAcrylic": {
+      "light": "#F9F9F999",
+      "dark": "#202020AD"
+    },
+    "panelToolAcrylic": {
+      "light": "#F3F3F39E",
+      "dark": "#202020B5"
+    },
+    "panelMenuAcrylic": {
+      "light": "#FCFCFCB5",
+      "dark": "#2C2C2CC2"
+    },
+    "panelDialogAcrylic": {
+      "light": "#FBFBFBD6",
+      "dark": "#2C2C2CE0"
+    },
+    "panelToolCard": {
+      "light": "#FFFFFF59",
+      "dark": "#FFFFFF0D"
+    },
+    "panelToolFooter": {
+      "light": "#0B223A09",
+      "dark": "#00000025"
+    },
+    "panelSecondaryInk": {
+      "light": "#000000B2",
+      "dark": "#FFFFFFDF"
+    },
+    "panelLinkInk": {
+      "light": "#002965",
+      "dark": "#CCF4FF"
+    },
+    "panelField": {
+      "light": "#F0F3F6",
+      "dark": "#363A3E"
+    },
+    "panelFieldFocused": {
+      "light": "#F8FAFC",
+      "dark": "#24272B"
+    },
+    "panelScrim": {
+      "light": "#0A1D3038",
+      "dark": "#0000004D"
+    },
+    "panelRim": {
+      "light": "#132D4219",
+      "dark": "#E1EEFF24"
+    }
+  },
+  "font": {
+    "panelTitle": {
+      "size": 20,
+      "weight": 600
+    }
+  }
+}

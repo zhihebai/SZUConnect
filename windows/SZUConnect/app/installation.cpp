@@ -16,11 +16,13 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
 #include <sstream>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <cstdint>
 #include <cstdio>
@@ -34,7 +36,7 @@ namespace szu::app {
 namespace {
 namespace fs = std::filesystem;
 constexpr wchar_t kWindowClass[] = L"SZUConnect.MainWindow.v1";
-constexpr UINT kQuit = 40006; // Same existing tray command, including portable versions.
+constexpr wchar_t kInstallMutex[] = L"Local\\SZUConnect.Installation.v1";
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunName[] = L"SZUConnect";
 constexpr wchar_t kUninstallKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SZUConnect";
@@ -47,7 +49,7 @@ constexpr wchar_t kLegacyDocumentsDirectory[] = L"说明与许可";
 constexpr DWORD kWaitMs = 30000;
 constexpr DWORD kCleanupReadyWaitMs = 20000;
 constexpr std::size_t kDocumentLimit = 2 * 1024 * 1024;
-const std::array<const wchar_t*, 4> kDocumentNames{
+constexpr std::array<const wchar_t*, 4> kDocumentNames{
     L"README.md", L"LICENSE", L"THIRD-PARTY-NOTICES.md", L"curl-COPYING.txt"};
 
 struct Handle {
@@ -95,6 +97,17 @@ bool plain_directory(const fs::path& path) {
     const DWORD attrs = GetFileAttributesW(path.c_str());
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) && !(attrs & FILE_ATTRIBUTE_REPARSE_POINT);
 }
+enum class DirectoryState { missing, present, unsafe };
+DirectoryState directory_state(DWORD attributes, DWORD error) {
+    if (attributes == INVALID_FILE_ATTRIBUTES)
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? DirectoryState::missing : DirectoryState::unsafe;
+    return (attributes & FILE_ATTRIBUTE_DIRECTORY) && !(attributes & FILE_ATTRIBUTE_REPARSE_POINT) ?
+        DirectoryState::present : DirectoryState::unsafe;
+}
+DirectoryState inspect_directory(const fs::path& path) {
+    const auto attributes = GetFileAttributesW(path.c_str());
+    return directory_state(attributes, GetLastError());
+}
 // Reject directory junctions as well as symlinks, including at ancestor boundaries.
 bool safe_ancestors(const fs::path& path) {
     if (!path.is_absolute() || path.native().rfind(L"\\\\", 0) == 0) return false;
@@ -118,7 +131,9 @@ public:
         for (const auto& component : path.lexically_normal()) {
             accumulated /= component;
             if (!accumulated.is_absolute()) continue;
-            if (!path_exists(accumulated)) break;
+            const auto state = inspect_directory(accumulated);
+            if (state == DirectoryState::missing) break;
+            if (state != DirectoryState::present) return false;
             if (std::any_of(entries_.begin(), entries_.end(), [&](const auto& e) { return e.handle && equal_path(e.path, accumulated); })) continue;
             HANDLE handle = CreateFileW(accumulated.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                 FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
@@ -268,7 +283,11 @@ bool payload_inventory(const fs::path& folder, const wchar_t* documents = kDocum
     }
     return !ec && actual == expected;
 }
-const wchar_t* owned_payload_directory(const fs::path& folder) {
+struct PayloadIdentity {
+    std::wstring documents;
+    std::string manifest;
+};
+const wchar_t* owned_payload_directory(const fs::path& folder, PayloadIdentity* identity = nullptr) {
     const wchar_t* documents = nullptr;
     for (const auto* candidate : {kDocumentsDirectory, kLegacyDocumentsDirectory}) {
         if (payload_inventory(folder, candidate)) { documents = candidate; break; }
@@ -278,37 +297,59 @@ const wchar_t* owned_payload_directory(const fs::path& folder) {
     const auto recorded = read_bytes(folder / kManifestName, 1024, ok);
     if (!ok) return nullptr;
     const auto actual = manifest_for(folder, documents);
-    return !actual.empty() && recorded == actual ? documents : nullptr;
+    if (actual.empty() || recorded != actual) return nullptr;
+    if (identity) *identity = {documents, recorded};
+    return documents;
 }
 bool owned_payload(const fs::path& folder) {
     return owned_payload_directory(folder) != nullptr;
 }
-bool remove_owned_payload(const fs::path& folder) {
-    const auto* documents = owned_payload_directory(folder);
-    if (!documents) return false;
-    // No recursive removal: each expected ordinary file is checked again.
-    auto names = payload_files(documents); names.emplace_back(kManifestName);
-    for (const auto& name : names) {
-        const auto path = folder / name;
-        if (!regular(path) || !DeleteFileW(path.c_str())) return false;
-    }
-    return RemoveDirectoryW((folder / documents).c_str()) && RemoveDirectoryW(folder.c_str());
-}
+enum class PayloadRemoval { removed, blocked, restoreFailed };
+PayloadRemoval remove_owned_payload(const fs::path& folder);
 bool root_identity(const fs::path& root) {
     bool ok = false;
     return read_bytes(root / L"installation.id", 128, ok) == kRootIdentity && ok;
 }
-bool root_inventory(const fs::path& root) {
+bool root_inventory(const fs::path& root, PayloadIdentity* active = nullptr, PayloadIdentity* backup = nullptr) {
     if (!plain_directory(root) || !safe_ancestors(root) || !root_identity(root)) return false;
     std::error_code ec;
     for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
         const auto name = it->path().filename().native();
         if (name == L"installation.id") { if (!regular(it->path())) return false; }
-        else if (name == L"current" || name == L"previous") { if (!owned_payload(it->path())) return false; }
+        else if (name == L"current" || name == L"previous") {
+            if (!owned_payload_directory(it->path(), name == L"current" ? active : backup)) return false;
+        }
         else return false;
     }
     return !ec;
 }
+bool matches_payload(const fs::path& folder, const PayloadIdentity& expected) {
+    PayloadIdentity found;
+    return !expected.manifest.empty() && owned_payload_directory(folder, &found) &&
+        found.documents == expected.documents && found.manifest == expected.manifest;
+}
+// Hold the verified files stable while removing the other payload or starting the restored one.
+class RollbackGuard {
+    DirectoryPins directories_;
+    std::array<Handle, kDocumentNames.size() + 2> files_;
+public:
+    bool verify(const fs::path& folder, const PayloadIdentity& expected) {
+        if (expected.manifest.empty() || !directories_.pin(folder / expected.documents) ||
+            !root_identity(folder.parent_path())) return false;
+        auto names = payload_files(expected.documents.c_str());
+        names.emplace_back(kManifestName);
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            const auto handle = CreateFileW((folder / names[i]).c_str(), GENERIC_READ, FILE_SHARE_READ,
+                nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (handle == INVALID_HANDLE_VALUE) return false;
+            files_[i].value = handle;
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (!GetFileInformationByHandle(handle, &info) || info.nNumberOfLinks != 1 ||
+                (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
+        }
+        return matches_payload(folder, expected);
+    }
+};
 bool move_directory(const fs::path& from, const fs::path& to) {
     return safe_ancestors(from) && safe_ancestors(to) && !path_exists(to) && MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH);
 }
@@ -352,17 +393,22 @@ void cleanup_created_stage(const fs::path& stage) {
     RemoveDirectoryW(stage.c_str());
 }
 
+using Version = std::array<unsigned short, 4>;
+bool version_older(const Version& incoming, const Version& installed) { return incoming < installed; }
+std::optional<Version> file_version(const fs::path& path);
 struct TransactionCallbacks {
+    std::function<std::optional<Version>(const fs::path&)> read_version = file_version;
+    bool background = false;
     std::function<bool()> reuse_running_current = [] { return false; };
     std::function<bool()> stop_old = [] { return true; };
     std::function<bool()> apply_links = [] { return true; };
     std::function<bool()> restore_links = [] { return true; };
     std::function<bool(const fs::path&)> launch_ready = [](const fs::path&) { return true; };
     std::function<bool()> stop_new = [] { return true; };
-    std::function<void(const fs::path&)> restart_old = [](const fs::path&) {};
+    std::function<void(const PayloadIdentity&)> restart_old = [](const PayloadIdentity&) {};
     int fail_at = 0;
 };
-struct TransactionResult { bool ok = false; std::string key; };
+struct TransactionResult { bool ok = false; std::string key; bool backup_retained = false; };
 TransactionResult transact(const fs::path& root, const Payload& payload, TransactionCallbacks& callbacks) {
     if (!safe_ancestors(root) || !document_input_valid(payload)) return {false, "installation.unsafePath"};
     if (!path_exists(root)) {
@@ -371,23 +417,44 @@ TransactionResult transact(const fs::path& root, const Payload& payload, Transac
         if (ec || !plain_directory(root) || !safe_ancestors(root) || !write_new(root / L"installation.id", kRootIdentity))
             return {false, "installation.createFailed"};
     }
-    if (!root_inventory(root)) return {false, "installation.unrecognizedFiles"};
+    PayloadIdentity initial_current, initial_previous;
+    if (!root_inventory(root, &initial_current, &initial_previous)) return {false, "installation.unrecognizedFiles"};
     const auto current = root / L"current", previous = root / L"previous";
+    const auto active = inspect_directory(current);
+    const auto backup = inspect_directory(previous);
+    if (active == DirectoryState::unsafe || backup == DirectoryState::unsafe) return {false, "installation.unrecognizedFiles"};
+    const bool had_current = active == DirectoryState::present || backup == DirectoryState::present;
+    const auto& original = active == DirectoryState::present ? initial_current : initial_previous;
+    if (had_current) {
+        if (original.manifest.empty()) return {false, "installation.unrecognizedFiles"};
+        const auto& baseline = active == DirectoryState::present ? current : previous;
+        const auto incoming_version = callbacks.read_version(payload.source);
+        const auto installed_version = callbacks.read_version(baseline / L"SZUConnect.exe");
+        if (!incoming_version || !installed_version) return {false, "installation.unrecognizedFiles"};
+        if (version_older(*incoming_version, *installed_version)) return {false, "installation.newerInstalled"};
+    }
     // Recovery from interruption between the two atomic directory renames.
-    if (!path_exists(current) && path_exists(previous) && !move_directory(previous, current)) return {false, "installation.restoreFailed"};
+    if (active == DirectoryState::missing && backup == DirectoryState::present &&
+        (!matches_payload(previous, original) || !move_directory(previous, current) || !matches_payload(current, original)))
+        return {false, "installation.restoreFailed", matches_payload(previous, original)};
+    const auto restart_original = [&] {
+        if (!had_current) return true;
+        if (!root_identity(root) || !matches_payload(current, original)) return false;
+        callbacks.restart_old(original);
+        return true;
+    };
     if (same_payload(current, payload)) {
-        if (callbacks.reuse_running_current()) return callbacks.launch_ready(current / L"SZUConnect.exe") ?
+        if (callbacks.reuse_running_current()) return (callbacks.background || callbacks.launch_ready(current / L"SZUConnect.exe")) ?
             TransactionResult{true, {}} : TransactionResult{false, "installation.startFailed"};
         if (!callbacks.stop_old()) return {false, "installation.closeFailed"};
         if (!callbacks.apply_links()) {
-            const bool restored = callbacks.restore_links(); callbacks.restart_old(current / L"SZUConnect.exe");
-            return {false, restored ? "installation.shortcutFailed" : "installation.restoreFailed"};
+            const bool restored = callbacks.restore_links();
+            return {false, restart_original() && restored ? "installation.shortcutFailed" : "installation.restoreFailed"};
         }
         if (!callbacks.launch_ready(current / L"SZUConnect.exe")) {
             const bool restored = callbacks.restore_links();
-            if (!callbacks.stop_new()) return {false, "installation.closeFailedBackupRetained"};
-            callbacks.restart_old(current / L"SZUConnect.exe");
-            return {false, restored ? "installation.startFailed" : "installation.restoreFailed"};
+            if (!callbacks.stop_new()) return {false, "installation.closeFailed"};
+            return {false, restart_original() && restored ? "installation.startFailed" : "installation.restoreFailed"};
         }
         return {true, {}};
     }
@@ -397,25 +464,34 @@ TransactionResult transact(const fs::path& root, const Payload& payload, Transac
     if (!create_stage(stage, payload)) { cleanup_created_stage(stage); return {false, "installation.copyFailed"}; }
     if (callbacks.fail_at == 1) { cleanup_created_stage(stage); return {false, "installation.copyFailed"}; }
     if (!callbacks.stop_old()) { cleanup_created_stage(stage); return {false, "installation.closeFailed"}; }
-    const bool had_current = path_exists(current);
-    if (path_exists(previous) && !remove_owned_payload(previous)) {
-        cleanup_created_stage(stage); callbacks.restart_old(current / L"SZUConnect.exe");
-        return {false, "installation.backupFailed"};
+    const auto rotation = active == DirectoryState::present && backup == DirectoryState::present ?
+        remove_owned_payload(previous) : PayloadRemoval::removed;
+    if (rotation != PayloadRemoval::removed) {
+        cleanup_created_stage(stage);
+        return {false, !restart_original() || rotation == PayloadRemoval::restoreFailed ? "installation.restoreFailed" : "installation.backupFailed"};
     }
     bool backed_up = false, published = false, links_applied = false;
     const auto rollback = [&](const char* key) -> TransactionResult {
         const bool links_restored = !links_applied || callbacks.restore_links();
-        if (published && !callbacks.stop_new()) return {false, "installation.closeFailedBackupRetained"};
-        if (published && !remove_owned_payload(current)) return {false, "installation.restoreFailed"};
-        if (backed_up && !move_directory(previous, current)) return {false, "installation.restoreFailed"};
+        if (published && !callbacks.stop_new()) {
+            const bool retained = backed_up && matches_payload(previous, original);
+            return {false, retained ? "installation.closeFailedBackupRetained" : "installation.closeFailed", retained};
+        }
+        if (backed_up || published) {
+            RollbackGuard guard;
+            if (backed_up && !guard.verify(previous, original)) return {false, "installation.restoreFailed"};
+            if (published && remove_owned_payload(current) != PayloadRemoval::removed)
+                return {false, "installation.restoreFailed", backed_up && matches_payload(previous, original)};
+        }
+        if (backed_up && !move_directory(previous, current))
+            return {false, "installation.restoreFailed", matches_payload(previous, original)};
         cleanup_created_stage(stage);
-        callbacks.restart_old(current / L"SZUConnect.exe");
-        return {false, links_restored ? key : "installation.restoreFailed"};
+        return {false, restart_original() && links_restored ? key : "installation.restoreFailed"};
     };
     if (had_current) {
         if (!move_directory(current, previous)) {
-            cleanup_created_stage(stage); callbacks.restart_old(current / L"SZUConnect.exe");
-            return {false, "installation.backupFailed"};
+            cleanup_created_stage(stage);
+            return {false, restart_original() ? "installation.backupFailed" : "installation.restoreFailed"};
         }
         backed_up = true;
     }
@@ -445,8 +521,6 @@ bool szu_executable(const fs::path& path) {
     return string_value(L"OriginalFilename") == L"SZUConnect.exe" && string_value(L"InternalName") == L"SZUConnect" &&
         string_value(L"ProductName") == L"深大随连 SZUConnect（非深圳大学官方应用）";
 }
-using Version = std::array<unsigned short, 4>;
-bool version_older(const Version& incoming, const Version& installed) { return incoming < installed; }
 std::optional<Version> file_version(const fs::path& path) {
     if (!safe_ancestors(path) || !regular(path)) return std::nullopt;
     DWORD ignored = 0;
@@ -483,27 +557,111 @@ struct ExistingProcess {
     DWORD pid = 0;
     fs::path path;
     bool found = false;
+    bool blocked = false;
+    HWND window = nullptr;
 };
-ExistingProcess existing_process() {
+bool exact_window(HWND window, DWORD pid) {
+    DWORD owner = 0;
+    wchar_t name[128]{};
+    return window && pid && pid != GetCurrentProcessId() &&
+        GetWindowThreadProcessId(window, &owner) && owner == pid &&
+        GetClassNameW(window, name, static_cast<int>(std::size(name))) && std::wstring_view(name) == kWindowClass &&
+        GetAncestor(window, GA_ROOT) == window && !GetWindow(window, GW_OWNER) &&
+        FindWindowW(kWindowClass, nullptr) == window && !FindWindowExW(nullptr, window, kWindowClass, nullptr);
+}
+ExistingProcess existing_process(bool wait_for_window = false) {
     ExistingProcess result;
-    HWND window = FindWindowW(kWindowClass, nullptr);
-    if (!window) return result;
-    GetWindowThreadProcessId(window, &result.pid);
+    result.window = FindWindowW(kWindowClass, nullptr);
+    if (!result.window) {
+        Handle instance(OpenMutexW(wait_for_window ? SYNCHRONIZE | MUTEX_MODIFY_STATE : SYNCHRONIZE,
+                                   FALSE, L"Local\\SZUConnect.Instance.v1"));
+        result.blocked = instance.value || GetLastError() != ERROR_FILE_NOT_FOUND;
+        if (!wait_for_window || !instance.value) return result;
+        const auto status = WaitForSingleObject(instance.value, 10000);
+        if (status != WAIT_OBJECT_0 && status != WAIT_ABANDONED) return result;
+        if (!ReleaseMutex(instance.value) || status == WAIT_ABANDONED) return result;
+        result.window = FindWindowW(kWindowClass, nullptr);
+        if (!result.window) return result;
+    }
+    result.blocked = true;
+    GetWindowThreadProcessId(result.window, &result.pid);
+    if (!exact_window(result.window, result.pid)) return result;
     Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, result.pid));
     if (!process.value || !same_user(process.value)) return result;
     result.path = process_path(process.value);
     result.found = szu_executable(result.path);
+    result.blocked = !result.found;
     return result;
 }
-bool stop_process(DWORD pid, const fs::path& expected) {
+
+// A legacy window treats the normal tray command as unconditional quit. Maintenance
+// uses a separate, synchronous two-step request so no late queued quit can discard edits.
+constexpr DWORD kExitProbe = 0x535a5501, kExitOffer = 0x55000000, kExitRequest = 0x56000000, kExitAck = 0x57000000;
+constexpr DWORD kNonceMask = 0x00ffffff;
+constexpr DWORD kReplyTimeout = 2000;
+struct ExitOffer {
+    DWORD nonce = 0;
+    ULONGLONG issued = 0;
+
+    LRESULT reply(WPARAM operation, LPARAM target_pid, bool safe, bool locked, ULONGLONG now, bool& exit) {
+        exit = false;
+        const auto prior = std::exchange(nonce, 0u);
+        if (!locked || !safe || target_pid != static_cast<LPARAM>(GetCurrentProcessId())) return 0;
+        if (operation == kExitProbe) {
+            DWORD random = 0;
+            if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&random), sizeof random,
+                               BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return 0;
+            nonce = (random & kNonceMask) | 1u;
+            issued = now;
+            return kExitOffer | nonce;
+        }
+        if (!prior || operation != (kExitRequest | prior) || now - issued >= kReplyTimeout) return 0;
+        exit = true;
+        return kExitAck | prior;
+    }
+};
+
+template<class Valid, class Send, class Wait>
+bool request_safe_exit(DWORD pid, Valid valid, Send send, Wait wait) {
+    if (!valid()) return false;
+    const auto offer = send(kExitProbe, pid);
+    const auto nonce = offer & kNonceMask;
+    if (!nonce || offer != (kExitOffer | nonce) || !valid()) return false;
+    return send(kExitRequest | nonce, pid) == (kExitAck | nonce) && wait();
+}
+
+DWORD_PTR send_maintenance(HWND window, UINT message, WPARAM operation, LPARAM target) {
+    DWORD_PTR result = 0;
+    return SendMessageTimeoutW(window, message, operation, target, SMTO_BLOCK | SMTO_ABORTIFHUNG,
+                               kReplyTimeout, &result) ? result : 0;
+}
+LRESULT reply_to_maintenance(const wchar_t* mutex, WPARAM operation, LPARAM target_pid,
+                             bool safe_to_exit, bool& should_exit) {
+    static thread_local ExitOffer offer;
+    Handle gate(OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, mutex));
+    const DWORD state = gate.value ? WaitForSingleObject(gate.value, 0) : WAIT_FAILED;
+    if (state == WAIT_OBJECT_0 || state == WAIT_ABANDONED) ReleaseMutex(gate.value);
+    const bool synchronous = (InSendMessageEx(nullptr) & (ISMEX_SEND | ISMEX_REPLIED)) == ISMEX_SEND;
+    return offer.reply(operation, target_pid, safe_to_exit, state == WAIT_TIMEOUT && synchronous,
+                       GetTickCount64(), should_exit);
+}
+
+bool stop_process(DWORD pid, const fs::path& expected, HWND original = nullptr) {
     Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
     if (!process.value) return GetLastError() == ERROR_INVALID_PARAMETER;
     if (WaitForSingleObject(process.value, 0) == WAIT_OBJECT_0) return true;
-    if (!same_user(process.value) || !equal_path(process_path(process.value), expected) || !szu_executable(expected)) return false;
-    HWND window = FindWindowW(kWindowClass, nullptr);
-    DWORD owner = 0; if (window) GetWindowThreadProcessId(window, &owner);
-    if (owner != pid || !PostMessageW(window, WM_COMMAND, kQuit, 0)) return false;
-    return WaitForSingleObject(process.value, kWaitMs) == WAIT_OBJECT_0;
+    const auto root = installation_root();
+    if (root.empty() || !equal_path(expected, root / L"current" / L"SZUConnect.exe") ||
+        !root_identity(root) || !owned_payload(root / L"current")) return false;
+    const HWND window = original ? original : FindWindowW(kWindowClass, nullptr);
+    const auto message = maintenance_message();
+    if (!message) return false;
+    return request_safe_exit(pid, [&] {
+        return WaitForSingleObject(process.value, 0) == WAIT_TIMEOUT && same_user(process.value) &&
+            equal_path(process_path(process.value), expected) && szu_executable(expected) && exact_window(window, pid);
+    }, [&](WPARAM operation, LPARAM target) {
+        return send_maintenance(window, message, operation, target);
+    }, [&] { return WaitForSingleObject(process.value, kWaitMs) == WAIT_OBJECT_0; });
 }
 bool start_process(const fs::path& exe, const std::wstring& arguments, PROCESS_INFORMATION& process) {
     std::wstring command = L"\"" + exe.native() + L"\"";
@@ -560,11 +718,16 @@ bool restore_run(RunSnapshot& run) {
 }
 
 struct ShortcutChange { fs::path path; bool existed = false, changed = false; std::string before, after; };
-fs::path shortcut_target(const fs::path& path) {
+fs::path shortcut_target(const fs::path& path, std::wstring* arguments = nullptr) {
     if (!safe_ancestors(path) || !regular(path)) return {};
     ComPtr<IShellLinkW> link; ComPtr<IPersistFile> persist;
     if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(link.address()))) ||
         FAILED(link->QueryInterface(IID_PPV_ARGS(persist.address()))) || FAILED(persist->Load(path.c_str(), STGM_READ))) return {};
+    if (arguments) {
+        std::vector<wchar_t> buffer(32768);
+        if (link->GetArguments(buffer.data(), static_cast<int>(buffer.size())) != S_OK) return {};
+        *arguments = buffer.data();
+    }
     std::vector<wchar_t> target(32768);
     return SUCCEEDED(link->GetPath(target.data(), static_cast<int>(target.size()), nullptr, SLGP_RAWPATH)) ? fs::path(target.data()) : fs::path{};
 }
@@ -796,7 +959,7 @@ Payload embedded_payload(HINSTANCE instance) {
     }
     return payload;
 }
-const std::array<const wchar_t*, 9> kDataNames{L"settings.json", L"recovery.json", L"network-memory.json", L"network-labels.json",
+const std::array<const wchar_t*, 10> kDataNames{L"settings.json", L"update-preferences.json", L"recovery.json", L"network-memory.json", L"network-labels.json",
     L"wifi-recovery.json", L"websites.json", L"events.json", L"health.json", L"proxy-assistant.backup"};
 bool numeric_parts(std::wstring_view suffix, std::size_t minimum, std::size_t maximum) {
     std::size_t count = 0, length = 0;
@@ -828,9 +991,7 @@ bool owned_data_name(const std::wstring& name) {
 }
 struct FileDigest { fs::path path; std::string digest; };
 bool collect_data(const fs::path& folder, std::vector<FileDigest>& files) {
-    if (!safe_ancestors(folder)) return false;
-    if (!path_exists(folder)) return true;
-    if (!plain_directory(folder)) return false;
+    if (!safe_ancestors(folder) || !plain_directory(folder)) return false;
     std::error_code ec;
     for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
         if (!regular(it->path()) || !owned_data_name(it->path().filename().native()) || files.size() >= 4096) return false;
@@ -842,6 +1003,21 @@ bool collect_data(const fs::path& folder, std::vector<FileDigest>& files) {
 }
 struct SavedFile { fs::path path; std::string bytes; };
 struct ProgramBackup { std::vector<fs::path> directories; std::vector<SavedFile> files; };
+bool save_payload(const fs::path& folder, ProgramBackup& backup) {
+    const auto* documents = owned_payload_directory(folder);
+    if (!documents) return false;
+    backup.directories.push_back(folder);
+    backup.directories.push_back(folder / documents);
+    auto names = payload_files(documents);
+    names.emplace_back(kManifestName);
+    for (const auto& file : names) {
+        bool ok = false;
+        auto content = read_bytes(folder / file, 128 * 1024 * 1024, ok);
+        if (!ok) return false;
+        backup.files.push_back({folder / file, std::move(content)});
+    }
+    return true;
+}
 bool save_program(const fs::path& root, ProgramBackup& backup) {
     if (!root_inventory(root) || !owned_payload(root / L"current")) return false;
     backup.directories.push_back(root);
@@ -851,16 +1027,7 @@ bool save_program(const fs::path& root, ProgramBackup& backup) {
     backup.files.push_back({root / L"installation.id", std::move(bytes)});
     for (const auto* name : {L"current", L"previous"}) {
         const auto folder = root / name;
-        if (!path_exists(folder)) continue;
-        const auto* documents = owned_payload_directory(folder);
-        if (!documents) return false;
-        backup.directories.push_back(folder); backup.directories.push_back(folder / documents);
-        auto names = payload_files(documents); names.emplace_back(kManifestName);
-        for (const auto& file : names) {
-            auto content = read_bytes(folder / file, 128 * 1024 * 1024, ok);
-            if (!ok) return false;
-            backup.files.push_back({folder / file, std::move(content)});
-        }
+        if (inspect_directory(folder) != DirectoryState::missing && !save_payload(folder, backup)) return false;
     }
     return true;
 }
@@ -882,7 +1049,11 @@ struct UninstallCallbacks {
     std::function<bool()> stop = [] { return true; };
     std::function<bool()> erase_credentials = [] { return false; };
     std::function<bool()> cleanup_links = [] { return true; };
+    std::function<DirectoryState(const fs::path&)> data_state = inspect_directory;
     bool fail_after_first_payload_file = false;
+#ifdef SZU_INSTALLATION_TESTING
+    bool fail_data_file = false, fail_data_directory = false, fail_restore = false;
+#endif
 };
 bool handle_matches_bytes(HANDLE file, const std::string& bytes) {
     LARGE_INTEGER size{}, start{};
@@ -896,7 +1067,66 @@ bool handle_matches_bytes(HANDLE file, const std::string& bytes) {
     }
     return true;
 }
-TransactionResult uninstall_transaction(const fs::path& root, const fs::path& data, bool remove_data, UninstallCallbacks& callbacks) {
+// Never remove an earlier file before verifying delete access to the entire payload.
+class ProgramRemoval {
+    std::vector<HANDLE> files_;
+public:
+    enum class Status { ready, blocked, unsafe };
+    ProgramRemoval() = default;
+    ProgramRemoval(const ProgramRemoval&) = delete;
+    ProgramRemoval& operator=(const ProgramRemoval&) = delete;
+    ~ProgramRemoval() { close(); }
+    void close() {
+        for (HANDLE handle : files_) if (handle) CloseHandle(handle);
+        files_.clear();
+    }
+    Status prepare(const ProgramBackup& backup) {
+        files_.reserve(backup.files.size());
+        for (const auto& file : backup.files) {
+            HANDLE handle = CreateFileW(file.path.c_str(), DELETE | GENERIC_READ | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+                nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (handle == INVALID_HANDLE_VALUE) return Status::blocked;
+            files_.push_back(handle);
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (!GetFileInformationByHandle(handle, &info) || info.nNumberOfLinks != 1 ||
+                (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) ||
+                !handle_matches_bytes(handle, file.bytes)) return Status::unsafe;
+        }
+        return Status::ready;
+    }
+    bool erase(const ProgramBackup& backup, DirectoryPins& pins, bool fail_after_first = false) {
+        if (files_.size() != backup.files.size()) return false;
+        for (auto it = files_.rbegin(); it != files_.rend(); ++it) {
+            FILE_DISPOSITION_INFO disposition{TRUE};
+            if (!SetFileInformationByHandle(*it, FileDispositionInfo, &disposition, sizeof disposition)) return false;
+            CloseHandle(*it);
+            *it = nullptr;
+            if (fail_after_first) return false;
+        }
+        for (auto it = backup.directories.rbegin(); it != backup.directories.rend(); ++it) {
+            pins.release(*it);
+            if (!safe_ancestors(*it) || !RemoveDirectoryW(it->c_str())) return false;
+        }
+        return true;
+    }
+};
+PayloadRemoval remove_owned_payload(const fs::path& folder) {
+    DirectoryPins pins;
+    ProgramBackup backup;
+    if (!pins.pin(folder) || !save_payload(folder, backup)) return PayloadRemoval::blocked;
+    for (const auto& directory : backup.directories) if (!pins.pin(directory)) return PayloadRemoval::blocked;
+    ProgramRemoval removal;
+    if (!owned_payload(folder) || removal.prepare(backup) != ProgramRemoval::Status::ready) return PayloadRemoval::blocked;
+    if (removal.erase(backup, pins)) return PayloadRemoval::removed;
+    removal.close();
+    return restore_program(backup, &pins) && owned_payload(folder) ? PayloadRemoval::blocked : PayloadRemoval::restoreFailed;
+}
+struct UninstallOutcome {
+    bool ok = false;
+    std::string key;
+    std::string progress_key{};
+};
+UninstallOutcome uninstall_transaction(const fs::path& root, const fs::path& data, bool remove_data, UninstallCallbacks& callbacks) {
     DirectoryPins pins;
     if (!pins.pin(root)) return {false, "uninstall.unsafe"};
     ProgramBackup backup;
@@ -905,21 +1135,16 @@ TransactionResult uninstall_transaction(const fs::path& root, const fs::path& da
     if (!callbacks.stop()) return {false, "uninstall.exitRequired"};
     // Shutdown can flush records; inventory and snapshots are checked again afterwards.
     if (!root_inventory(root) || !owned_payload(root / L"current")) return {false, "uninstall.unsafe"};
-    std::vector<HANDLE> program_files;
-    struct CloseProgramFiles { std::vector<HANDLE>& files; ~CloseProgramFiles() { for (HANDLE h : files) if (h) CloseHandle(h); } } close_program{program_files};
-    for (const auto& file : backup.files) {
-        HANDLE handle = CreateFileW(file.path.c_str(), DELETE | GENERIC_READ | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-        if (handle == INVALID_HANDLE_VALUE) return {false, "uninstall.failed"};
-        BY_HANDLE_FILE_INFORMATION info{};
-        if (!GetFileInformationByHandle(handle, &info) || (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) ||
-            !handle_matches_bytes(handle, file.bytes)) { CloseHandle(handle); return {false, "uninstall.unsafe"}; }
-        program_files.push_back(handle);
-    }
+    ProgramRemoval removal;
+    const auto status = removal.prepare(backup);
+    if (status == ProgramRemoval::Status::blocked) return {false, "uninstall.failed"};
+    if (status != ProgramRemoval::Status::ready) return {false, "uninstall.unsafe"};
     if (remove_data) {
         if (!pins.pin(data)) return {false, "uninstall.dataFailed"};
         std::vector<FileDigest> files;
-        if (!collect_data(data, files)) return {false, "uninstall.dataFailed"};
+        const auto initial = callbacks.data_state(data);
+        if (initial == DirectoryState::unsafe || (initial == DirectoryState::present && !collect_data(data, files)))
+            return {false, "uninstall.dataFailed"};
         // Acquire delete rights before erasing the credential or touching any data.
         std::vector<HANDLE> locks;
         struct CloseFiles { std::vector<HANDLE>& files; ~CloseFiles() { for (HANDLE h : files) CloseHandle(h); } } close{locks};
@@ -936,43 +1161,54 @@ TransactionResult uninstall_transaction(const fs::path& root, const fs::path& da
             locks.push_back(handle);
         }
         if (!callbacks.erase_credentials()) return {false, "uninstall.dataFailed"};
+        const UninstallOutcome partial{false, "uninstall.dataFailed", "uninstall.accountRemoved"};
         for (HANDLE handle : locks) {
             FILE_DISPOSITION_INFO disposition{TRUE};
-            if (!SetFileInformationByHandle(handle, FileDispositionInfo, &disposition, sizeof disposition)) return {false, "uninstall.dataFailed"};
+#ifdef SZU_INSTALLATION_TESTING
+            if (callbacks.fail_data_file) return partial;
+#endif
+            if (!SetFileInformationByHandle(handle, FileDispositionInfo, &disposition, sizeof disposition)) return partial;
         }
         for (HANDLE handle : locks) CloseHandle(handle);
         locks.clear();
         pins.release(data);
-        if (path_exists(data) && !RemoveDirectoryW(data.c_str())) return {false, "uninstall.dataFailed"};
+#ifdef SZU_INSTALLATION_TESTING
+        if (callbacks.fail_data_directory) return partial;
+#endif
+        const auto remaining = callbacks.data_state(data);
+        if (remaining == DirectoryState::unsafe) return partial;
+        if (remaining == DirectoryState::present &&
+            (initial != DirectoryState::present || !RemoveDirectoryW(data.c_str()) ||
+             callbacks.data_state(data) != DirectoryState::missing)) return partial;
     }
     const auto rollback = [&] {
-        for (auto& handle : program_files) if (handle) { CloseHandle(handle); handle = nullptr; }
-        return TransactionResult{false, restore_program(backup, &pins) ? "uninstall.failed" : "uninstall.restoreFailed"};
+        removal.close();
+        bool restore = true;
+#ifdef SZU_INSTALLATION_TESTING
+        restore = !callbacks.fail_restore;
+#endif
+        return UninstallOutcome{false, restore && restore_program(backup, &pins) ? "uninstall.failed" : "uninstall.restoreFailed",
+                                remove_data ? "uninstall.dataRemoved" : ""};
     };
-    std::size_t removed = 0;
-    for (std::size_t i = program_files.size(); i-- > 0;) {
-        FILE_DISPOSITION_INFO disposition{TRUE};
-        if (!SetFileInformationByHandle(program_files[i], FileDispositionInfo, &disposition, sizeof disposition))
-            return rollback();
-        CloseHandle(program_files[i]); program_files[i] = nullptr;
-        if (callbacks.fail_after_first_payload_file && ++removed == 1)
-            return rollback();
-    }
-    for (auto it = backup.directories.rbegin(); it != backup.directories.rend(); ++it) {
-        pins.release(*it);
-        if (!safe_ancestors(*it) || !RemoveDirectoryW(it->c_str())) return rollback();
-    }
+    if (!removal.erase(backup, pins, callbacks.fail_after_first_payload_file)) return rollback();
     if (!callbacks.cleanup_links()) {
         return rollback();
     }
     return {true, {}};
 }
 std::wstring localized(std::string_view key) {
+    if (key == "uninstall.exitRequired") key = "maintenance.exitRequired";
     const auto text = copy::text(key);
     const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0);
     std::wstring value(static_cast<std::size_t>(std::max(0, count)), L'\0');
     if (count) MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), value.data(), count);
     return value;
+}
+std::wstring uninstall_result_message(const UninstallOutcome& result, bool remove_data) {
+    if (result.ok) return localized("uninstall.done") + L"\n\n" + localized(remove_data ? "uninstall.cleared" : "uninstall.kept");
+    auto message = localized(result.key.empty() ? "uninstall.failed" : result.key);
+    if (!result.progress_key.empty()) message += L"\n\n" + localized(result.progress_key);
+    return message;
 }
 void uninstall_message(std::string_view key, bool error = true) {
     const auto text = localized(key), title = localized("uninstall.title");
@@ -1528,16 +1764,50 @@ bool spawn_uninstall_worker(const std::wstring& token, bool remove_data) {
     }
     return committed;
 }
-InstallationResult failed(const std::string& detail) {
+InstallationResult failed(const std::string& detail, bool backup_retained = false) {
     const char* key = "installation.failed";
     if (detail == "installation.busy" || detail == "installation.lockFailed") key = "installation.busy";
     else if (detail == "installation.unsafePath" || detail == "installation.unrecognizedFiles" || detail == "installation.invalidReadyToken") key = "installation.unsafe";
-    else if (detail == "installation.closeFailed") key = "installation.exitRequired";
-    else if (detail == "installation.restoreFailed" || detail == "installation.closeFailedBackupRetained") key = "installation.rollbackFailed";
+    else if (detail == "installation.closeFailed" || detail == "installation.closeFailedBackupRetained")
+        key = backup_retained ? "installation.rollbackFailed" : "maintenance.exitRequired";
+    else if (detail == "installation.restoreFailed")
+        key = backup_retained ? "installation.rollbackFailed" : "maintenance.recoveryRequired";
     else if (detail == "installation.newerInstalled") key = "installation.newerInstalled";
     return {InstallationAction::failed, key};
 }
+
+InstallationResult transaction_failure(const fs::path& root, const TransactionResult& result, bool had_current,
+                                       const std::function<std::optional<std::wstring>()>& entry_arguments) {
+    if ((result.key == "installation.unrecognizedFiles" || result.key == "installation.restoreFailed" ||
+         result.key == "installation.closeFailed" || result.key == "installation.closeFailedBackupRetained") &&
+        !root_inventory(root)) {
+        if (had_current && safe_ancestors(root) && plain_directory(root) && root_identity(root) && owned_payload(root / L"current")) {
+            const auto args = entry_arguments();
+            if (args && args->empty()) return {InstallationAction::failed, "maintenance.openInstalled"};
+        }
+        return {InstallationAction::failed, "maintenance.keepDirectory"};
+    }
+    return failed(result.key, result.backup_retained);
+}
+
+InstallationResult after_install_contention(HANDLE gate, bool background, DWORD timeout_ms) {
+    if (background) return {InstallationAction::handled, {}};
+    const auto status = WaitForSingleObject(gate, timeout_ms);
+    if (status != WAIT_OBJECT_0 && status != WAIT_ABANDONED) return failed("installation.busy");
+    ReleaseMutex(gate);
+    // This image may already have been replaced. Only the running instance may be activated.
+    return {InstallationAction::activateOnly, {}};
+}
 } // namespace
+
+UINT maintenance_message() {
+    static const UINT message = RegisterWindowMessageW(L"SZUConnect.Maintenance.SafeExit.v1");
+    return message;
+}
+
+LRESULT maintenance_reply(WPARAM operation, LPARAM target_pid, bool safe_to_exit, bool& should_exit) {
+    return reply_to_maintenance(kInstallMutex, operation, target_pid, safe_to_exit, should_exit);
+}
 
 std::string embedded_license_text(HINSTANCE instance) {
     std::string text;
@@ -1553,7 +1823,8 @@ std::string embedded_license_text(HINSTANCE instance) {
     return text;
 }
 
-InstallationResult prepare_installation(HINSTANCE instance, const InstallationOptions& options) {
+InstallationResult prepare_installation(HINSTANCE instance, const InstallationOptions& options,
+                                        const std::function<bool()>& claim_instance) {
     if (options.observe_only || options.offline_smoke || options.portable) {
         return options.ready_token.empty() ? InstallationResult{InstallationAction::continueStartup, {}} : failed("installation.invalidReadyToken");
     }
@@ -1561,19 +1832,20 @@ InstallationResult prepare_installation(HINSTANCE instance, const InstallationOp
     if (root.empty() || source.empty() || !safe_ancestors(root)) return failed("installation.unsafePath");
     if (equal_path(source, installed)) {
         if (options.ready_token.empty()) {
-            Handle gate(CreateMutexW(nullptr, FALSE, L"Local\\SZUConnect.Installation.v1"));
+            Handle gate(CreateMutexW(nullptr, FALSE, kInstallMutex));
             if (!gate.value) return failed("installation.lockFailed");
             const auto status = WaitForSingleObject(gate.value, 0);
-            // The installer owns restarting the app. Do not start an old image
-            // while another process is replacing its directory.
-            if (status == WAIT_TIMEOUT) return {InstallationAction::handled, {}};
+            if (status == WAIT_TIMEOUT) return after_install_contention(gate.value, options.background, kWaitMs);
             if (status != WAIT_OBJECT_0 && status != WAIT_ABANDONED) return failed("installation.lockFailed");
             if (!root_identity(root) || !owned_payload(root / L"current")) { ReleaseMutex(gate.value); return failed("installation.unrecognizedFiles"); }
             UninstallRegistration registration{read_uninstall_key()};
             const bool registered = apply_uninstall_registration(registration, root);
             if (!registered) restore_uninstall_registration(registration);
+            // Publish the instance before another launcher can acquire the installation gate.
+            const bool claimed = registered && (!claim_instance || claim_instance());
             ReleaseMutex(gate.value);
             if (!registered) return failed("installation.shortcutFailed");
+            if (!claimed) return failed("installation.lockFailed");
         }
         // Unknown interruption debris is retained. It blocks a further upgrade,
         // but must not prevent the intact installed application from running.
@@ -1584,7 +1856,7 @@ InstallationResult prepare_installation(HINSTANCE instance, const InstallationOp
     if (!options.ready_token.empty()) return failed("installation.invalidReadyToken");
     const auto payload = embedded_payload(instance);
     if (!document_input_valid(payload)) return failed("installation.resourcesMissing");
-    Handle mutex(CreateMutexW(nullptr, FALSE, L"Local\\SZUConnect.Installation.v1"));
+    Handle mutex(CreateMutexW(nullptr, FALSE, kInstallMutex));
     if (!mutex.value) return failed("installation.lockFailed");
     const auto lock_status = WaitForSingleObject(mutex.value, kWaitMs);
     if (lock_status != WAIT_OBJECT_0 && lock_status != WAIT_ABANDONED) return failed("installation.busy");
@@ -1596,12 +1868,9 @@ InstallationResult prepare_installation(HINSTANCE instance, const InstallationOp
     } unlock{mutex.value};
     ComScope com;
     if (!com.valid()) return failed("installation.shortcutFailed");
-    const auto old = existing_process();
-    if (owned_payload(root / L"current")) {
-        const auto incoming_version = file_version(source), installed_version = file_version(installed);
-        if (!incoming_version || !installed_version) return failed("installation.unrecognizedFiles");
-        if (version_older(*incoming_version, *installed_version)) return failed("installation.newerInstalled");
-    }
+    const bool unchanged = same_payload(root / L"current", payload);
+    const auto old = existing_process(unchanged);
+    if (old.blocked || (old.found && !equal_path(old.path, installed))) return failed("installation.closeFailed");
     auto run = read_run();
     UninstallRegistration registration{read_uninstall_key()};
     if (!owned_uninstall_key(registration.before, root)) return failed("installation.unrecognizedFiles");
@@ -1617,13 +1886,13 @@ InstallationResult prepare_installation(HINSTANCE instance, const InstallationOp
     if (!ready.value || GetLastError() == ERROR_ALREADY_EXISTS) return failed("installation.readyFailed");
     DWORD child_pid = 0;
     bool old_stopped = false;
-    bool restart_requested = false;
-    const bool unchanged = same_payload(root / L"current", payload);
+    std::optional<PayloadIdentity> restart_requested;
     TransactionCallbacks callbacks;
+    callbacks.background = options.background;
     callbacks.reuse_running_current = [&] { return unchanged && old.found && equal_path(old.path, installed); };
     callbacks.stop_old = [&] {
         if (!old.found || (unchanged && equal_path(old.path, installed))) return true;
-        old_stopped = stop_process(old.pid, old.path);
+        old_stopped = stop_process(old.pid, old.path, old.window);
         return old_stopped;
     };
     callbacks.apply_links = [&] {
@@ -1639,18 +1908,22 @@ InstallationResult prepare_installation(HINSTANCE instance, const InstallationOp
         return restore_uninstall_registration(registration) && run_restored && restored;
     };
     callbacks.stop_new = [&] { return !child_pid || stop_process(child_pid, installed); };
-    callbacks.restart_old = [&](const fs::path&) {
+    callbacks.restart_old = [&](const PayloadIdentity& identity) {
         // An ordinary managed launch must not see our own transaction lock.
         // Defer the restart until the directory/Run/link restoration is complete.
-        restart_requested = old_stopped;
+        if (old_stopped) restart_requested = identity;
     };
     callbacks.launch_ready = [&](const fs::path& path) {
         // For identical bytes, activate an existing managed process without relaunching it.
         const auto running = existing_process();
+        if (running.blocked) return false;
         if (running.found && equal_path(running.path, path)) {
-            HWND window = FindWindowW(kWindowClass, nullptr);
-            if (window) PostMessageW(window, RegisterWindowMessageW(L"SZUConnect.Activate.v1"), 0, 0);
-            return true;
+            if (!exact_window(running.window, running.pid)) return false;
+            if (options.background) return true;
+            const UINT activate = RegisterWindowMessageW(L"SZUConnect.Activate.v1");
+            if (!activate) return false;
+            AllowSetForegroundWindow(running.pid);
+            return PostMessageW(running.window, activate, 0, 0) != FALSE;
         }
         PROCESS_INFORMATION process{};
         const auto arguments = L"--installation-ready " + token + (options.background ? L" --background" : L"");
@@ -1659,14 +1932,31 @@ InstallationResult prepare_installation(HINSTANCE instance, const InstallationOp
         const HANDLE handles[]{ready.value, child.value};
         return WaitForMultipleObjects(2, handles, FALSE, kWaitMs) == WAIT_OBJECT_0 && WaitForSingleObject(child.value, 0) == WAIT_TIMEOUT;
     };
+    const bool had_current = inspect_directory(installed.parent_path()) == DirectoryState::present;
+    const auto failure = [&](const TransactionResult& error) {
+        return transaction_failure(root, error, had_current, [&]() -> std::optional<std::wstring> {
+            const auto programs = known_folder(FOLDERID_Programs);
+            if (programs.empty() || !szu_executable(installed)) return std::nullopt;
+            const auto link = programs / L"深大随连.lnk";
+            const bool existed = std::any_of(shortcuts.begin(), shortcuts.end(), [&](const auto& entry) {
+                return entry.existed && equal_path(entry.path, link);
+            });
+            std::wstring args;
+            if (!existed || !equal_path(shortcut_target(link, &args), installed)) return std::nullopt;
+            return args;
+        });
+    };
     const auto result = transact(root, payload, callbacks);
     if (restart_requested) {
+        RollbackGuard guard;
+        if (!guard.verify(installed.parent_path(), *restart_requested) || !szu_executable(installed))
+            return failure({false, "installation.restoreFailed"});
         unlock.release();
         PROCESS_INFORMATION process{};
-        if (!start_process(old.path, options.background ? L"--background" : L"", process)) return failed("installation.restoreFailed");
+        if (!start_process(installed, options.background ? L"--background" : L"", process)) return failure({false, "installation.restoreFailed"});
         CloseHandle(process.hThread); CloseHandle(process.hProcess);
     }
-    return result.ok ? InstallationResult{InstallationAction::handled, {}} : failed(result.key);
+    return result.ok ? InstallationResult{InstallationAction::handled, {}} : failure(result);
 }
 
 bool signal_installation_ready(const std::wstring& token) {
@@ -1746,23 +2036,23 @@ int run_uninstaller(HINSTANCE instance, const std::wstring& worker_token) {
         return 6;
     }
     if (!handoff_committed(mapped->decision)) { cleanup.finish("cancel"); return 6; }
-    std::string result_key;
-    bool success = false;
+    UninstallOutcome outcome;
     {
-        Handle mutex(CreateMutexW(nullptr, FALSE, L"Local\\SZUConnect.Installation.v1"));
+        Handle mutex(CreateMutexW(nullptr, FALSE, kInstallMutex));
         const auto lock_status = mutex.value ? WaitForSingleObject(mutex.value, kWaitMs) : WAIT_FAILED;
-        if (lock_status != WAIT_OBJECT_0 && lock_status != WAIT_ABANDONED) result_key = "uninstall.busy";
+        if (lock_status != WAIT_OBJECT_0 && lock_status != WAIT_ABANDONED) outcome.key = "uninstall.busy";
         else {
             struct Unlock { HANDLE value; ~Unlock() { ReleaseMutex(value); } } unlock{mutex.value};
             ComScope com;
             const auto registration = read_uninstall_key();
             const auto run = read_run();
-            if (!com.valid() || !uninstall_worker_preflight(root, registration, cleanup)) result_key = "uninstall.unsafe";
+            if (!com.valid() || !uninstall_worker_preflight(root, registration, cleanup)) outcome.key = "uninstall.unsafe";
             else {
                 const auto old = existing_process();
                 UninstallCallbacks callbacks;
                 callbacks.stop = [&] {
-                    return !old.found || (equal_path(old.path, installed) && stop_process(old.pid, old.path));
+                    return !old.blocked && (!old.found || (equal_path(old.path, installed) &&
+                        stop_process(old.pid, old.path, old.window)));
                 };
                 callbacks.erase_credentials = [] {
                     return CredDeleteW(L"local.SZUConnect.credentials", CRED_TYPE_GENERIC, 0) != FALSE || GetLastError() == ERROR_NOT_FOUND;
@@ -1774,38 +2064,90 @@ int run_uninstaller(HINSTANCE instance, const std::wstring& worker_token) {
                     return now != registration || remove_registration_snapshot(registration);
                 };
                 const auto data = known_folder(FOLDERID_LocalAppData) / L"SZUConnect";
-                const auto result = uninstall_transaction(root, data, request.flags == 1, callbacks);
-                success = result.ok; result_key = result.key;
+                outcome = uninstall_transaction(root, data, request.flags == 1, callbacks);
             }
         }
     }
-    const auto message = success ? localized("uninstall.done") + L"\n\n" + localized(request.flags == 1 ? "uninstall.cleared" : "uninstall.kept") :
-        localized(result_key.empty() ? "uninstall.failed" : result_key);
-    if (!cleanup.finish(success ? "success" : "error", message)) {
+    const auto message = uninstall_result_message(outcome, request.flags == 1);
+    if (!cleanup.finish(outcome.ok ? "success" : "error", message)) {
         const auto failure = message + L"\n\n" + localized("uninstall.temporaryRemaining"), title = localized("uninstall.title");
         MessageBoxW(nullptr, failure.c_str(), title.c_str(), MB_OK | MB_ICONWARNING);
     }
-    return success ? 0 : 6;
+    return outcome.ok ? 0 : 6;
 }
 
 #ifdef SZU_INSTALLATION_TESTING
 namespace installation_testing {
+bool request_window_exit(HWND window, UINT message, HANDLE destroyed) {
+    const DWORD pid = GetCurrentProcessId();
+    return request_safe_exit(pid, [=] {
+        DWORD owner = 0;
+        return GetWindowThreadProcessId(window, &owner) && owner == pid;
+    }, [=](WPARAM operation, LPARAM target) {
+        return send_maintenance(window, message, operation, target);
+    }, [=] { return WaitForSingleObject(destroyed, kReplyTimeout) == WAIT_OBJECT_0; });
+}
+LRESULT reply_window_exit(const wchar_t* mutex, WPARAM operation, LPARAM target_pid, bool safe, bool& exit) {
+    return reply_to_maintenance(mutex, operation, target_pid, safe, exit);
+}
+MaintenanceResult maintenance_exchange(MaintenanceCase mode) {
+    MaintenanceResult result;
+    ExitOffer offer;
+    const DWORD pid = GetCurrentProcessId();
+    WPARAM sent = 0;
+    bool replay = false;
+    result.stopped = request_safe_exit(pid, [&] {
+        return mode != MaintenanceCase::target_replaced || !result.probes;
+    }, [&](WPARAM operation, LPARAM target) -> DWORD_PTR {
+        const bool probe = operation == kExitProbe;
+        if (probe) ++result.probes;
+        else ++result.commits;
+        if (mode == MaintenanceCase::legacy || mode == MaintenanceCase::failed_send) return 0;
+        if (mode == MaintenanceCase::unknown_reply) return 1;
+        if (mode == MaintenanceCase::wrong_pid) ++target;
+        const auto now = 1000ull + (mode == MaintenanceCase::expired && !probe ? kReplyTimeout : 0);
+        const bool safe = mode != (probe ? MaintenanceCase::reject_probe : MaintenanceCase::reject_commit);
+        sent = operation;
+        if (mode == MaintenanceCase::unknown_command && !probe) operation = 40006;
+        return static_cast<DWORD_PTR>(offer.reply(operation, target, safe, mode != MaintenanceCase::missing_lock,
+                                                  now, result.accepted));
+    }, [mode] { return mode != MaintenanceCase::failed_exit; });
+    if (result.commits) {
+        offer.reply(sent, pid, true, true, 1100, replay);
+        result.stale_accepted = replay;
+    }
+    return result;
+}
+
+InstallationAction contended_launch(HANDLE gate, bool background, DWORD timeout_ms) {
+    return after_install_contention(gate, background, timeout_ms).action;
+}
 Result run_transaction(const Hooks& hooks) {
     Result evidence;
     TransactionCallbacks callbacks;
+    callbacks.read_version = [&](const fs::path& path) -> std::optional<Version> {
+        if (hooks.read_version) return hooks.read_version(path);
+        return Version{};
+    };
+    callbacks.background = hooks.background;
     callbacks.fail_at = static_cast<int>(hooks.fail_at);
     const bool unchanged = same_payload(hooks.root / L"current", {hooks.source_executable, hooks.documents});
     callbacks.reuse_running_current = [&] { return unchanged && hooks.reuse_running_current; };
     callbacks.stop_old = [&] { ++evidence.stop_calls; return hooks.stop_old_succeeds; };
+    callbacks.stop_new = [&] { ++evidence.stop_new_calls; return hooks.stop_new_succeeds; };
     callbacks.apply_links = [&] { ++evidence.apply_calls; return hooks.apply_links_succeeds; };
     callbacks.restore_links = [&] { ++evidence.restore_calls; return hooks.restore_links_succeeds; };
-    callbacks.restart_old = [&](const fs::path&) { ++evidence.restart_calls; };
+    callbacks.restart_old = [&](const PayloadIdentity&) { ++evidence.restart_calls; };
     callbacks.launch_ready = [&](const fs::path&) {
         if (unchanged && hooks.reuse_running_current) { ++evidence.activation_calls; return true; }
+        if (hooks.before_launch) hooks.before_launch();
         ++evidence.launch_calls; return hooks.launch_succeeds && hooks.ready_succeeds;
     };
+    const bool had_current = inspect_directory(hooks.root / L"current") == DirectoryState::present;
     const auto result = transact(hooks.root, {hooks.source_executable, hooks.documents}, callbacks);
     evidence.success = result.ok; evidence.error_key = result.key;
+    if (!result.ok) evidence.message_key = transaction_failure(hooks.root, result, had_current,
+        [&] { return hooks.start_menu_arguments; }).error_key;
     return evidence;
 }
 bool owned_payload(const fs::path& path) { return szu::app::owned_payload(path); }
@@ -1818,8 +2160,19 @@ UninstallResult run_uninstall_transaction(const UninstallHooks& hooks) {
     callbacks.erase_credentials = [&] { ++evidence.erase_calls; return hooks.erase_succeeds; };
     callbacks.cleanup_links = [&] { ++evidence.cleanup_calls; return hooks.cleanup_succeeds; };
     callbacks.fail_after_first_payload_file = hooks.fail_after_first_payload_file;
+    callbacks.fail_data_file = hooks.fail_data_file;
+    callbacks.fail_data_directory = hooks.fail_data_directory;
+    callbacks.fail_restore = hooks.fail_restore;
+    unsigned inspections = 0;
+    callbacks.data_state = [&](const fs::path& path) {
+        if (++inspections == hooks.deny_data_inspection)
+            return directory_state(INVALID_FILE_ATTRIBUTES, ERROR_ACCESS_DENIED);
+        return inspect_directory(path);
+    };
     const auto result = uninstall_transaction(hooks.root, hooks.data_root, hooks.remove_data, callbacks);
     evidence.success = result.ok; evidence.error_key = result.key;
+    evidence.progress_key = result.progress_key;
+    evidence.message = uninstall_result_message(result, hooks.remove_data);
     return evidence;
 }
 bool data_filename_owned(const std::wstring& name) { return owned_data_name(name); }

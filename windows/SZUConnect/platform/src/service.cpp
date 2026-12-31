@@ -209,6 +209,8 @@ ConnectivityReport WinHttpService::probe(ProbeMode mode, const CancelToken& toke
         else r.error = HttpError::cancelled;
         const bool ok = r.ok() && (apple ? wire::is_connectivity_success(r.body, r.status) : wire::is_microsoft_success(r.body, r.status));
         EndpointResult result{endpoint_state(r, ok), r.elapsed};
+        result.unexpected_http_error = result.state == EndpointState::unexpectedResponse &&
+            (r.error != HttpError::none || r.status != 200);
         if (result.state == EndpointState::redirect) {
             result.campus_area_hint = r.campus_area_hint;
             result.authentication_required = r.campus_area_hint && r.authentication_required;
@@ -306,11 +308,19 @@ LoginAttempt WinHttpService::teaching(const Credentials& credentials, Scope& ope
         }
         return r;
     };
+    const auto teaching_error = [&operation](const HttpResponse& response, bool submitting) {
+        const auto error = portal_error(response);
+        const bool sent = submitting && response.request_started;
+        auto result = outcome(sent ? wire::after_submission(error) : error, sent);
+        result.campus_tls_failure = operation.binding->route.has_value() && !sent &&
+            response.error == HttpError::tls && response.failure_stage == HttpFailureStage::transport;
+        return result;
+    };
     std::string ac_id;
     const std::string home_url = "https://net.szu.edu.cn/srun_portal_pc";
     const HttpResponse home = get(home_url, true);
     if (token.cancelled() || home.error == HttpError::cancelled) return cancelled();
-    if (const PortalError e = portal_error(home); e != PortalError::none) return outcome(e, false);
+    if (portal_error(home) != PortalError::none) return teaching_error(home, false);
     if (!wire::is_campus_homepage(home.body, home.status, home_url)) return outcome(PortalError::protocolConflict, false);
     if (require_client_config) {
         const auto page_config = wire::teaching_page(home.body);
@@ -329,7 +339,7 @@ LoginAttempt WinHttpService::teaching(const Credentials& credentials, Scope& ope
     if (!challenge_url) return outcome(PortalError::forbiddenTarget, false);
     const HttpResponse challenge_response = get(*challenge_url, true);
     if (token.cancelled() || challenge_response.error == HttpError::cancelled) return cancelled();
-    if (const PortalError e = portal_error(challenge_response); e != PortalError::none) return outcome(e, false);
+    if (portal_error(challenge_response) != PortalError::none) return teaching_error(challenge_response, false);
     const auto challenge_object = wire::object_from(challenge_response.body);
     if (!challenge_object) return outcome(PortalError::protocolConflict, false);
     const auto challenge = wire::challenge(*challenge_object);
@@ -347,8 +357,7 @@ LoginAttempt WinHttpService::teaching(const Credentials& credentials, Scope& ope
     const HttpResponse submitted = get(*submit_url, false); // one credential-bearing request, never retry
     if (submitted.error == HttpError::cancelled || token.cancelled())
         return submitted.request_started ? outcome(PortalError::authenticationUncertain, true) : cancelled();
-    if (const PortalError e = portal_error(submitted); e != PortalError::none)
-        return outcome(submitted.request_started ? wire::after_submission(e) : e, submitted.request_started);
+    if (portal_error(submitted) != PortalError::none) return teaching_error(submitted, true);
     const auto object = wire::object_from(submitted.body);
     if (!object) return outcome(PortalError::authenticationUncertain, true);
     if (wire::teaching_verdict(*object) == wire::LoginVerdict::accepted) {

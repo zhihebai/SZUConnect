@@ -102,7 +102,8 @@ void append_utf8(std::string& out, unsigned int cp) {
 
 class Parser {
 public:
-    Parser(std::string_view text, const ParseOptions& options) : text_(text), options_(options) {}
+    Parser(std::string_view text, const ParseOptions& options, ParseError& error)
+        : text_(text), options_(options), error_(error) {}
 
     std::optional<Value> run() {
         skip_ws();
@@ -110,14 +111,18 @@ public:
         if (!parse_value(value, 0)) return std::nullopt;
         skip_ws();
         if (pos_ != text_.size()) return std::nullopt;
+        error_ = ParseError::none;
         return value;
     }
 
 private:
     std::string_view text_;
     const ParseOptions& options_;
+    ParseError& error_;
     std::size_t pos_ = 0;
+    std::size_t values_ = 0;
 
+    bool unsupported() { error_ = ParseError::unsupported; return false; }
     bool eof() const { return pos_ >= text_.size(); }
     char peek() const { return text_[pos_]; }
     void skip_ws() {
@@ -131,7 +136,9 @@ private:
     static bool digit(char c) { return c >= '0' && c <= '9'; }
 
     bool parse_value(Value& out, std::size_t depth) {
-        if (depth > options_.max_depth || eof()) return false;
+        if (depth > options_.max_depth) return unsupported();
+        if (eof()) return false;
+        if (options_.max_values && ++values_ > options_.max_values) return unsupported();
         const char c = peek();
         if (c == '{') return parse_object(out, depth + 1);
         if (c == '[') return parse_array(out, depth + 1);
@@ -153,6 +160,8 @@ private:
         skip_ws();
         if (!eof() && peek() == '}') { ++pos_; return true; }
         while (true) {
+            const auto previous = out.size();
+            if (options_.max_object_members && previous >= options_.max_object_members) return unsupported();
             skip_ws();
             if (eof() || peek() != '"') return false;
             std::string key;
@@ -164,6 +173,7 @@ private:
             Value value;
             if (!parse_value(value, depth)) return false;
             out.set(std::move(key), std::move(value));
+            if (options_.reject_duplicate_keys && out.size() == previous) return unsupported();
             skip_ws();
             if (eof()) return false;
             if (peek() == ',') { ++pos_; continue; }
@@ -227,12 +237,12 @@ private:
                     if (!hex4(cp)) return false;
                     if (cp >= 0xD800 && cp <= 0xDBFF) {
                         unsigned int low;
-                        if (pos_ + 2 > text_.size() || text_[pos_] != '\\' || text_[pos_ + 1] != 'u') return false;
+                        if (pos_ + 2 > text_.size() || text_[pos_] != '\\' || text_[pos_ + 1] != 'u') return unsupported();
                         pos_ += 2;
-                        if (!hex4(low) || low < 0xDC00 || low > 0xDFFF) return false;
+                        if (!hex4(low) || low < 0xDC00 || low > 0xDFFF) return unsupported();
                         cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
                     } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
-                        return false;
+                        return unsupported();
                     }
                     append_utf8(out, cp);
                     break;
@@ -264,7 +274,7 @@ private:
         const std::string token(text_.substr(start, pos_ - start));
         char* end = nullptr;
         const double value = std::strtod(token.c_str(), &end);
-        if (!end || *end != '\0' || !std::isfinite(value)) return false;
+        if (!end || *end != '\0' || !std::isfinite(value)) return unsupported();
         out = Value::number(value);
         return true;
     }
@@ -317,10 +327,20 @@ void serialize_into(std::string& out, const Value& value, bool pretty, int inden
 
 }  // namespace
 
-std::optional<Value> parse(std::string_view text, const ParseOptions& options) {
+std::optional<Value> parse(std::string_view text, const ParseOptions& options, ParseError& error) {
+    error = ParseError::unsupported;
     if (text.size() > options.max_bytes || !valid_utf8(text)) return std::nullopt;
-    Parser parser(text, options);
-    return parser.run();
+    error = ParseError::syntax;
+    Parser parser(text, options, error);
+    auto value = parser.run();
+    if (!value && (text.starts_with("\xef\xbb\xbf") || text.find('\0') != std::string_view::npos))
+        error = ParseError::unsupported;
+    return value;
+}
+
+std::optional<Value> parse(std::string_view text, const ParseOptions& options) {
+    ParseError error;
+    return parse(text, options, error);
 }
 
 std::string quote(std::string_view utf8) {
