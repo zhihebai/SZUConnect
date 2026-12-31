@@ -53,7 +53,7 @@ struct PanelNoticeGate {
 final class PanelNotifications: NSObject, UNUserNotificationCenterDelegate {
     private weak var session: PanelSession?
     private static let identifier = "SZUConnect.action"
-    private static let updateID = "SZUConnect.release"
+    nonisolated private static let updateID = "SZUConnect.release"
     private var noticeGeneration = 0
     private var pendingUpdate: String?
     private var gate = PanelNoticeGate()
@@ -64,6 +64,78 @@ final class PanelNotifications: NSObject, UNUserNotificationCenterDelegate {
     func attach() {
         guard session?.allowsNotifications == true else { return }
         UNUserNotificationCenter.current().delegate = self
+    }
+
+    nonisolated private static let testID = "SZUConnect.release.test"
+
+    enum BannerAccess {
+        case unknown, ask, settings, enabled
+
+        static func access(_ settings: UNNotificationSettings) -> Self {
+            if settings.authorizationStatus == .notDetermined { return .ask }
+            return settings.authorizationStatus == .authorized && settings.alertSetting == .enabled
+                && settings.alertStyle != .none ? .enabled : .settings
+        }
+    }
+
+    func refreshAccess() {
+        guard let session, session.allowsNotifications, !session.model.isPreview else { return }
+        Task { [weak self, weak session] in
+            let settings = await UNUserNotificationCenter.current().notificationSettings()
+            guard let self, let session, session.allowsNotifications, !session.testingNotification else { return }
+            let before = session.bannerAccess
+            session.bannerAccess = .access(settings)
+            if before != .enabled, session.bannerAccess == .enabled, let version = session.updates.announcement,
+               session.updates.shouldNotify(version) {
+                updateAvailable(version)
+            }
+        }
+    }
+
+    static func updateRequest(version: String?) -> UNNotificationRequest {
+        let content = UNMutableNotificationContent()
+        if let version {
+            content.title = SharedCopy.f("workspace.updates.found", ["version": version])
+            content.body = SharedCopy.t("workspace.updates.notice")
+        } else {
+            content.title = SharedCopy.t("workspace.updates.testTitle")
+            content.body = SharedCopy.t("workspace.updates.testMessage")
+        }
+        return UNNotificationRequest(identifier: version == nil ? testID : updateID, content: content, trigger: nil)
+    }
+
+    func testUpdateNotice() {
+        guard let session, session.allowsNotifications, !session.model.isPreview, !pending,
+              !session.testingNotification else { return }
+        session.testingNotification = true
+        Task { [weak session] in
+            guard let session else { return }
+            defer { session.testingNotification = false }
+            let center = UNUserNotificationCenter.current()
+            do {
+                let status = await center.notificationSettings()
+                if status.authorizationStatus == .notDetermined {
+                    _ = try await center.requestAuthorization(options: [.alert])
+                }
+                let settings = await center.notificationSettings()
+                session.bannerAccess = .access(settings)
+                guard session.allowsNotifications else { return }
+                guard session.bannerAccess == .enabled else {
+                    session.say(SharedCopy.t("workspace.updates.enableBanners"))
+                    return
+                }
+                try await center.add(Self.updateRequest(version: nil))
+                session.say(SharedCopy.t("workspace.updates.sent"))
+            } catch {
+                session.say(SharedCopy.t("workspace.updates.testFailed"))
+            }
+        }
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                             withCompletionHandler completion: @escaping (UNNotificationPresentationOptions) -> Void) {
+        let id = notification.request.identifier
+        completion(id == Self.updateID || id == Self.testID ? [.banner, .list] : [])
     }
 
     // Update alerts never request permission on launch. The in-panel action
@@ -85,13 +157,11 @@ final class PanelNotifications: NSObject, UNUserNotificationCenterDelegate {
                 if self?.noticeGeneration == generation { self?.pendingUpdate = nil }
             }
             let settings = await center.notificationSettings()
-            guard let self, let session, generation == noticeGeneration, session.updates.shouldNotify(version),
-                  settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
-            let content = UNMutableNotificationContent()
-            content.title = SharedCopy.f("workspace.updates.found", ["version": version])
-            content.body = SharedCopy.t("workspace.updates.notice")
+            guard let self, let session, generation == noticeGeneration, session.updates.shouldNotify(version) else { return }
+            session.bannerAccess = .access(settings)
+            guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
             do {
-                try await center.add(UNNotificationRequest(identifier: Self.updateID, content: content, trigger: nil))
+                try await center.add(Self.updateRequest(version: version))
                 if generation == noticeGeneration { session.updates.markNotified(version) }
                 else if session.updates.announcement == nil { center.removeDeliveredNotifications(withIdentifiers: ids) }
             } catch { /* Keep the in-app reminder. */ }
@@ -99,7 +169,7 @@ final class PanelNotifications: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func setEnabled(_ value: Bool) {
-        guard let session, let defaults = session.model.userInterfaceDefaults, !pending else { return }
+        guard let session, let defaults = session.model.userInterfaceDefaults, !pending, !session.testingNotification else { return }
         if !value {
             defaults.set(false, forKey: "actionNotifications")
             session.alertsEnabled = false
@@ -113,6 +183,7 @@ final class PanelNotifications: NSObject, UNUserNotificationCenterDelegate {
             guard let session, let defaults = session.model.userInterfaceDefaults else { return }
             defaults.set(granted, forKey: "actionNotifications")
             session.alertsEnabled = granted
+            self?.refreshAccess()
             if !granted { session.say(SharedCopy.t("workspace.panel.deniedNotifications")) }
         }
     }
@@ -147,7 +218,7 @@ final class PanelNotifications: NSObject, UNUserNotificationCenterDelegate {
                                              withCompletionHandler completionHandler: @escaping () -> Void) {
         Task { @MainActor [weak self] in
             if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
-                if response.notification.request.identifier == Self.updateID {
+                if [Self.updateID, Self.testID].contains(response.notification.request.identifier) {
                     self?.session?.owner?.perform(.updates)
                 } else {
                     self?.session?.owner?.present()

@@ -682,9 +682,15 @@ private struct UpdatePreferences: View {
     private var ready: Bool { session.readyToInstall }
 
     var body: some View {
-        Toggle(SharedCopy.t("workspace.updates.auto"), isOn: Binding(get: { updates.automatic }, set: updates.setAutomatic))
-            .help(SharedCopy.t("workspace.updates.frequency"))
-            .disabled(!updates.permitted)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 9) { controls }.fixedSize()
+            VStack(alignment: .leading, spacing: 6) { controls }
+        }
+        .disabled(!updates.permitted)
+        .onAppear { session.owner?.refreshNotificationAccess() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            session.owner?.refreshNotificationAccess()
+        }
         if let item = updates.release, updates.phase == .ready || updates.phase == .available {
             Hint(SharedCopy.f(updates.phase == .ready ? "workspace.updates.ready" : "workspace.updates.found",
                               ["version": item.version.text]))
@@ -702,6 +708,27 @@ private struct UpdatePreferences: View {
         case .retryInstall: Hint(SharedCopy.t("workspace.updates.retryInstall"))
         case .ready where !ready: Hint(SharedCopy.t("workspace.updates.wait"))
         default: EmptyView()
+        }
+    }
+
+    @ViewBuilder private var controls: some View {
+        Toggle(SharedCopy.t("workspace.updates.auto"), isOn: Binding(get: { updates.automatic }, set: updates.setAutomatic))
+            .help(SharedCopy.t("workspace.updates.frequency"))
+        if updates.automatic {
+            if session.bannerAccess == .settings {
+                Button(SharedCopy.t("workspace.updates.settings")) {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=local.SZUConnect.mac") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                .help(SharedCopy.t("workspace.updates.enableBanners"))
+            } else {
+                Button(SharedCopy.t(session.bannerAccess == .ask ? "workspace.updates.authorize" : "workspace.updates.test")) {
+                    session.owner?.testUpdateNotice()
+                }
+                .disabled(session.testingNotification || session.bannerAccess == .unknown)
+                .accessibilityIdentifier("updates.testNotification")
+            }
         }
     }
 

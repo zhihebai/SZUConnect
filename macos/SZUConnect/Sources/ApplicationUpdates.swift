@@ -67,17 +67,21 @@ import Observation
     private let version: MacVersion?
     private let enabled: () -> Bool
     private let online: () -> Bool
-    private let feed: @Sendable () async throws -> Data
+    private let client: MacReleaseClient
     private var staged: StagedMacUpdate?
     private var operation: Task<Void, Never>?
     private var timer: Task<Void, Never>?
     private var background = false
     private var revision: UInt64 = 0
     private var lastCheck: ContinuousClock.Instant?
+    private var retryDelay: Duration?
+    static func nextRetry(after previous: Duration?) -> Duration {
+        min(Self.interval, (previous ?? .seconds(30)) * 2)
+    }
     private static let interval: Duration = .seconds(900)
     private var timeUntilCheck: Duration {
         guard let lastCheck else { return .zero }
-        return max(.zero, Self.interval - lastCheck.duration(to: .now))
+        return max(.zero, (retryDelay ?? Self.interval) - lastCheck.duration(to: .now))
     }
     private var shouldCheck: Bool {
         guard automatic, permitted, online(), !phase.working, !background, staged == nil else { return false }
@@ -88,12 +92,12 @@ import Observation
 
     init(defaults: UserDefaults?, version: String = AppBuildInfo.version,
          enabled: @escaping () -> Bool, online: @escaping () -> Bool,
-         feed: @escaping @Sendable () async throws -> Data = { try await MacReleaseClient.fetch() }) {
+         feed: (@Sendable () async throws -> Data)? = nil) {
         self.defaults = defaults
         self.version = MacVersion(version)
         self.enabled = enabled
         self.online = online
-        self.feed = feed
+        client = feed.map { MacReleaseClient(readFeed: $0, fallback: { _ in throw UpdateFailure.unavailable }) } ?? .shared
         dismissedVersions = Self.history(Self.dismissedKey, in: defaults)
         notifiedVersions = Self.history(Self.notifiedKey, in: defaults)
         automatic = defaults != nil && (defaults?.object(forKey: Self.preference) as? Bool ?? true)
@@ -101,9 +105,14 @@ import Observation
 
     func start() {
         guard permitted, automatic, timer == nil else { return }
+        schedule(after: .seconds(10))
+    }
+
+    private func schedule(after delay: Duration) {
+        timer?.cancel()
         timer = Task { [weak self] in
             do {
-                try await Task.sleep(for: .seconds(10))
+                try await Task.sleep(for: delay)
                 while !Task.isCancelled, self != nil {
                     self?.checkIfDue()
                     let remaining = self?.timeUntilCheck ?? .zero
@@ -143,12 +152,13 @@ import Observation
         revision &+= 1
         let token = revision
         if !quietly { phase = .checking }
-        operation = Task { [weak self, feed] in
+        operation = Task { [weak self, client] in
             do {
-                let latest = try MacRelease.newest(in: await feed(), after: version)
+                let latest = try await client.newest(after: version)
                 guard let self, revision == token else { return }
                 background = false
                 guard permitted else { cancel(); return }
+                retryDelay = nil
                 if quietly, latest == release, phase != .failed, phase != .unavailable {
                     if latest == nil { onNoticeChange?(nil) }
                     // Retry an unacknowledged notice only on a normal successful poll.
@@ -164,6 +174,11 @@ import Observation
             } catch {
                 guard let self, revision == token else { return }
                 background = false
+                if permitted && automatic && timer != nil {
+                    retryDelay = Self.nextRetry(after: retryDelay)
+                    lastCheck = .now
+                    schedule(after: timeUntilCheck)
+                }
                 if !quietly {
                     phase = (error as? UpdateFailure) == .unavailable ? .unavailable : .failed
                 }
