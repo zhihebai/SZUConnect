@@ -1133,8 +1133,19 @@ void general_settings(Builder& b, ViewContext& ctx) {
         const bool enabled = !app.read_only() && !app.offline_smoke();
         const bool checking = ctx.ui.update_checking && !ctx.ui.update_background_checking;
         const auto test = T("update.test");
+        const auto test_width = label_width(b, test) + 8;
         SettingsCard card(b, "settings.updates", T("fluent.group.update"),
-            label_width(b, test, TextStyle::body) + 8, [&](Builder& side) {
+            test_width, [&](Builder& side) {
+                // 通知回执放在标题栏的空隙里，不占用版本说明的行高。
+                if (!ctx.ui.test_notice_feedback.empty()) {
+                    const auto result = T(ctx.ui.test_notice_feedback);
+                    const auto width = label_width(b, result, TextStyle::caption) + 2;
+                    const auto top = side.y() + (std::max(20.f, b.canvas().line_height(TextStyle::body)) + 2 -
+                                                 b.canvas().line_height(TextStyle::caption)) / 2;
+                    Builder feedback(b.scene(), b.canvas(), b.layer(), side.left() - width - 8, width, top);
+                    feedback.text(result, TextStyle::caption, "textSecondary", Role::status, "settings.updates.testResult");
+                    b.scene().widgets.back().live = true;
+                }
                 heading_link(side, "settings.updates.test", test, enabled, [&ctx] {
                     if (settings_active(ctx, kGeneral) && !ctx.app.read_only() && !ctx.app.offline_smoke())
                         ctx.open("testUpdateNotice");

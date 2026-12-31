@@ -339,6 +339,27 @@ void support_updates_gallery(View& view) {
     show("checking", {}, false, true);
     show("latest", T("update.latest"));
     show("available", available, true);
+    for (const auto scale : {1.f, 1.5f, 2.f}) {
+        const auto suffix = std::to_string(int(scale * 100));
+        const auto sample = [&](const std::string& message) {
+            ui.test_notice_feedback = message;
+            view.render("gallery-notification-" + suffix + "-" + (message.empty() ? "idle" : message),
+                        460, 560, scale > 1, 192, scale, false, "settings.updates");
+            return view.host.scene.content_bottom();
+        };
+        const auto height = sample({});
+        for (const auto* message : {"update.testSent", "update.testShown", "update.testBusy", "update.testFailed"}) {
+            require(sample(message) == height, "notification leaves general settings height unchanged");
+            const auto& feedback = view.widget("settings.updates.testResult");
+            const auto& title = view.widget("settings.updates");
+            const auto& button = view.widget("settings.updates.test");
+            require(feedback.live && feedback.text == T(message) && feedback.rect.right < button.rect.left &&
+                    feedback.rect.left > title.rect.left + view.canvas.measure(title.text, title.style, 10000).width &&
+                    feedback.rect.bottom <= button.rect.bottom && view.widget("settings.updates.status").text == available,
+                    "notification stays beside the action without replacing the release status");
+        }
+        ui.test_notice_feedback.clear();
+    }
     require(!view.host.scene.find("settings.updates.install"), "an unsigned offer is web-only");
     ui.update_can_install = true;
     ui.update_notes = L"改进网络检测和重连提示。";

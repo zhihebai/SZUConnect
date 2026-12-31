@@ -250,6 +250,12 @@ void MainWindow::finish_tool_exit() {
     hiding_ = false;
 }
 
+void MainWindow::show_test_result(const char* message) {
+    ui_.test_notice_feedback = message;
+    if (!SetTimer(hwnd_, test_result_timer, 6000, nullptr)) ui_.test_notice_feedback.clear();
+    request_rebuild();
+}
+
 void MainWindow::navigate_compact(const std::string& destination, bool from_tray) {
     auto& main = owner_ ? *owner_ : *this;
     if (quitting_ || main.quitting_ || !app_) return;
@@ -318,11 +324,10 @@ void MainWindow::navigate_compact(const std::string& destination, bool from_tray
         return;
     }
     if (destination == "testUpdateNotice") {
-        if (!main.updates_ || read_only_ || offline_smoke_ || !ctx_ || !ctx_->copied || !owner_ ||
+        if (!main.updates_ || read_only_ || offline_smoke_ || !ctx_ || !owner_ ||
             ui_.tool != "settings" || !ui_.overlays.empty()) return;
-        ctx_->copied(main.tray_.notice_pending() ? "update.testBusy" :
+        show_test_result(main.tray_.notice_pending() ? "update.testBusy" :
             main.tray_.test_notice() ? "update.testSent" : "update.testFailed");
-        request_rebuild();
         return;
     }
     if (destination == "toggleNotifications" || destination == "toggleUpdates" ||
@@ -815,6 +820,13 @@ bool MainWindow::handle_compact_message(UINT message, WPARAM wparam, LPARAM lpar
             }
             break;
         case WM_TIMER:
+            if (wparam == test_result_timer && owner_) {
+                KillTimer(hwnd_, test_result_timer);
+                ui_.test_notice_feedback.clear();
+                last_test_result_.clear();
+                request_rebuild();
+                return true;
+            }
             if (wparam == kNoticeRetry && !owner_) {
                 KillTimer(hwnd_, kNoticeRetry);
                 if (!quitting_) refresh_windows();
@@ -847,11 +859,8 @@ bool MainWindow::handle_compact_message(UINT message, WPARAM wparam, LPARAM lpar
             const bool clicked = event == NIN_BALLOONUSERCLICK;
             if (*notice == Tray::Notice::test && event == NIN_BALLOONSHOW) {
                 const auto item = tools_.find("settings");
-                if (item != tools_.end() && item->second && item->second->ctx_ &&
-                    item->second->ui_.copied == "update.testSent") {
-                    item->second->ctx_->copied("update.testShown");
-                    item->second->request_rebuild();
-                }
+                if (item != tools_.end() && item->second && item->second->ui_.test_notice_feedback == "update.testSent")
+                    item->second->show_test_result("update.testShown");
             }
             if (*notice == Tray::Notice::update && updates_ && (event == NIN_BALLOONSHOW || clicked) &&
                 updates_->state().version == pending_update_banner_) {

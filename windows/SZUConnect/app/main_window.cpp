@@ -499,6 +499,8 @@ void MainWindow::rebuild(bool prepare_hidden) {
                 access_->live_region(item->id);
             }
         }
+        if (owner_ && !ui_.test_notice_feedback.empty())
+            announce("settings.updates.testResult", &last_test_result_);
         if (ui_.update_checking) last_update_result_.clear();
         else if (owner_ && !ui_.update_background_checking)
             announce(ui_.tool == "about" ? "about.update.result" : "settings.updates.status", &last_update_result_);
