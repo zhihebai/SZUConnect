@@ -176,7 +176,9 @@ void staging_tests(const fs::path& parent) {
         fs::rename(path, original);
         fs::copy_file(original, path);
     };
-    expect(!swapped.run() && !swapped.launched && fs::exists(replacement), "substituted object never launched or removed");
+    const bool started = swapped.run();
+    expect(!replacement.empty() && fs::exists(original), "reached the file substitution before launch");
+    expect(!started && !swapped.launched && fs::exists(replacement), "substituted object never launched or removed");
     expect(fs::remove(original) && fs::remove(replacement) && fs::remove(original.parent_path()), "clean test substitution");
 
     Attempt direct(parent);
@@ -201,7 +203,8 @@ void staging_tests(const fs::path& parent) {
 }  // namespace
 
 int main() {
-    const auto parent = fs::temp_directory_path() / (L"SZUConnect-InstallTest-" +
+    // TEMP can be an 8.3 alias. Staging requires a canonical parent, as in production.
+    const auto parent = fs::canonical(fs::temp_directory_path()) / (L"SZUConnect-InstallTest-" +
         std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
     expect(fs::create_directory(parent), "fresh isolated test folder");
     transport_tests(parent);
