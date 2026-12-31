@@ -680,6 +680,12 @@ private struct UpdatePreferences: View {
     @ObservedObject var session: PanelSession
     private var updates: ApplicationUpdates { session.updates }
     private var ready: Bool { session.readyToInstall }
+    private var canRestart: @MainActor () -> Bool {
+        { [weak session] in
+            guard let session, session.readyToInstall, session.preferences.tab == .general else { return false }
+            return NSApp.modalWindow == nil && !NSApp.windows.contains { $0.attachedSheet != nil }
+        }
+    }
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -692,8 +698,18 @@ private struct UpdatePreferences: View {
             session.owner?.refreshNotificationAccess()
         }
         if let item = updates.release, updates.phase == .ready || updates.phase == .available {
-            Hint(SharedCopy.f(updates.phase == .ready ? "workspace.updates.ready" : "workspace.updates.found",
-                              ["version": item.version.text]))
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Text(SharedCopy.f(updates.phase == .ready ? "workspace.updates.ready" : "workspace.updates.found",
+                                      ["version": item.version.text])).fontWeight(.medium)
+                    Hint(ByteCountFormatter.string(fromByteCount: Int64(item.count), countStyle: .file))
+                }
+                ForEach(item.changes.indices, id: \.self) { index in
+                    Text(verbatim: item.changes[index]).panelFont(12).fixedSize(horizontal: false, vertical: true)
+                }
+                if updates.phase == .available { Hint(SharedCopy.t("workspace.updates.reopen")) }
+            }
+            .padding(.vertical, 3)
         }
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 9) { actions }.fixedSize()
@@ -745,15 +761,16 @@ private struct UpdatePreferences: View {
             Button(SharedCopy.t("workspace.updates.cancel"), action: updates.cancel)
         case .available:
             if let item = updates.release {
-                Button(SharedCopy.t("workspace.updates.download"), action: updates.download)
-                    .buttonStyle(PanelButtonStyle(prominent: true))
+                Button(SharedCopy.t("workspace.updates.download")) {
+                    updates.downloadAndInstall(whenReady: canRestart)
+                }
+                .buttonStyle(PanelButtonStyle(prominent: true))
+                .accessibilityIdentifier("updates.downloadAndInstall")
                 Link(SharedCopy.t("workspace.updates.notes"), destination: item.notes)
             }
         case .ready:
             Button(SharedCopy.t("workspace.updates.install")) {
-                updates.install {
-                    ready && NSApp.modalWindow == nil && !NSApp.windows.contains { $0.attachedSheet != nil }
-                }
+                updates.install(whenReady: canRestart)
             }
             .buttonStyle(PanelButtonStyle(prominent: true))
             .disabled(!ready)

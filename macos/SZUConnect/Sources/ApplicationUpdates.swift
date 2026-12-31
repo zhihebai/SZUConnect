@@ -154,11 +154,16 @@ import Observation
         if !quietly { phase = .checking }
         operation = Task { [weak self, client] in
             do {
-                let latest = try await client.newest(after: version)
+                var latest = try await client.newest(after: version)
                 guard let self, revision == token else { return }
                 background = false
                 guard permitted else { cancel(); return }
                 retryDelay = nil
+                // The checksum fallback has no release text.
+                if let item = latest, let previous = release, item.sameInstaller(as: previous) {
+                    if item.changes.isEmpty { latest = previous }
+                    else if item.changes != previous.changes { release = item }
+                }
                 if quietly, latest == release, phase != .failed, phase != .unavailable {
                     if latest == nil { onNoticeChange?(nil) }
                     // Retry an unacknowledged notice only on a normal successful poll.
@@ -186,7 +191,11 @@ import Observation
         }
     }
 
-    func download() {
+    func downloadAndInstall(
+        fetch: @escaping @Sendable (MacRelease, @escaping @Sendable (Int) -> Void) async throws -> Data = { try await MacReleaseClient.fetch($0, progress: $1) },
+        prepare: @escaping @Sendable (MacRelease, Data) async throws -> StagedMacUpdate = { try UpdateInstaller.prepare($0, data: $1) },
+        whenReady: @escaping @MainActor () -> Bool
+    ) {
         guard permitted, let release, phase == .available, staged == nil else { return }
         dismissAnnouncement()
         cancel()
@@ -194,7 +203,7 @@ import Observation
         phase = .downloading(0)
         operation = Task { [weak self] in
             do {
-                let bytes = try await MacReleaseClient.fetch(release) { [weak self] percent in
+                let bytes = try await fetch(release) { [weak self] percent in
                     Task { @MainActor in
                         guard let self, self.revision == token, case .downloading(let old) = self.phase, percent > old else { return }
                         self.phase = .downloading(percent)
@@ -203,7 +212,7 @@ import Observation
                 guard let self, revision == token else { return }
                 guard permitted else { cancel(); return }
                 phase = .verifying
-                let item = try await Self.prepare(release, data: bytes)
+                let item = try await prepare(release, bytes)
                 guard token == revision, permitted else {
                     Task.detached { item.discard() }
                     if token == revision { cancel() }
@@ -211,6 +220,7 @@ import Observation
                 }
                 staged = item
                 phase = .ready
+                install(whenReady: whenReady)
             } catch {
                 guard let self, revision == token else { return }
                 switch error as? UpdateFailure {
@@ -222,11 +232,7 @@ import Observation
         }
     }
 
-    private nonisolated static func prepare(_ release: MacRelease, data: Data) async throws -> StagedMacUpdate {
-        try UpdateInstaller.prepare(release, data: data)
-    }
-
-    func install(whenReady: @escaping () -> Bool) {
+    func install(whenReady: @escaping @MainActor () -> Bool) {
         guard permitted, let staged, let release, phase == .ready, whenReady() else { return }
         let token = revision
         phase = .installing

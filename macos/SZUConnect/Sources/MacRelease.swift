@@ -21,9 +21,48 @@ struct MacRelease: Sendable, Equatable {
     let url: URL
     let count: Int
     let digest: String
+    var changes: [String] = []
     var notes: URL { URL(string: SharedLinks.projectURL + "/releases/tag/v" + version.text)! }
     static let maxBytes = 64 * 1024 * 1024
     static let feed = URL(string: "https://api.github.com/repos/zhihebai/SZUConnect/releases?per_page=30")!
+
+    func sameInstaller(as other: Self) -> Bool {
+        version == other.version && url == other.url && count == other.count && digest == other.digest
+    }
+
+    // Only plain list items are shown in-app. The release page keeps the full Markdown.
+    private struct Notes: Decodable {
+        let text: String?
+
+        init(from decoder: Decoder) {
+            text = try? decoder.singleValueContainer().decode(String.self)
+        }
+
+        var changes: [String] {
+            guard let text, text.utf8.count <= 32 * 1024,
+                  !text.contains("```"), !text.contains("~~~"), !text.contains("<!--") else { return [] }
+            var include = true
+            var result: [String] = []
+            for line in text.split(whereSeparator: \.isNewline) {
+                let heading = line.trimmingCharacters(in: .whitespaces).lowercased()
+                if heading.first == "#" {
+                    include = heading == "## macos" || heading == "## 通用"
+                    continue
+                }
+                guard include, line.hasPrefix("- ") || line.hasPrefix("* ") else { continue }
+                let item = line.dropFirst(2).trimmingCharacters(in: .whitespaces)
+                guard !item.isEmpty, item.utf8.count <= 1024,
+                      item.rangeOfCharacter(from: .controlCharacters) == nil,
+                      !item.contains(where: { "<>[]`".contains($0) }),
+                      !["windows", "://", "www.", "javascript:", "data:"].contains(where: { heading.contains($0) })
+                else { continue }
+                let summary = item.count > 100 ? String(item.prefix(99)) + "…" : item
+                if !result.contains(summary) { result.append(summary) }
+                if result.count == 4 { break }
+            }
+            return result
+        }
+    }
 
     private struct Entry: Decodable {
         struct Asset: Decodable {
@@ -33,6 +72,7 @@ struct MacRelease: Sendable, Equatable {
         }
         let tag_name: String
         let draft, prerelease: Bool
+        let body: Notes?
         let assets: [Asset]
     }
 
@@ -52,7 +92,8 @@ struct MacRelease: Sendable, Equatable {
                   let url = URL(string: path), (1...maxBytes).contains(asset.size),
                   let digest = asset.digest, digest.hasPrefix("sha256:"), digest.utf8.count == 71,
                   digest.dropFirst(7).allSatisfy(\.isHexDigit) else { incomplete = true; continue }
-            best = Self(version: version, url: url, count: asset.size, digest: String(digest.dropFirst(7)).lowercased())
+            best = Self(version: version, url: url, count: asset.size, digest: String(digest.dropFirst(7)).lowercased(),
+                        changes: item.body?.changes ?? [])
         }
         if best == nil && incomplete { throw UpdateFailure.unavailable }
         return best

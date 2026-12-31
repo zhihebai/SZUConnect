@@ -1441,6 +1441,38 @@ struct PanelModelTests {
         ])
         let item = try MacRelease.newest(in: list, after: current)!
         expect(item.version.text == "1.10.0", "Numeric order and Mac asset availability")
+        func withNotes(_ body: Any) throws -> MacRelease {
+            var release = entry("1.10.0")
+            release["body"] = body
+            let data = try JSONSerialization.data(withJSONObject: [release, entry("1.11.0", "win")])
+            return try MacRelease.newest(in: data, after: current)!
+        }
+        let plain = try withNotes("适用于 macOS 14 及以上。\r\n\r\n- 新增分步引导。\r\n* 支持检查和安装更新。")
+        expect(plain.changes == ["新增分步引导。", "支持检查和安装更新。"], "Read unsectioned release bullets")
+        let scoped = try withNotes("""
+            ## 通用
+            - 连接更快
+            ## Windows
+            - 任务栏
+            ## macOS
+            * 菜单栏
+            - 连接更快
+            - [网页](https://example.com)
+            - https://example.com
+            - <script>test</script>
+            - 位置\u{202E}不明
+            ## 下载
+            - 安装说明
+            """)
+        expect(scoped.changes == ["连接更快", "菜单栏"], "Summarize only plain common and Mac changes")
+        expect(scoped.sameInstaller(as: plain) && scoped != plain, "Release text can change independently of the installer")
+        for unusable in [NSNull(), 12, "", "## Windows\n- 通知区", "<!--\n- draft\n-->",
+                         "```\n- code\n```", "- " + String(repeating: "a", count: 32768)] as [Any] {
+            expect(try withNotes(unusable) == item, "Missing or unusable notes do not affect release eligibility")
+        }
+        let long = String(repeating: "登", count: 101)
+        let bounded = try withNotes("- \(long)\n- 2\n- 3\n- 4\n- 5")
+        expect(bounded.changes == [String(long.prefix(99)) + "…", "2", "3", "4"], "Bound the in-app summary")
         try item.validate(Data("abc".utf8))
         do { try item.validate(Data("abd".utf8)); preconditionFailure() }
         catch UpdateFailure.invalid { expect(true, "Reject corrupt download") }
@@ -1612,6 +1644,45 @@ struct PanelModelTests {
                 else { throw UpdateFailure.invalid }
             }
         }
+        let automaticInstall = ApplicationUpdates(defaults: prefs, version: current.text, enabled: { true },
+                                                   online: { true }, feed: { list })
+        automaticInstall.check()
+        await settle { automaticInstall.phase == .available }
+        let staged = try fixture("automatic")
+        var readyChecks = 0
+        automaticInstall.downloadAndInstall(fetch: { _, progress in
+            progress(48)
+            return Data("abc".utf8)
+        }, prepare: { _, _ in staged }) {
+            readyChecks += 1
+            return true
+        }
+        expect(automaticInstall.phase == .downloading(0), "Immediate feedback on download")
+        automaticInstall.downloadAndInstall(fetch: { _, _ in preconditionFailure() }, whenReady: { true })
+        // The fixture is outside the running bundle, so the real final identity check must reject it.
+        await settle { automaticInstall.phase == .retryInstall }
+        expect(readyChecks == 1 && !automaticInstall.relaunchScheduled, "One click enters install once and rechecks identity")
+        expect(!fm.fileExists(atPath: staged.replacement.path), "Rejected package cleaned up")
+        automaticInstall.check()
+        await settle { automaticInstall.phase == .available }
+        let editing = try fixture("editing")
+        automaticInstall.downloadAndInstall(fetch: { _, _ in Data() }, prepare: { _, _ in editing }) { false }
+        await settle { automaticInstall.phase == .ready }
+        automaticInstall.install { false }
+        expect(automaticInstall.phase == .ready && fm.fileExists(atPath: editing.replacement.path),
+               "A draft blocks restart and preserves the verified update")
+        automaticInstall.cancel()
+        expect(!fm.fileExists(atPath: editing.replacement.path), "Cancelling staged update discards it")
+        let paused = FeedGate()
+        automaticInstall.downloadAndInstall(fetch: { _, _ in await paused.fetch() },
+                                            prepare: { _, _ in preconditionFailure() }, whenReady: { true })
+        await settle { await paused.waiting != nil }
+        automaticInstall.cancel()
+        await paused.finish(Data())
+        await Task.yield()
+        expect(automaticInstall.phase == .available, "A late download cannot start installation")
+        automaticInstall.stop()
+
         let work = try fixture("install")
         let old = work.installed
         let cancelled = Task { @MainActor in try work.exchange { preconditionFailure("Cancelled install reached relaunch") } }
