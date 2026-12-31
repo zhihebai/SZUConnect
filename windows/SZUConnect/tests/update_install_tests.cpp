@@ -168,19 +168,23 @@ void staging_tests(const fs::path& parent) {
     denied.io.launch = [](const fs::path&) { return false; };
     denied.rejected(2);
 
+    std::cerr << "Testing substitution after writing the package\n";
     Attempt swapped(parent);
     fs::path original, replacement;
     swapped.io.after_write = [&](const fs::path& path) {
         replacement = path;
-        original = path.parent_path() / L"original";
-        fs::rename(path, original);
-        fs::copy_file(original, path);
+        // Leave just the substitute in the staging directory so that the
+        // single-file check cannot mask a broken identity check.
+        original = parent / L"original.bin";
+        expect(MoveFileW(path.c_str(), original.c_str()) != FALSE, "move the original out of staging");
+        expect(CopyFileW(original.c_str(), path.c_str(), TRUE) != FALSE, "copy identical bytes to a new file");
     };
     const bool started = swapped.run();
     expect(!replacement.empty() && fs::exists(original), "reached the file substitution before launch");
     expect(!started && !swapped.launched && fs::exists(replacement), "substituted object never launched or removed");
-    expect(fs::remove(original) && fs::remove(replacement) && fs::remove(original.parent_path()), "clean test substitution");
+    expect(fs::remove(original) && fs::remove(replacement) && fs::remove(replacement.parent_path()), "clean test substitution");
 
+    std::cerr << "Substitution rejected, testing launch and cleanup\n";
     Attempt direct(parent);
     expect(direct.run() && direct.launched && direct.urls == std::vector<std::string>{url + ".sig", url},
            "exact release and signature URLs");
@@ -202,14 +206,18 @@ void staging_tests(const fs::path& parent) {
 
 }  // namespace
 
-int main() {
+int main() try {
     // TEMP can be an 8.3 alias. Staging requires a canonical parent, as in production.
     const auto parent = fs::canonical(fs::temp_directory_path()) / (L"SZUConnect-InstallTest-" +
         std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
     expect(fs::create_directory(parent), "fresh isolated test folder");
+    std::cerr << "Testing transport and staging\n";
     transport_tests(parent);
     staging_tests(parent);
     expect(fs::remove(parent), "remove empty test folder");
     std::cout << checks << " offline update installer assertions passed\n";
     return 0;
+} catch (const fs::filesystem_error& error) {
+    std::cerr << "File operation failed after " << checks << " checks, error " << error.code().value() << '\n';
+    return 1;
 }
