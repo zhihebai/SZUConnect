@@ -251,6 +251,8 @@ enum PreferencePane: String, CaseIterable {
     }
     @Published var feedback: String?
     @Published var alertsEnabled: Bool
+    @Published var bannerAccess: PanelNotifications.BannerAccess = .unknown
+    @Published var testingNotification = false
     private var feedbackReset: Task<Void, Never>?
     private var savePanel: NSSavePanel?
     private var didOfferAccount: Bool

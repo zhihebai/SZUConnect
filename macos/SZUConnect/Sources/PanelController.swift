@@ -1114,6 +1114,8 @@ final class PanelController: NSObject, NSWindowDelegate {
         }
     }
 
+    func refreshNotificationAccess() { notices.refreshAccess() }
+    func testUpdateNotice() { notices.testUpdateNotice() }
     func requestNotifications(_ enabled: Bool) { notices.setEnabled(enabled) }
     func prepareForMaintenance() {
         session.walkthrough.finish()

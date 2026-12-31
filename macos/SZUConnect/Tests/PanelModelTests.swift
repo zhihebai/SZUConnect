@@ -1347,7 +1347,70 @@ struct PanelModelTests {
         func finish(_ value: Data) { waiting?.resume(returning: value); waiting = nil }
     }
 
+    private static func checkReleaseFallback() async throws {
+        let version = MacVersion("1.2.0")!
+        let name = "SZUConnect-1.2.0-macOS-universal.dmg"
+        let digest = String(repeating: "af", count: 32)
+        let line = digest + "  " + name
+        let parsed = try MacReleaseClient.checksum(Data(("other  file\r\n" + line + "\r\n").utf8), name: name)
+        expect(parsed == digest, "Read only the exact universal DMG checksum")
+        for input in [line + "\n" + line, line + ".zip", "x" + line.dropFirst(), line.replacingOccurrences(of: "  ", with: "  ../"),
+                      String(repeating: "\n", count: 65536) + line, ""] {
+            do {
+                _ = try MacReleaseClient.checksum(Data(input.utf8), name: name)
+                preconditionFailure("Invalid digest list")
+            } catch UpdateFailure.unavailable { expect(true, "Reject ambiguous or malformed checksums") }
+        }
+        func response(_ code: Int, _ fields: [String: String]) -> HTTPURLResponse {
+            HTTPURLResponse(url: MacRelease.feed, statusCode: code, httpVersion: nil, headerFields: fields)!
+        }
+        let tag = SharedLinks.projectURL + "/releases/tag/v"
+        let stable = try MacReleaseClient.stableVersion(response(302, ["Location": tag + "1.2.0"]))
+        expect(stable == version, "Latest stable tag")
+        for url in [tag + "1.2.0?x", tag + "1.2.0-beta", tag + "../1.2.0", tag.lowercased() + "1.2.0",
+                    "https://example.org/releases/tag/v1.2.0", ""] {
+            do {
+                _ = try MacReleaseClient.stableVersion(response(302, ["Location": url]))
+                preconditionFailure("Unexpected release location")
+            } catch UpdateFailure.unavailable { expect(true, "Only accept canonical tags from this repository") }
+        }
+        let time = Date(timeIntervalSince1970: 100)
+        let rate = MacReleaseClient.RateLimit(response(403, ["X-RateLimit-Remaining":"0", "X-RateLimit-Reset":"700"]), now: time)!
+        expect(rate.delay == 601, "Honor reset time")
+        expect(MacReleaseClient.RateLimit(response(429, ["Retry-After":"23"]))?.delay == 24, "Honor retry-after")
+        expect(MacReleaseClient.RateLimit(response(403, [:])) == nil, "Do not mask other denials")
+        expect(MacReleaseClient.RateLimit(response(200, ["X-RateLimit-Remaining":"0"])) == nil, "Use last valid response")
+        actor Counter {
+            var requests = 0
+            func count() { requests += 1 }
+        }
+        let count = Counter()
+        let client = MacReleaseClient(readFeed: {
+            await count.count()
+            throw rate
+        }, fallback: { _ in nil })
+        for _ in 0..<2 { _ = try await client.newest(after: version) }
+        expect(await count.requests == 1, "Repeated checks respect the API cooldown")
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await client.newest(after: version)
+        }
+        do { _ = try await cancelled.value; preconditionFailure("Cancelled check") }
+        catch is CancellationError { expect(true, "Cancelled checks cannot launch fallback requests") }
+
+        var delay: Duration?
+        for seconds in [60, 120, 240, 480, 900, 900] {
+            delay = ApplicationUpdates.nextRetry(after: delay)
+            expect(delay == .seconds(seconds), "Retry progressively up to the normal interval")
+        }
+        let test = PanelNotifications.updateRequest(version: nil)
+        let notification = PanelNotifications.updateRequest(version: "1.2.1")
+        expect(test.identifier != notification.identifier && test.content.title.contains("测试"), "Separate test notice")
+        expect(notification.content.title.contains("1.2.1") && notification.trigger == nil, "Immediate versioned alert")
+    }
+
     private static func checkUpdates() async throws {
+        try await checkReleaseFallback()
         let current = MacVersion("1.2.0")!
         for bad in ["1", "01.2.0", "1.-2.0", "1.2.3-beta", "1.2.3.4", "2.0.0/", "+1.2.0"] {
             expect(MacVersion(bad) == nil, "Reject invalid release tag")
