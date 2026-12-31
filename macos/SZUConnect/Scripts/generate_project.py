@@ -77,7 +77,7 @@ for platform in ['macOS','iOS']:
     framework=add('PBXFrameworksBuildPhase',buildActionMask=2147483647,files=[],runOnlyForDeploymentPostprocessing=0)
     setting=dict(base,PRODUCT_NAME='SZUConnect',PRODUCT_BUNDLE_IDENTIFIER='local.SZUConnect.'+('mac' if platform=='macOS' else 'ios'),INFOPLIST_FILE='Info-'+platform+'.plist',CODE_SIGN_STYLE='Automatic',GENERATE_INFOPLIST_FILE='NO')
     if platform=='macOS':
-        setting.update(MARKETING_VERSION='1.2.0',CURRENT_PROJECT_VERSION='69',ASSETCATALOG_COMPILER_APPICON_NAME='MacIconV2',SDKROOT='macosx',MACOSX_DEPLOYMENT_TARGET='14.0',SUPPORTED_PLATFORMS='macosx',CODE_SIGN_IDENTITY='-',ENABLE_HARDENED_RUNTIME='YES',CODE_SIGN_ENTITLEMENTS='SZUConnect-macOS.entitlements',ARCHS='$(ARCHS_STANDARD)',OTHER_LDFLAGS='$(inherited) -lcurl')
+        setting.update(MARKETING_VERSION='1.2.0',CURRENT_PROJECT_VERSION='70',ASSETCATALOG_COMPILER_APPICON_NAME='MacIconV2',SDKROOT='macosx',MACOSX_DEPLOYMENT_TARGET='14.0',SUPPORTED_PLATFORMS='macosx',CODE_SIGN_IDENTITY='-',ENABLE_HARDENED_RUNTIME='YES',CODE_SIGN_ENTITLEMENTS='SZUConnect-macOS.entitlements',ARCHS='$(ARCHS_STANDARD)',OTHER_LDFLAGS='$(inherited) -lcurl')
     else:
         setting.update(SDKROOT='iphoneos',IPHONEOS_DEPLOYMENT_TARGET='17.0',SUPPORTED_PLATFORMS='iphoneos iphonesimulator',TARGETED_DEVICE_FAMILY='1,2',SUPPORTS_MACCATALYST='NO',SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD='NO')
     target=add('PBXNativeTarget',buildConfigurationList=configs(setting),buildPhases=[phase,framework,res],buildRules=[],dependencies=[],name=name,productName='SZUConnect',productReference=product,productType='com.apple.product-type.application')

@@ -758,7 +758,12 @@ final class PanelController: NSObject, NSWindowDelegate {
             session.listHeight = nil
             anchor = nil
         } else if let utility = utilities.first(where: { $0.value === win })?.key {
-            if utility == .preferences && session.updates.phase == .installing { session.updates.cancel() }
+            if utility == .preferences {
+                switch session.updates.phase {
+                case .downloading, .verifying, .installing: session.updates.cancel()
+                default: break
+                }
+            }
             utilityMotion.removeValue(forKey: utility)?.cancel()
             utilitySizes[utility] = nil
             utilities[utility] = nil
