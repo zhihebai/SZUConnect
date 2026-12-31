@@ -123,6 +123,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         model.$isOnline.removeDuplicates().dropFirst().filter { $0 }
             .debounce(for: .seconds(2), scheduler: DispatchQueue.main)
             .sink { [weak self] _ in self?.session.updates.checkIfDue() }.store(in: &subscriptions)
+        InstalledAppIcon.refresh(defaults: model.userInterfaceDefaults)
         dock.onFailure = { [weak self] in self?.model.reportDockVisibilityFailure() }
         dock.start(alwaysShow: model.alwaysShowDockIcon)
         let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)

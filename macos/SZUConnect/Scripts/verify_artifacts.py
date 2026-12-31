@@ -85,6 +85,7 @@ def source(root):
             'minimumOS': settings[deployment_target],
             'version': settings['MARKETING_VERSION'],
             'build': settings['CURRENT_PROJECT_VERSION'],
+            'appIcon': settings['ASSETCATALOG_COMPILER_APPICON_NAME'],
         }
     # This app's Release signing input is a fixed, root-local source file.
     require(mac.get('CODE_SIGN_ENTITLEMENTS') == MAC_ENTITLEMENTS,
@@ -182,6 +183,12 @@ def verify(directory, root):
                                     ('DTPlatformName', platform), ('CFBundleExecutable', 'SZUConnect')]:
                 require(info.get(field) == expected, f'{kind}: {field} mismatch')
             if kind == 'mac':
+                icon = contract['appIcon']
+                require(info.get('CFBundleIconName') == icon and info.get('CFBundleIconFile') in (icon, icon + '.icns'),
+                        'mac: app icon does not match the selected catalog')
+                icon_file = content / 'Resources' / (icon + '.icns')
+                require(icon_file.is_file() and not icon_file.is_symlink() and icon_file.read_bytes().startswith(b'icns'),
+                        'mac: compiled application icon missing or invalid')
                 for field in ('NSLocationUsageDescription', 'NSLocationWhenInUseUsageDescription'):
                     require(isinstance(info.get(field), str) and info[field].strip(),
                             f'mac: {field} must be nonempty')

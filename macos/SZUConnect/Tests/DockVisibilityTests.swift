@@ -2,7 +2,48 @@ import AppKit
 
 @main
 struct DockVisibilityTests {
-    static func main() {
+    static func checkIconRegistration() throws {
+        let suite = "icon-tests-" + UUID().uuidString
+        let store = UserDefaults(suiteName: suite)!
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        let app = root.appendingPathComponent("Test.app")
+        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+        defer {
+            store.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        var calls = 0
+        func launch(_ icon: String, _ build: String, success: Bool = true) {
+            InstalledAppIcon.registerIfNeeded(app, icon: icon, build: build, defaults: store) { url in
+                precondition(url == app)
+                calls += 1
+                return success
+            }
+        }
+        launch("AppIcon", "37")
+        launch("AppIcon", "37")
+        precondition(calls == 1)
+        launch("MacIconV2", "69", success: false)
+        launch("MacIconV2", "69")
+        launch("MacIconV2", "69")
+        precondition(calls == 3)
+        try FileManager.default.moveItem(at: app, to: root.appendingPathComponent("old"))
+        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: false)
+        launch("MacIconV2", "69")
+        launch("MacIconV2", "69")
+        precondition(calls == 4)
+        launch("MacIconV2", "70")
+        launch("NewArtwork", "70")
+        precondition(calls == 6)
+        try FileManager.default.removeItem(at: app)
+        try FileManager.default.createSymbolicLink(at: app, withDestinationURL: root.appendingPathComponent("old"))
+        launch("AppIcon", "37")
+        precondition(calls == 6)
+        print("PASS: icon replacement, retry, repeated launch and symlink exclusion")
+    }
+
+    static func main() throws {
+        try checkIconRegistration()
         var count = 0
         func expect(_ value: NSApplication.ActivationPolicy, _ wanted: NSApplication.ActivationPolicy, _ message: String) {
             precondition(value == wanted, message)

@@ -7,7 +7,7 @@ macOS 应用图标使用浅色底、向上延伸的黑线和绿点。修改时�
 | `app-icon.svg` | 64 像素及以上的应用图标，以及应用内显示的 64、128、192 像素图标 |
 | `app-icon-small.svg` | 16、32 像素图标，加粗线条并放大绿点 |
 
-`AppIcon.appiconset` 提供 10 个 macOS 图标槽位，`AppIconDisplay.imageset` 提供 3 个应用内显示槽位。生成器还会更新 `shared/icon/app-icon-1024.png` 和 `shared/icon/SZUConnect.icns`。安装盘使用应用内经 Xcode 编译的 `AppIcon.icns`。
+`MacIconV2.appiconset` 提供 10 个 macOS 图标槽位，`AppIcon.appiconset` 用于 iOS，`AppIconDisplay.imageset` 提供 3 个应用内显示槽位。生成器还会更新 `shared/icon/app-icon-1024.png` 和 `shared/icon/SZUConnect.icns`。安装盘按应用的 `CFBundleIconFile` 读取图标。更换图标设计时，为 macOS 图标集换一个名称，并同步更新工程和图标生成脚本。
 
 | 命令 | 作用 |
 | --- | --- |
