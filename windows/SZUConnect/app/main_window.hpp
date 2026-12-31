@@ -151,6 +151,8 @@ private:
     bool create_tool();
     void close_tool(bool animate = false);
     void finish_tool_exit();
+    void show_test_result(const char* message);
+    static constexpr UINT_PTR test_result_timer = 0x5319;
     static constexpr UINT_PTR tool_exit_timer = 0x5314;
     bool confirm_settings_change(const std::string& destination);
     void resolve_settings_change(bool save);
@@ -330,7 +332,7 @@ private:
     std::vector<std::string> overlay_focus_;
     HPOWERNOTIFY power_ = nullptr;
     UINT taskbar_created_ = 0;
-    std::wstring last_headline_, last_update_result_;
+    std::wstring last_headline_, last_update_result_, last_test_result_;
     std::optional<std::uint64_t> last_export_announcement_;
     float spin_ = 0;
     std::deque<std::string> pending_activations_;

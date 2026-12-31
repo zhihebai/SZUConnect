@@ -135,6 +135,7 @@ struct UiState {
     std::wstring update_version;
     std::wstring update_notes;
     std::wstring update_message;
+    std::string test_notice_feedback;
     std::wstring help_search;
     std::vector<std::string> collapsed_help_matches;
     std::array<float, 3> settings_scroll{};

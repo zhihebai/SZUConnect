@@ -1317,6 +1317,25 @@ bool MainWindow::check_compact_host() {
     {
         auto& ui = settings->ui_;
         if (!expect(settings->offline_smoke_ && !settings->ctx_->install_update && !updates_, "updateServiceIsolated")) return false;
+        RECT original{};
+        const auto* initial = settings->scene_.find("settings.updates.status");
+        if (!initial) return false;
+        const auto version_text = initial->text;
+        const auto height = compact_content_height(settings->scene_, ui, true);
+        if (!GetWindowRect(settings->hwnd_, &original)) return false;
+        bool stable = true;
+        for (const auto* message : {"update.testSent", "update.testShown", "update.testBusy", "update.testFailed", ""}) {
+            if (*message) settings->show_test_result(message);
+            else SendMessageW(settings->hwnd_, WM_TIMER, test_result_timer, 0);
+            RECT frame{};
+            if (!GetWindowRect(settings->hwnd_, &frame)) return false;
+            const auto measured = compact_content_height(settings->scene_, ui, true);
+            const auto* status = settings->scene_.find("settings.updates.status");
+            const auto* feedback = settings->scene_.find("settings.updates.testResult");
+            stable = stable && measured == height && EqualRect(&original, &frame) && status &&
+                     status->text == version_text && (*message ? feedback && feedback->live : !feedback);
+        }
+        if (!expect(stable, "testNoticeWindowBounds")) return false;
         const auto installed = std::make_shared<bool>(false);
         settings->ctx_->install_update = [installed](const std::wstring&, std::uint64_t) { *installed = true; };
         ui.update_available = ui.update_can_install = true;
