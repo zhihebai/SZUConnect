@@ -17,11 +17,25 @@ namespace szu::app {
 using Microsoft::WRL::ComPtr;
 
 namespace {
+double wifi_now() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 bool force_login_available(const EngineSnapshot& state) {
     return !state.busy && state.last_report && state.last_report->online() &&
         state.last_report->complete_result != CompleteCheckResult::cancelled &&
         !state.last_report->has_recovery_evidence() &&
-        (state.offer_forced_login || state.last_report->complete_partial());
+        state.offer_forced_login && !state.last_report->website_only_issues();
+}
+
+bool preflight_source_current(const EngineSnapshot& state, const InternetCheckService& service) {
+    if (!state.last_report) return false;
+    if (!state.last_report->all_passed()) return true;
+    // A proxy change can invalidate website evidence without changing the physical epoch.
+    const auto latest = service.latest();
+    return latest && latest->website_only_issues() && latest->selected_count > 0 &&
+        latest->websites.size() == latest->selected_count &&
+        state.last_report->campus_recoverable_partial() == latest->has_campus_recovery_evidence();
 }
 }
 
@@ -53,8 +67,7 @@ std::string prefix_before_brace(std::string_view text) {
     const auto brace = text.find('{');
     return std::string(text.substr(0, brace));
 }
-std::optional<Settings> decode_settings(const std::string& text) {
-    const auto root = json::parse(text);
+std::optional<Settings> decode_settings(const std::optional<json::Value>& root) {
     if (!root || !root->is_object()) return std::nullopt;
     // Early v1 files may omit the version. An explicit unknown version must
     // remain recoverable rather than being silently rewritten as v1.
@@ -66,6 +79,20 @@ std::optional<Settings> decode_settings(const std::string& text) {
         if (!parsed) return std::nullopt;
         settings.mode = *parsed;
     }
+    settings.background_checks = settings.mode != MonitoringMode::manual;
+    if (const auto* value = root->find("checkWhenOff")) {
+        if (!value->is_bool()) return std::nullopt;
+        if (settings.mode == MonitoringMode::recover) settings.background_checks = value->as_bool();
+    }
+    if (const auto* value = root->find("reviewAccountArea")) {
+        if (!value->is_bool()) return std::nullopt;
+        if (value->as_bool()) {
+            settings.review_account_area = true;
+            settings.mode = MonitoringMode::manual;
+            settings.background_checks = root->bool_at("checkWhenOff").value_or(false);
+        }
+    }
+    settings.account_offered = root->bool_at("offeredAccount").value_or(true);
     if (const auto* value = root->find("area")) {
         const auto parsed = value->is_string() ? parse_area(value->as_string()) : std::nullopt;
         if (!parsed) return std::nullopt;
@@ -99,7 +126,8 @@ double AppController::wall_now() {
 
 AppController::AppController(HWND window, RuntimeMode mode, std::unique_ptr<RuntimeServices> runtime,
                              AutoTimerArm auto_timer_arm, ForceLoginConfirmation force_login_confirmation,
-                             DiagnosticsSavePicker diagnostics_save_picker)
+                             DiagnosticsSavePicker diagnostics_save_picker, AutoTimerArm network_timer_arm,
+                             std::function<double()> report_wall_clock)
     : window_(window), read_only_(mode == RuntimeMode::observeOnly),
     runtime_(runtime ? std::move(runtime) : make_runtime(mode)), internet_service_(*runtime_, [this](const std::string& url, bool follow, const CancelToken& token) {
         return runtime_->check_website(url, follow, token);
@@ -107,6 +135,9 @@ AppController::AppController(HWND window, RuntimeMode mode, std::unique_ptr<Runt
     diagnostics_save_picker_ = std::move(diagnostics_save_picker);
     auto_timer_arm_ = auto_timer_arm ? std::move(auto_timer_arm) : AutoTimerArm([this](UINT milliseconds) {
         return SetTimer(window_, kTimerAuto, milliseconds, nullptr) != 0;
+    });
+    network_timer_arm_ = network_timer_arm ? std::move(network_timer_arm) : AutoTimerArm([this](UINT milliseconds) {
+        return SetTimer(window_, kTimerNetwork, milliseconds, nullptr) != 0;
     });
     force_login_confirmation_ = force_login_confirmation ? std::move(force_login_confirmation) :
         ForceLoginConfirmation([](HWND owner, const std::wstring& title, const std::wstring& body) {
@@ -117,8 +148,17 @@ AppController::AppController(HWND window, RuntimeMode mode, std::unique_ptr<Runt
     hooks.sleep_cancellable = [](double seconds, const CancelToken& token) { token.wait_for(seconds); };
     hooks.persist_credentials = [this](const Credentials& c) { return !read_only_ && runtime_->write_credentials(c); };
     hooks.erase_credentials = [this] { return !read_only_ && runtime_->erase_credentials(); };
-    hooks.wall_now = [] { return wall_now(); };
-    hooks.persist_recovery = [this](const std::string& data) { return runtime_->write(L"recovery.json", data); };
+    hooks.wall_now = report_wall_clock ? std::move(report_wall_clock) : std::function<double()>(wall_now);
+    hooks.persist_recovery = [this](const std::string& data) {
+        std::string current;
+        const auto status = runtime_->read(L"recovery.json", current);
+        if (recovery_contents_ ? (status != win::Storage::ReadStatus::ok || current != *recovery_contents_)
+                               : status != win::Storage::ReadStatus::missing) return false;
+        if (!runtime_->write(L"recovery.json", data)) return false;
+        recovery_contents_ = data;
+        post_changed();
+        return true;
+    };
     hooks.persist_memory = [this](const std::string& data) { return runtime_->write(L"network-memory.json", data); };  // atomic; failure keeps the old file
     hooks.prepare_memory_merge = [this](const std::string& survivor, const std::vector<std::string>& sources) {
         if (read_only_) return false;
@@ -150,14 +190,19 @@ AppController::AppController(HWND window, RuntimeMode mode, std::unique_ptr<Runt
         record_proxy_assistant_physical_report(report);
         int site_total = -1, site_passed = -1;
         const auto internet = internet_service_.latest();
-        if (internet && internet->selected_count <= 12 && report.mode == ProbeMode::complete && internet->base.mode == report.mode &&
+        if (internet && report.mode == ProbeMode::complete && !report.websites_deferred &&
+            !internet->websites_deferred && !internet->cancelled && internet->selected_count <= 12 &&
+            internet->websites.size() == internet->selected_count && internet->base.mode == report.mode &&
             internet->base.apple.state == report.apple.state && internet->base.microsoft.state == report.microsoft.state &&
-            internet->base.apple.elapsed == report.apple.elapsed && internet->base.microsoft.elapsed == report.microsoft.elapsed) {
+            internet->base.apple.elapsed == report.apple.elapsed && internet->base.microsoft.elapsed == report.microsoft.elapsed &&
+            std::none_of(internet->websites.begin(), internet->websites.end(), [](const WebsiteCheck& site) {
+                return site.result.state == "notRun" || site.result.state == "cancelled";
+            })) {
             site_total = static_cast<int>(internet->selected_count);
-            const int base_passed = (report.apple.succeeded() ? 1 : 0) + (report.microsoft.succeeded() ? 1 : 0);
-            site_passed = std::clamp(static_cast<int>(internet->passed_count()) - base_passed, 0, site_total);
+            site_passed = static_cast<int>(std::count_if(internet->websites.begin(), internet->websites.end(),
+                [](const WebsiteCheck& site) { return site.result.passed(); }));
         }
-        CompletedReport completed{records::sample_from(report, wall_now(), site_total, site_passed, active_report_context_), active_report_epoch_};
+        auto completed = records::sample_from(report, wall_now(), site_total, site_passed, active_report_context_);
         {
             std::lock_guard<std::mutex> lock(inbox_mutex_);
             inbox_reports_.push_back(std::move(completed));
@@ -187,21 +232,27 @@ AppController::~AppController() { shutdown(); }
 
 void AppController::start() {
     load();
+    if (settings_.review_account_area && notice_.empty()) notice_ = "compact.home.reviewArea";
     Credentials saved;
     std::optional<Credentials> stored;
     switch (read_only_ ? win::CredentialVault::ReadStatus::missing : runtime_->read_credentials(saved)) {
         case win::CredentialVault::ReadStatus::found: stored = saved; break;
-        case win::CredentialVault::ReadStatus::failed: credential_read_failed_ = true; notice_ = "account.readFailed"; break;
+        case win::CredentialVault::ReadStatus::failed: credential_read_failed_ = true; notice_ = "settings.account.readFailed"; break;
         case win::CredentialVault::ReadStatus::missing: break;
     }
     win::wipe(saved.password);
     engine_->configure(settings_.mode, settings_.area, settings_.probe, stored);
+    restoring_missing_account_ = !read_only_ && !stored && !credential_read_failed_ && settings_.mode == MonitoringMode::recover;
+    if (stored || credential_read_failed_ || !events_.items().empty() || !health_.items().empty())
+        settings_.account_offered = true;
     if (stored) win::wipe(stored->password);
     std::string journal;
     const auto journal_status = runtime_->read(L"recovery.json", journal);
+    if (journal_status == win::Storage::ReadStatus::failed) journal.clear();
+    if (journal_status == win::Storage::ReadStatus::ok) recovery_contents_ = journal;
     const bool restored = engine_->restore_recovery(journal_status == win::Storage::ReadStatus::missing
         ? std::nullopt : std::optional<std::string>(journal));
-    if (!restored) { if (!read_only_) runtime_->quarantine(L"recovery.json"); notice_ = "error.storage"; }
+    if (!restored) notice_ = "compact.state.journal";
     {
         // network-memory.json is never quarantined or rewritten when unreadable: the user's approvals stay recoverable.
         std::string memory_text;
@@ -210,6 +261,7 @@ void AppController::start() {
             case win::Storage::ReadStatus::ok: if (!engine_->restore_memory(memory_text)) notice_ = "memory.unreadable"; break;
             case win::Storage::ReadStatus::failed: engine_->restore_memory(std::string()); notice_ = "memory.unreadable"; break;
         }
+        if (engine_->snapshot().memory_count) settings_.account_offered = true;
     }
     {
         std::string labels_text;
@@ -282,8 +334,21 @@ void AppController::start() {
     if (settings_.mode != MonitoringMode::manual) schedule_auto(engine_->next_check_delay());
 }
 
+bool AppController::worker_active() {
+    std::lock_guard<std::mutex> lock(worker_mutex_);
+    return engine_busy_ || !jobs_.empty();
+}
+
 void AppController::shutdown() {
     if (!engine_ || shutting_down_.exchange(true)) return;
+    {
+        std::lock_guard<std::mutex> lock(worker_mutex_);
+        stopping_ = true;
+        jobs_.clear();
+    }
+    // An automatic round may still be collecting the path before it owns a core
+    // operation. Suspending closes admission even if that capture finishes late.
+    engine_->set_sleeping(true);
     diagnostics_export_token_.cancel();
     invalidate_manual_connection();
     ++identification_generation_;
@@ -292,15 +357,9 @@ void AppController::shutdown() {
     network_refresh_timer_armed_ = false;
     logs_timer_armed_ = false;
     { std::lock_guard<std::mutex> lock(wifi_mutex_); wifi_schedule_.cancel(); }
-    runtime_->stop_watchers();
-    engine_->cancel();
     clear_system_connectivity();
     cancel_compat();
-    {
-        std::lock_guard<std::mutex> lock(worker_mutex_);
-        stopping_ = true;
-        jobs_.clear();
-    }
+    runtime_->stop_watchers();
     {
         std::lock_guard<std::mutex> lock(system_probe_mutex_);
         system_probe_stopping_ = true;
@@ -348,7 +407,6 @@ bool AppController::run_engine(std::function<void()> job, bool automatic) {
         context.monitoring_mode = std::string(to_string(state.mode));
         context.area = std::string(to_string(state.area));
         active_report_context_ = std::move(context);
-        active_report_epoch_ = state.epoch;
         failure_capture.context.started_at = context.started_at;
         failure_capture.context.monitoring_mode = std::string(to_string(state.mode));
         failure_capture.context.area = std::string(to_string(state.area));
@@ -392,12 +450,11 @@ void AppController::seal_fresh_report_environment(const win::NetworkSnapshot& ne
     // The fresh attachment capture did not reread Windows proxy settings.
     environment.system_proxy = "unknown";
     const auto state = engine_->snapshot();
-    active_report_epoch_ = state.epoch;
     if (active_failure_context_) {
         active_failure_context_->context.environment = environment;
         active_failure_context_->context.physical_network = physical::anonymous_diagnostics(network.physical_diagnostics);
         active_failure_context_->context.physical_collected_at = captured_at;
-        active_failure_context_->epoch = active_report_epoch_;
+        active_failure_context_->epoch = state.epoch;
         active_failure_context_->discovery_revision = state.discovery_revision;
         active_failure_context_->memory_count = state.memory_count;
         active_failure_context_->remembered = state.remembered;
@@ -476,7 +533,8 @@ void AppController::schedule_auto(int seconds) {
     auto_armed_ = false;
     next_due_.reset();
     auto_timer_retry_deadline_.reset();
-    if (settings_.mode == MonitoringMode::manual) return;
+    deferred_auto_deadline_.reset();
+    if (shutting_down_ || settings_.mode == MonitoringMode::manual || engine_->snapshot().sleeping) return;
     const int delay = std::max(0, seconds);
     // Win32 timers clamp below USER_TIMER_MINIMUM. A zero-delay fast round must not
     // silently become a one/five-second wait, and a nonzero round keeps its exact policy delay.
@@ -504,11 +562,32 @@ void AppController::retry_auto_timer() {
     arm_auto_timer(*auto_timer_retry_deadline_);
 }
 
+void AppController::consider_manual_recheck() {
+    if (!manual_check_schedule_ || !observing_network() || worker_active()) return;
+    const auto request = *manual_check_schedule_;
+    manual_check_schedule_.reset();
+    // Only the engine decides eligibility. An explicit read-only probe may
+    // bring forward the next automatic observation, never count as one.
+    if (shutting_down_ || settings_.mode != MonitoringMode::recover || manual_connection_pending_ ||
+        campus_verification_schedule_ || deferred_auto_deadline_) return;
+    const auto state = engine_->snapshot();
+    if (state.epoch != request.epoch || state.report_revision == request.previous_report ||
+        state.sleeping || state.busy || !state.manual_recheck_seconds) return;
+    const double deadline = wall_now() + *state.manual_recheck_seconds;
+    if (auto_timer_retry_deadline_) {
+        // Keep allocation retries on the existing maintenance pulse.
+        auto_timer_retry_deadline_ = std::min(*auto_timer_retry_deadline_, deadline);
+    } else if (!next_due_ || deadline < *next_due_) {
+        KillTimer(window_, kTimerAuto);
+        arm_auto_timer(deadline);
+    }
+}
+
 void AppController::on_changed() {
     posted_ = false;
     drain_diagnostics_export();
     std::vector<records::Event> events;
-    std::vector<CompletedReport> reports;
+    std::vector<records::Sample> reports;
     std::optional<RememberFeedback> remember_result;
     std::optional<CampusFeedback> campus_result;
     std::optional<ManualConnectionCapture> manual_connection;
@@ -531,7 +610,10 @@ void AppController::on_changed() {
             inbox_manual_connection_ = std::move(manual_connection);
         } else {
             manual_connection_pending_ = false;
-            if (!manual_connection->network) {
+            const auto expected = manual_connection->expected;
+            if (expected != engine_->manual_login_context()) {
+                post_changed();
+            } else if (!manual_connection->network) {
                 identification_feedback_ = "env.identification.readFailed";
                 notice_ = "env.identification.readFailed";
             } else {
@@ -541,24 +623,34 @@ void AppController::on_changed() {
                 refresh_proxy();
                 apply_network_snapshot(std::move(*manual_connection->network), manual_connection->captured_at);
                 const auto generation = manual_connection->generation;
-                const bool force = manual_connection->force;
-                const auto confirmed_epoch = manual_connection->confirmed_epoch;
-                const auto confirmed_report = manual_connection->confirmed_report;
-                // The confirmation belongs to the old physical context, not a newly attached network.
-                if (!force || (engine_->snapshot().epoch == confirmed_epoch && connectivity_revision_ == confirmed_report &&
-                    force_login_available(engine_->snapshot()))) {
+                const auto purpose = manual_connection->purpose;
+                const auto current = engine_->manual_login_context();
+                const bool check_only = current.epoch != expected.epoch && purpose != LoginPurpose::forced;
+                if (check_only || (current == expected &&
+                    (purpose != LoginPurpose::forced || force_login_available(engine_->snapshot())) &&
+                    (purpose != LoginPurpose::preflight || can_preflight_login(engine_->snapshot(), wall_now())))) {
                     manual_admission_queued_ = true;
-                    const bool admitted = run_engine([this, generation, force, confirmed_epoch, confirmed_report] {
+                    const bool admitted = run_engine([this, generation, purpose, current, check_only] {
                         struct ClearAdmission {
                             std::atomic<bool>& pending;
                             ~ClearAdmission() { pending = false; }
                         } clear{manual_admission_queued_};
                         if (generation != manual_connection_generation_ || shutting_down_) return;
-                        if (force && (engine_->snapshot().epoch != confirmed_epoch || connectivity_revision_ != confirmed_report ||
-                            !force_login_available(engine_->snapshot()))) return;
-                        refresh_system_connectivity();
-                        if (force) engine_->connect_even_if_online();
-                        else engine_->connect();
+                        if (current != engine_->manual_login_context() ||
+                            (purpose == LoginPurpose::forced && !force_login_available(engine_->snapshot()))) return;
+                        const bool preflight = purpose == LoginPurpose::preflight;
+                        if (preflight && !check_only && !preflight_source_current(engine_->snapshot(), internet_service_)) return;
+                        refresh_system_connectivity(false, preflight ? std::optional{ProbeMode::complete} : std::nullopt);
+                        if (check_only) {
+                            if (generation == manual_connection_generation_ && !shutting_down_) {
+                                if (preflight) engine_->check_complete();
+                                else engine_->check();
+                            }
+                            return;
+                        }
+                        engine_->connect(current, purpose, [this, generation] {
+                            return manual_admission_queued_.exchange(false) && generation == manual_connection_generation_ && !shutting_down_;
+                        });
                     });
                     if (!admitted) manual_admission_queued_ = false;
                 }
@@ -622,16 +714,21 @@ void AppController::on_changed() {
         events_dirty_ |= events_.append(event.time, std::move(event.message), failure, event.context);
     }
     for (const auto& report : reports) {
-        health_.append(report.sample);
-        if (report.epoch == engine_->snapshot().epoch) last_checked_ = report.sample.time;
+        health_.append(report);
         health_dirty_ = true;
     }
     schedule_log_persistence();
+    consider_manual_recheck();
     restore_campus_verification_schedule();
-    if (!campus_verification_schedule_ && !engine_busy_ && !manual_queued_ && !manual_connection_pending_ &&
+    // A queued round owns the next scheduling decision before its worker begins.
+    // The worker posts a change after releasing its slot, including failed jobs.
+    if (!shutting_down_ && !campus_verification_schedule_ && !worker_active() && !manual_queued_ && !manual_connection_pending_ &&
         !auto_armed_ && !auto_timer_retry_deadline_ && settings_.mode != MonitoringMode::manual &&
-        !engine_->snapshot().sleeping)
-        schedule_auto(engine_->next_check_delay());
+        !engine_->snapshot().sleeping) {
+        const auto delayed = std::exchange(deferred_auto_deadline_, std::nullopt);
+        if (delayed) arm_auto_timer(*delayed);
+        else schedule_auto(engine_->next_check_delay());
+    }
 }
 
 void AppController::on_network_signal() {
@@ -646,24 +743,31 @@ void AppController::on_network_signal() {
     internet_service_.invalidate_website_path(); cancel_compat();
     // Coalesce this burst without moving its first deadline: sustained route/TUN
     // notifications must not indefinitely postpone capturing the physical identity.
-    // If allocation fails, keep admissions gated and retry scheduling on the next signal.
-    if (!network_refresh_timer_armed_)
-        network_refresh_timer_armed_ = SetTimer(window_, kTimerNetwork, 300, nullptr) != 0;
+    arm_network_refresh();
+}
+
+void AppController::arm_network_refresh() {
+    if (network_refresh_pending_ && !network_refresh_timer_armed_ && !shutting_down_ && !engine_->snapshot().sleeping)
+        network_refresh_timer_armed_ = network_timer_arm_(300);
 }
 
 void AppController::on_timer(UINT_PTR id) {
+    if (shutting_down_) return;
     switch (id) {
-        case kTimerAuto:
-            if (auto_timer_retry_deadline_) return;
+        case kTimerAuto: {
+            if (auto_timer_retry_deadline_ || deferred_auto_deadline_ || campus_verification_schedule_ ||
+                settings_.mode == MonitoringMode::manual || engine_->snapshot().sleeping) return;
             if (manual_connection_pending_) return;
             KillTimer(window_, kTimerAuto);
+            const auto deadline = next_due_;
             auto_armed_ = false;
             next_due_.reset();
-            if (engine_busy_) return;  // on_changed re-arms once the current operation ends
-            run_engine([this] {
+            const bool admitted = run_engine([this] {
                 // The IP/route watchers may not fire for an association change. Capture on the
                 // worker, before any probe or credential decision, to keep the UI responsive.
+                if (shutting_down_) return;
                 const auto fresh = runtime_->capture_network();
+                if (shutting_down_) return;
                 const auto captured_at = wall_now();
                 const auto ssid = fresh.current_label && fresh.current_label->kind == "wifi"
                     ? fresh.current_label->ssid : std::nullopt;
@@ -682,9 +786,14 @@ void AppController::on_timer(UINT_PTR id) {
                 if (association_changed || path_changed) PostMessageW(window_, kMsgNetwork, 0, 0);
                 seal_fresh_report_environment(fresh, captured_at);
                 refresh_system_connectivity();
-                engine_->automatic_round();
+                if (!shutting_down_) engine_->automatic_round();
             }, true);
+            // A due timer can race a read-only probe or WLAN search. Resume that same
+            // deadline when the worker drains rather than skipping a full period.
+            if (!admitted) deferred_auto_deadline_ = deadline;
+            else manual_check_schedule_.reset();
             break;
+        }
         case kTimerNetwork: {
             KillTimer(window_, kTimerNetwork);
             network_refresh_timer_armed_ = false;
@@ -704,8 +813,9 @@ void AppController::on_timer(UINT_PTR id) {
             // new physical epoch replaces an armed deadline; an unchanged attachment
             // keeps its original cadence, including longer protected/verification waits.
             const auto current = engine_->snapshot();
-            if (settings_.mode != MonitoringMode::manual && !engine_busy_ && !current.sleeping &&
-                !campus_verification_schedule_ && ((!auto_armed_ && !auto_timer_retry_deadline_) || current.epoch != previous_epoch))
+            if (settings_.mode != MonitoringMode::manual && !worker_active() && !current.sleeping &&
+                !campus_verification_schedule_ && ((!auto_armed_ && !auto_timer_retry_deadline_ && !deferred_auto_deadline_) ||
+                                                     current.epoch != previous_epoch))
                 schedule_auto(engine_->next_check_delay());
             post_changed();
             break;
@@ -724,14 +834,18 @@ void AppController::on_timer(UINT_PTR id) {
             break;
         case kTimerWiFi: {
             retry_auto_timer();
+            arm_network_refresh();
             const auto previous_status = wifi_status();
             const auto previous_notice = notice_;
             update_wifi_context();
-            bool ready = false;
-            { std::lock_guard<std::mutex> lock(wifi_mutex_); ready = wifi_schedule_.ready(wall_now()); }
-            // The worker rechecks admission in begin(); this only avoids empty jobs
-            // while disabled, connected, paused or waiting for the retry deadline.
-            if (ready && !engine_busy_) run_engine([this] { run_wifi_recovery(); }, true);
+            std::optional<std::uint64_t> revision;
+            {
+                std::lock_guard<std::mutex> lock(wifi_mutex_);
+                const double now = wifi_now();
+                if (wifi_schedule_.ready(now) || wifi_schedule_.power_check_due(now)) revision = wifi_schedule_.revision();
+            }
+            if (revision && !network_refresh_pending_ && !engine_busy_)
+                run_engine([this, expected = *revision] { run_wifi_recovery(expected, false); }, true);
             if (previous_status != wifi_status() || previous_notice != notice_) post_changed();
             break;
         }
@@ -740,13 +854,14 @@ void AppController::on_timer(UINT_PTR id) {
 }
 
 void AppController::on_suspend() {
+    { std::lock_guard<std::mutex> lock(wifi_mutex_); wifi_schedule_.cancel(); }
+    deferred_auto_deadline_.reset();
     diagnostic_network_fresh_ = false;
     invalidate_manual_connection();
     ++identification_generation_;
     invalidate_proxy_assistant_round(true);
     const bool remembering = memory_verification_pending();
     clear_system_connectivity();
-    { std::lock_guard<std::mutex> lock(wifi_mutex_); wifi_schedule_.cancel(); }
     internet_service_.invalidate();
     engine_->set_sleeping(true);  // cancels work and revokes network trust
     if (remembering) invalidate_memory_verification("memory.verification.changed");
@@ -759,6 +874,7 @@ void AppController::on_suspend() {
 }
 
 void AppController::on_resume() {
+    if (shutting_down_) return;
     diagnostic_network_fresh_ = false;
     engine_->set_sleeping(false);
     SetTimer(window_, kTimerWake, 1000, nullptr);  // fresh physical binding, then policy controls retries
@@ -780,6 +896,8 @@ void AppController::apply_network_snapshot(win::NetworkSnapshot latest, std::opt
     engine_->receive_path(network_.path);
     sync_proxy_assistant_context(engine_->snapshot());
     if (engine_->snapshot().epoch != previous_epoch) {
+        manual_check_id_ = 0;
+        manual_check_schedule_.reset();
         identification_feedback_.clear();
         internet_service_.invalidate();
         clear_system_connectivity(network_refresh_pending_ && settings_.mode != MonitoringMode::manual && !engine_->snapshot().sleeping);
@@ -952,6 +1070,48 @@ std::string AppController::wifi_status() const {
     std::lock_guard<std::mutex> lock(wifi_mutex_);
     return wifi_unreadable_ ? "unavailable" : wifi_schedule_.status();
 }
+std::uint64_t AppController::wifi_revision() const {
+    std::lock_guard<std::mutex> lock(wifi_mutex_);
+    return wifi_schedule_.revision();
+}
+bool AppController::wifi_searching() const {
+    std::lock_guard<std::mutex> lock(wifi_mutex_);
+    return wifi_schedule_.active();
+}
+bool AppController::can_retry_wifi_search() const {
+    if (shutting_down_ || read_only_ || network_refresh_pending_ || manual_connection_pending_ || engine_busy_) return false;
+    std::lock_guard<std::mutex> lock(wifi_mutex_);
+    return !wifi_unreadable_ && wifi_schedule_.can_retry();
+}
+bool AppController::cancel_wifi_search() {
+    bool cancelled;
+    {
+        std::lock_guard<std::mutex> lock(wifi_mutex_);
+        cancelled = wifi_schedule_.cancel_search(wifi_now());
+    }
+    if (cancelled) post_changed();
+    return cancelled;
+}
+bool AppController::can_search_wifi_once() const {
+    if (shutting_down_ || read_only_ || !settings_writable_ || network_refresh_pending_ ||
+        manual_connection_pending_ || engine_busy_) return false;
+    std::lock_guard<std::mutex> lock(wifi_mutex_);
+    return !wifi_unreadable_ && !wifi_preferences_.auto_join && wifi_schedule_.can_search_once();
+}
+bool AppController::search_wifi_once() {
+    const auto revision = wifi_revision();
+    if (!can_search_wifi_once()) return false;
+    update_wifi_context();
+    return revision == wifi_revision() && can_search_wifi_once() &&
+        run_engine([this, revision] { run_wifi_recovery(revision, false, true); }, true);
+}
+bool AppController::retry_wifi_search() {
+    const auto revision = wifi_revision();
+    if (!can_retry_wifi_search()) return false;
+    update_wifi_context();
+    return revision == wifi_revision() && can_retry_wifi_search() &&
+        run_engine([this, revision] { run_wifi_recovery(revision, true); }, true);
+}
 bool AppController::wifi_selection_required() const {
     if (read_only_) return false;
     std::lock_guard<std::mutex> lock(wifi_mutex_);
@@ -987,7 +1147,8 @@ void AppController::update_wifi_context() {
     // Migrate the old explicit allowlist only once the remembered context is nonempty.
     // A failed write keeps the conservative choice in RAM; damaged originals are never overwritten.
     auto migrated = wifi_preferences();
-    if (!read_only_ && settings_writable_ && !wifi_unreadable() && migrated.migrate(wifi::candidates(records, network_labels_, migrated))) {
+    const double now = wall_now();
+    if (!read_only_ && settings_writable_ && !wifi_unreadable() && migrated.migrate(wifi::candidates(records, network_labels_, migrated, now))) {
         { std::lock_guard<std::mutex> lock(wifi_mutex_); wifi_preferences_ = migrated; }
         std::string original;
         const auto status = runtime_->read(L"wifi-recovery.json", original);
@@ -997,7 +1158,7 @@ void AppController::update_wifi_context() {
             notice_ = "wifiRecovery.revokeSaveFailed";
     }
     std::lock_guard<std::mutex> lock(wifi_mutex_);
-    wifi_candidates_ = wifi::candidates(records, network_labels_, wifi_preferences_);
+    wifi_candidates_ = wifi::candidates(records, network_labels_, wifi_preferences_, now);
     std::vector<wifi::Network> selected;
     for (const auto& network : wifi_candidates_) if (wifi_preferences_.selected(network)) selected.push_back(network);
     const bool physical = network_.path.link_active || network_.other_physical_link_active || network_.access == "unknown";
@@ -1006,29 +1167,56 @@ void AppController::update_wifi_context() {
         !read_only_ && settings_writable_ && state.mode == MonitoringMode::recover && state.has_saved && !state.paused && state.holds.empty(),
         physical, state.sleeping);
 }
-bool AppController::save_wifi_preferences(wifi::Preferences next, bool revoking, bool merge_preflight) {
+void AppController::suspend_wifi_search() {
+    std::lock_guard<std::mutex> lock(wifi_mutex_);
+    // Invalidate both a worker's token and an already queued search before storage can block.
+    wifi_schedule_.update({}, false, false, false, false, false);
+}
+bool AppController::save_wifi_preferences(wifi::Preferences next, bool revoking, WifiWrite change) {
     if (read_only_) return false;
-    if (revoking && !merge_preflight) {
+    if (revoking) suspend_wifi_search();
+    bool session_only = false;
+    if (revoking && change != WifiWrite::merge) {
         const auto previous = wifi_preferences();
         const bool newly_excluded = std::any_of(memory_verification_merge_ids_.begin(), memory_verification_merge_ids_.end(),
             [&](const auto& id) { return next.excluded.count(id) && !previous.excluded.count(id); });
         const bool disabled_finding = (previous.auto_join && !next.auto_join) || (previous.power_on && !next.power_on);
         if ((newly_excluded || disabled_finding) && (engine_->snapshot().verifying_memory ||
             (!campus_service_only_verification_ && memory_verification_pending()))) {
-            if (newly_excluded) {
-                const auto exclusions = next.excluded;
+            if (newly_excluded)
                 next.excluded.insert(memory_verification_merge_ids_.begin(), memory_verification_merge_ids_.end());
-                if (next.excluded.size() > 64) { next.excluded = exclusions; next.auto_join = false; }
-            }
             // Also retain the opt-out if the worker committed just before this cancellation.
             engine_->cancel();
             invalidate_memory_verification("memory.verification.cancelled");
         }
+        if (change == WifiWrite::selection && next.excluded.size() > 64) {
+            // Keep all possible survivors out of manual searches too. Never
+            // displace a saved exclusion to make room for this selection.
+            next.auto_join = false;
+            for (const auto& id : next.excluded)
+                if (!previous.excluded.count(id)) wifi_session_exclusions_.insert(id);
+            session_only = true;
+        }
     }
-    const auto encoded = next.encode(); if (!encoded) return false;
+    if (!next.auto_join) next.power_on = false;
+    auto stored = next;
+    for (const auto& id : wifi_session_exclusions_) stored.excluded.erase(id);
+    const auto encoded = stored.encode();
+    if (!encoded) {
+        if (revoking) {
+            // A full exclusion list cannot accept an additional tombstone. Never drop an older opt-out.
+            std::lock_guard<std::mutex> lock(wifi_mutex_);
+            wifi_preferences_.auto_join = false;
+            wifi_preferences_.power_on = false;
+            wifi_preferences_.manual_names = next.manual_names;
+        }
+        notice_ = revoking ? "settings.wifi.optOutNotSaved" : "wifiRecovery.saveFailed";
+        if (revoking) { update_wifi_context(); post_changed(); }
+        return false;
+    }
     {
         std::lock_guard<std::mutex> lock(wifi_mutex_);
-        wifi_schedule_.cancel();
+        if (!revoking) wifi_schedule_.cancel();
         // An opt-out takes effect immediately even if a later disk write cannot complete.
         if (revoking) wifi_preferences_ = next;
         if (wifi_unreadable_) return false;
@@ -1044,13 +1232,19 @@ bool AppController::save_wifi_preferences(wifi::Preferences next, bool revoking,
         update_wifi_context(); return false;
     }
     { std::lock_guard<std::mutex> lock(wifi_mutex_); wifi_preferences_ = next; }
-    update_wifi_context(); post_changed(); return true;
+    if (change == WifiWrite::selection && !revoking)
+        std::erase_if(wifi_session_exclusions_, [&](const auto& id) { return !next.excluded.count(id); });
+    if (session_only) notice_ = "settings.wifi.optOutNotSaved";
+    update_wifi_context(); post_changed(); return !session_only;
 }
 bool AppController::set_wifi_auto_join(bool enabled) {
     auto next = wifi_preferences(); next.auto_join = enabled; return save_wifi_preferences(next, !enabled);
 }
 bool AppController::set_wifi_power_on(bool enabled) {
-    auto next = wifi_preferences(); next.power_on = enabled; return save_wifi_preferences(next, !enabled);
+    auto next = wifi_preferences();
+    if (enabled && !next.auto_join) return false;
+    next.power_on = enabled;
+    return save_wifi_preferences(next, !enabled);
 }
 bool AppController::set_wifi_selected(const std::string& id, bool enabled) {
     const bool known = is_wifi_record(id);
@@ -1060,33 +1254,48 @@ bool AppController::set_wifi_selected(const std::string& id, bool enabled) {
             [&](const auto& candidate) { return is_wifi_record(candidate); });
     if (!known && !pending_merged_opt_out) return false;
     auto next = wifi_preferences();
-    if (pending_merged_opt_out) {
-        const auto exclusions = next.excluded;
-        next.excluded.insert(memory_verification_merge_ids_.begin(), memory_verification_merge_ids_.end());
-        if (next.excluded.size() > 64) { next.excluded = exclusions; next.auto_join = false; }
-        return save_wifi_preferences(next, true);
-    }
     if (next.legacy_selections) next.migrate(wifi_candidates());
     if (enabled) next.excluded.erase(id);
-    else if (!next.excluded.count(id) && next.excluded.size() >= 64) { next.auto_join = false; return save_wifi_preferences(next, true); }
+    else if (pending_merged_opt_out) next.excluded.insert(memory_verification_merge_ids_.begin(), memory_verification_merge_ids_.end());
     else next.excluded.insert(id);
-    return save_wifi_preferences(next, !enabled);
+    return save_wifi_preferences(next, !enabled, WifiWrite::selection);
 }
 bool AppController::set_wifi_name(const std::string& id, const std::string& ssid) {
     if (!is_wifi_record(id) || !NetworkLabels::valid_ssid(ssid)) return false;
     auto next = wifi_preferences(); next.manual_names[id] = ssid;
     return save_wifi_preferences(next, false); // helper revokes in-flight association before committing a replacement
 }
-void AppController::run_wifi_recovery() {
-    std::optional<wifi::Schedule::Request> request;
+void AppController::run_wifi_recovery(std::uint64_t revision, bool retry, bool once) {
+    wifi::Schedule::Admission admission;
     {
         std::lock_guard<std::mutex> lock(wifi_mutex_);
-        request = wifi_schedule_.begin(wall_now());
+        if (shutting_down_) return;
+        if (once) admission.request = wifi_schedule_.begin_once(revision);
+        else admission = wifi_schedule_.begin_queued(revision, wifi_now(), retry);
+    }
+    auto& [request, power_check] = admission;
+    if (power_check) {
+        try { if (!runtime_->wifi_power_state().value_or(false)) return; }
+        catch (...) { return; }
+        std::lock_guard<std::mutex> lock(wifi_mutex_);
+        const double now = wifi_now();
+        if (shutting_down_ || !wifi_schedule_.observe_power_on(*power_check, now)) return;
+        request = wifi_schedule_.begin(now);
     }
     if (!request) return;
     post_changed();
-    const auto result = runtime_->recover_wifi(request->networks, request->power_on, request->token);
-    { std::lock_guard<std::mutex> lock(wifi_mutex_); wifi_schedule_.finish(result, wall_now()); }
+    wifi::Result result = wifi::Result::failed;
+    try {
+        if (!shutting_down_ && !request->token.cancelled())
+            result = runtime_->recover_wifi(request->networks, request->power_on, request->token);
+    } catch (...) {
+        // An interrupted platform scan must release the single search slot.
+    }
+    {
+        std::lock_guard<std::mutex> lock(wifi_mutex_);
+        if (request->token.cancelled() || shutting_down_) return;
+        wifi_schedule_.finish(result, wifi_now());
+    }
     if (result == wifi::Result::joined || result == wifi::Result::poweredOn || result == wifi::Result::alreadyConnected)
         PostMessageW(window_, kMsgNetwork, 0, 0);
     post_changed();
@@ -1110,11 +1319,65 @@ void AppController::refresh_environment() {
     post_changed();
 }
 
-void AppController::check() {
-    run_engine([this] { check_with_system_connectivity(); });
+bool AppController::check() {
+    return queue_check(std::nullopt);
+}
+bool AppController::check_complete() {
+    return queue_check(ProbeMode::complete);
+}
+bool AppController::queue_check(std::optional<ProbeMode> check_mode) {
+    const auto state = engine_->snapshot();
+    if (shutting_down_ || state.sleeping || manual_check_id_ || !observing_network()) return false;
+    const auto id = ++next_check_id_;
+    manual_check_id_ = id;
+    const bool accepted = run_engine([this, id, epoch = state.epoch, check_mode] {
+        struct Finish {
+            std::atomic<std::uint64_t>& active;
+            std::uint64_t owner;
+            ~Finish() { active.compare_exchange_strong(owner, 0); }
+        } finish{manual_check_id_, id};
+        const auto valid = [this, id] { return id == manual_check_id_ && !shutting_down_; };
+        if (!valid() || epoch != engine_->snapshot().epoch) return;
+        refresh_system_connectivity(false, check_mode, id);
+        engine_->check_once(check_mode, {id, epoch, valid});
+    });
+    if (!accepted) manual_check_id_ = 0;
+    else {
+        if (!read_only_ && settings_.mode == MonitoringMode::recover)
+            manual_check_schedule_ = ManualCheckSchedule{id, state.epoch, state.report_revision};
+        post_changed();
+    }
+    return accepted;
+}
+
+std::uint64_t AppController::active_check() const {
+    if (const auto id = manual_check_id_.load()) return id;
+    std::lock_guard<std::mutex> lock(system_probe_mutex_);
+    return system_probe_running_ ? system_check_id_ : 0;
+}
+
+bool AppController::cancel_check(std::uint64_t id, bool user_requested) {
+    if (!id || active_check() != id) return false;
+    if (manual_check_schedule_ && manual_check_schedule_->id == id) manual_check_schedule_.reset();
+    auto expected = id;
+    manual_check_id_.compare_exchange_strong(expected, 0);
+    ++diagnostic_cancel_generation_;
+    clear_system_connectivity(false, id);
+    const bool confirming = user_requested && engine_->snapshot().auto_verifying_campus;
+    if (engine_->cancel_check(id)) {
+        internet_service_.invalidate();
+        if (confirming) invalidate_memory_verification("campus.verify.cancelled");
+    }
+    post_changed();
+    return true;
 }
 std::optional<ConnectivityReport> AppController::system_connectivity() const {
     std::lock_guard<std::mutex> lock(system_probe_mutex_); return system_report_;
+}
+SystemProbeDisplay AppController::system_probe_display() const {
+    std::lock_guard<std::mutex> lock(system_probe_mutex_);
+    const bool running = system_probe_running_ || system_probe_recheck_pending_;
+    return {system_report_, system_checked_at_, system_probe_generation_ * 2 + (running ? 0 : 1), running};
 }
 std::optional<double> AppController::system_checked_at() const {
     std::lock_guard<std::mutex> lock(system_probe_mutex_); return system_checked_at_;
@@ -1126,11 +1389,13 @@ std::optional<ProbeMode> AppController::system_checked_mode() const {
 bool AppController::system_connectivity_running() const {
     std::lock_guard<std::mutex> lock(system_probe_mutex_); return system_probe_running_ || system_probe_recheck_pending_;
 }
-void AppController::clear_system_connectivity(bool recheck_after_network_refresh) {
-    invalidate_proxy_assistant_round();
+bool AppController::clear_system_connectivity(bool recheck_after_network_refresh, std::uint64_t owner) {
     CancelToken stale;
     {
         std::lock_guard<std::mutex> lock(system_probe_mutex_);
+        if (owner && system_check_id_ != owner) return false;
+        system_check_id_ = 0;
+        invalidate_proxy_assistant_round();
         // Keep only the intent to replace a previously requested display check, not
         // its result or token. Explicit cancellation, sleep and shutdown revoke it.
         system_probe_recheck_pending_ = recheck_after_network_refresh && !system_probe_stopping_ && !shutting_down_ &&
@@ -1140,16 +1405,20 @@ void AppController::clear_system_connectivity(bool recheck_after_network_refresh
         system_probe_pending_.reset();
     }
     stale.cancel();
+    return true;
 }
-void AppController::refresh_system_connectivity(bool recheck_only) {
+void AppController::refresh_system_connectivity(bool recheck_only, std::optional<ProbeMode> check_mode,
+                                                std::uint64_t check_id) {
     CancelToken stale;
     const auto state = engine_->snapshot();
-    const ProbeMode mode = state.probe_mode;
+    const ProbeMode mode = check_mode.value_or(state.probe_mode);
     sync_proxy_assistant_context(state);
     {
         std::lock_guard<std::mutex> lock(system_probe_mutex_);
-        if (system_probe_stopping_ || shutting_down_ || (recheck_only && !system_probe_recheck_pending_)) return;
+        if (system_probe_stopping_ || shutting_down_ || (recheck_only && !system_probe_recheck_pending_) ||
+            (check_id && check_id != manual_check_id_)) return;
         system_probe_recheck_pending_ = false;
+        system_check_id_ = check_id;
         stale = system_probe_token_;
         system_probe_token_ = CancelToken{};
         ++system_probe_generation_;
@@ -1170,42 +1439,77 @@ void AppController::refresh_system_connectivity(bool recheck_only) {
     system_probe_cv_.notify_all();
     post_changed();
 }
-void AppController::check_with_system_connectivity() {
-    refresh_system_connectivity();
-    engine_->check();
+void AppController::login_and_remember(LoginOrigin origin) {
+    if (!observing_network() || !snapshot().can_login_and_remember) return;
+    queue_manual_connection(LoginPurpose::rememberNetwork, engine_->manual_login_context(), origin);
 }
-void AppController::connect() {
-    queue_manual_connection(false);
+
+void AppController::connect(LoginOrigin origin) {
+    queue_manual_connection(LoginPurpose::standard, engine_->manual_login_context(), origin);
 }
-void AppController::force_login() {
-    if (read_only_ || settings_.mode == MonitoringMode::observe || manual_connection_pending_) return;
+bool AppController::can_preflight_login(const EngineSnapshot& state, double now) const {
+    return !read_only_ && !settings_.review_account_area && state.can_preflight_login(now) && observing_network() &&
+        !system_connectivity_running() && !wifi_searching() && preflight_source_current(state, internet_service_);
+}
+void AppController::preflight_login(const EngineSnapshot& original, LoginOrigin origin) {
+    const auto expected = engine_->manual_login_context();
+    const auto current = snapshot();
+    const auto now = wall_now();
+    if (original.epoch != current.epoch || original.report_revision != current.report_revision ||
+        original.checked_at != current.checked_at || original.discovery_revision != current.discovery_revision ||
+        original.generation != current.generation || original.mode != current.mode || original.area != current.area ||
+        original.authentication_route != current.authentication_route ||
+        !original.can_preflight_login(now) || !can_preflight_login(current, now)) return;
+    queue_manual_connection(LoginPurpose::preflight, expected, origin);
+}
+void AppController::force_login(LoginOrigin origin, const std::function<bool(const EngineSnapshot&)>& still_allowed) {
+    if (read_only_ || settings_.review_account_area || settings_.mode == MonitoringMode::observe || manual_connection_pending_ ||
+        manual_confirmation_pending_ || manual_admission_queued_) return;
+    const auto expected = engine_->manual_login_context();
     const auto state = engine_->snapshot();
-    const auto report_revision = connectivity_revision_.load();
     const auto context_revision = manual_connection_generation_.load();
-    if (!force_login_available(state)) return;
+    if (!force_login_available(state) || (still_allowed && !still_allowed(state))) return;
     const auto title = win::widen(copy::text("internet.partial.loginWarning.title"));
     const auto body = win::widen(copy::text("internet.partial.loginWarning.body"));
     // All UI force actions pass here. Cancel, close and any error leave the
     // engine untouched; the explicit continuation still uses the original core guards.
-    if (!force_login_confirmation_(window_, title, body)) return;
-    if (manual_connection_generation_ != context_revision || engine_->snapshot().epoch != state.epoch || connectivity_revision_ != report_revision ||
-        !force_login_available(engine_->snapshot())) return;
-    queue_manual_connection(true, state.epoch, report_revision);
+    manual_login_origin_ = origin;
+    manual_confirmation_pending_ = true;
+    const bool confirmed = force_login_confirmation_(window_, title, body);
+    manual_confirmation_pending_ = false;
+    if (!confirmed || shutting_down_ || manual_connection_generation_ != context_revision ||
+        engine_->manual_login_context() != expected) return;
+    const auto current = engine_->snapshot();
+    if (!force_login_available(current) || (still_allowed && !still_allowed(current))) return;
+    queue_manual_connection(LoginPurpose::forced, expected, origin);
 }
-void AppController::login_once() { connect(); }
+void AppController::login_once(LoginOrigin origin) { connect(origin); }
+bool AppController::cancel_pending_panel_login(LoginOrigin origin) {
+    return origin != LoginOrigin::tray && manual_login_origin_ == origin && cancel_pending_manual_login();
+}
+bool AppController::cancel_pending_manual_login() {
+    if (!manual_confirmation_pending_ && !manual_connection_pending_ && !manual_admission_queued_.exchange(false)) return false;
+    invalidate_manual_connection(false);
+    post_changed();
+    return true;
+}
 void AppController::invalidate_manual_connection(bool diagnostic_boundary) {
     ++manual_connection_generation_;
-    if (diagnostic_boundary) ++diagnostic_cancel_generation_;
+    if (diagnostic_boundary) {
+        manual_check_schedule_.reset();
+        if (!cancel_check(active_check(), false)) ++diagnostic_cancel_generation_;
+    }
     manual_connection_pending_ = false;
     manual_admission_queued_ = false;
     std::lock_guard<std::mutex> lock(inbox_mutex_);
     inbox_manual_connection_.reset();
 }
 
-void AppController::queue_manual_connection(bool force, std::uint64_t confirmed_epoch, std::uint64_t confirmed_report) {
-    if (manual_connection_pending_ || shutting_down_ || engine_->snapshot().sleeping) return;
+void AppController::queue_manual_connection(LoginPurpose purpose, const ConnectionEngine::ManualLoginContext& expected, LoginOrigin origin) {
+    if (settings_.review_account_area) { notice_ = "compact.home.reviewArea"; post_changed(); return; }
+    if (manual_connection_pending_ || manual_confirmation_pending_ || manual_admission_queued_ || shutting_down_ || engine_->snapshot().sleeping) return;
     const auto generation = ++manual_connection_generation_;
-    const bool admitted = run_engine([this, generation, confirmed_epoch, confirmed_report, force] {
+    const bool admitted = run_engine([this, generation, expected, purpose] {
         if (generation != manual_connection_generation_ || shutting_down_) return;
         std::optional<win::NetworkSnapshot> latest;
         try { latest = runtime_->capture_network(); } catch (...) {}
@@ -1214,51 +1518,114 @@ void AppController::queue_manual_connection(bool force, std::uint64_t confirmed_
         {
             std::lock_guard<std::mutex> lock(inbox_mutex_);
             if (generation != manual_connection_generation_ || shutting_down_) return;
-            inbox_manual_connection_ = ManualConnectionCapture{generation, confirmed_epoch, confirmed_report, force, captured_at, std::move(latest)};
+            inbox_manual_connection_ = ManualConnectionCapture{generation, expected, purpose, captured_at, std::move(latest)};
         }
         post_changed();
     });
-    if (admitted) { manual_connection_pending_ = true; post_changed(); }
+    if (admitted) {
+        manual_login_origin_ = origin;
+        manual_connection_pending_ = true;
+        post_changed();
+    }
 }
 void AppController::cancel() {
+    const auto state = engine_->snapshot();
     invalidate_manual_connection();
     ++identification_generation_;
     invalidate_proxy_assistant_round(true);
-    const auto state = engine_->snapshot();
     const bool service_only = state.verifying_campus && !state.auto_verifying_campus;
     if (state.verifying_memory || state.verifying_campus || memory_verification_pending())
         invalidate_memory_verification(state.auto_verifying_campus ? "campus.verify.cancelled" : "memory.verification.cancelled");
     if (service_only) { engine_->cancel(); return; }
     clear_system_connectivity();
-    { std::lock_guard<std::mutex> lock(wifi_mutex_); wifi_schedule_.cancel(); }
+    cancel_wifi_search();
     engine_->cancel(); internet_service_.invalidate();
 }
 
-void AppController::set_mode(MonitoringMode mode) {
-    if (read_only_) return;
+bool AppController::set_auto_login(bool enabled) {
+    if (read_only_ || !settings_writable_ || shutting_down_) return false;
+    const auto state = snapshot();
+    if (enabled && (!state.has_saved || state.unsaved_changes || state.busy || state.sleeping)) return false;
+    if (enabled == (state.mode == MonitoringMode::recover)) return true;
+    // The switch only controls the mode. An existing hold has its own explicit recovery action.
+    const bool review = settings_.review_account_area;
+    if (enabled) settings_.review_account_area = false;
+    const bool durable = set_mode(enabled ? MonitoringMode::recover :
+        (settings_.background_checks ? MonitoringMode::observe : MonitoringMode::manual));
+    if (!durable && review) settings_.review_account_area = true;
+    if (enabled && durable && (notice_ == "compact.state.checkAuto" || notice_ == "compact.home.reviewArea" ||
+                              notice_ == "compact.home.reviewAuto")) notice_.clear();
+    return durable && (settings_.mode == MonitoringMode::recover) == enabled;
+}
+
+bool AppController::set_background_checks(bool enabled) {
+    if (read_only_ || !settings_writable_ || shutting_down_) return false;
+    if (settings_.background_checks == enabled) return true;
+    if (settings_.mode != MonitoringMode::recover) {
+        return set_mode(enabled ? MonitoringMode::observe : MonitoringMode::manual);
+    }
+    settings_.background_checks = enabled;
+    const bool saved = save_settings();
+    if (!saved && settings_writable_) settings_.background_checks = !enabled;
+    post_changed();
+    return saved;
+}
+
+bool AppController::set_mode(MonitoringMode mode) {
+    if (read_only_) return false;
+    if (settings_.review_account_area && mode != MonitoringMode::manual) {
+        notice_ = "compact.home.reviewArea"; post_changed(); return false;
+    }
     if (!settings_writable_ && mode != MonitoringMode::manual) {
-        notice_ = "error.settingsUnreadable"; post_changed(); return;
+        notice_ = "error.settingsUnreadable"; post_changed(); return false;
     }
     if (settings_.mode != mode) invalidate_manual_connection();
     if (settings_.mode != mode && engine_->snapshot().verifying_memory)
         invalidate_memory_verification("memory.verification.cancelled");
+    const auto previous_mode = settings_.mode;
+    const auto previous_background = settings_.background_checks;
     settings_.mode = mode;
+    if (mode != MonitoringMode::recover) settings_.background_checks = mode == MonitoringMode::observe;
+    // Revoke live automatic work before a potentially slow preference write.
+    if (previous_mode == MonitoringMode::recover && mode != MonitoringMode::recover) {
+        engine_->set_mode(mode);
+        update_wifi_context();
+    }
+    const bool durable = save_settings();
+    if (!durable) {
+        if (!settings_writable_) return false;
+        // Never start new background work unless the user's choice is durable.
+        if (mode == MonitoringMode::recover || previous_mode == MonitoringMode::manual) {
+            settings_.mode = previous_mode;
+            settings_.background_checks = previous_background;
+            post_changed();
+            return false;
+        }
+    }
     if (mode == MonitoringMode::manual) {
         std::lock_guard<std::mutex> lock(system_probe_mutex_);
         system_probe_recheck_pending_ = false;
     }
     engine_->set_mode(mode);
     update_wifi_context();
-    save_settings();
     schedule_auto(mode == MonitoringMode::manual ? 0 : 2);
+    return durable;
 }
 
-void AppController::set_area(CampusArea area) {
-    if (read_only_) return;
-    if (settings_.area != area) { invalidate_manual_connection(); clear_memory_verification_message(); }
+bool AppController::set_area(CampusArea area) {
+    if (read_only_ || !settings_writable_ || shutting_down_) return false;
+    if (settings_.area == area) return true;
+    invalidate_manual_connection();
+    const auto previous = settings_.area;
     settings_.area = area;
+    if (!save_settings()) {
+        settings_.area = previous;
+        post_changed();
+        return false;
+    }
+    clear_memory_verification_message();
     engine_->set_area(area);
-    save_settings();
+    return true;
 }
 
 void AppController::set_probe(ProbeMode mode) {
@@ -1319,21 +1686,73 @@ void AppController::set_website_proxy(bool follow_system_proxy) {
     save_website_preferences({website_targets(), follow_system_proxy});
 }
 
-void AppController::pause() { engine_->pause_auto_login(); update_wifi_context(); }
+void AppController::pause() {
+    manual_check_schedule_.reset();
+    { std::lock_guard<std::mutex> lock(wifi_mutex_); wifi_schedule_.cancel(); }
+    cancel_pending_manual_login();
+    engine_->pause_auto_login();
+    update_wifi_context();
+}
+
+bool AppController::can_repair_recovery() const {
+    if (read_only_ || shutting_down_) return false;
+    const auto state = engine_->snapshot();
+    return state.recovery_unreadable && state.recovery_repairable && recovery_contents_.has_value();
+}
+
+bool AppController::repair_recovery() {
+    if (!can_repair_recovery()) return false;
+    {
+        std::lock_guard<std::mutex> gate(worker_mutex_);
+        if (stopping_ || engine_busy_ || !jobs_.empty() || manual_confirmation_pending_ || snapshot().busy) return false;
+        if (!engine_->repair_recovery([this](const std::string& data) {
+            std::string replacement = data;
+            if (!recovery_contents_ || !runtime_->replace_recovery(*recovery_contents_, data)) return false;
+            recovery_contents_->swap(replacement);
+            return true;
+        })) return false;
+    }
+    if (notice_ == "compact.state.journal") notice_.clear();
+    update_wifi_context();
+    post_changed();
+    return true;
+}
 
 void AppController::resume() {
-    engine_->resume_auto_login();
+    if (shutting_down_ || snapshot().busy || !engine_->resume_auto_login()) {
+        post_changed(); return;
+    }
     update_wifi_context();
     if (settings_.mode == MonitoringMode::recover && !engine_busy_) schedule_auto(1);
 }
 
+bool AppController::release_tls_hold(const EngineSnapshot& before) {
+    if (read_only_ || shutting_down_ || !observing_network() || snapshot().busy ||
+        !engine_->release_tls_hold(before)) {
+        post_changed();
+        return false;
+    }
+    update_wifi_context();
+    post_changed();
+    return true;
+}
+
 bool AppController::trust() {
+    const auto state = snapshot();
+    if (!state.can_trust || state.busy || state.sleeping || shutting_down_) return false;
     const bool ok = engine_->trust_current_network();
     if (ok && settings_.mode == MonitoringMode::recover && !engine_busy_) schedule_auto(1);
     return ok;
 }
 
+bool AppController::revoke_current_trust(const EngineSnapshot& expected) {
+    if (shutting_down_ || read_only_ || !observing_network() || snapshot().busy ||
+        worker_active() || system_connectivity_running() || wifi_searching()) return false;
+    return engine_->revoke_current_trust(expected);
+}
+
 void AppController::revoke_trust() {
+    cancel_pending_manual_login();
     if (engine_->snapshot().verifying_memory) invalidate_memory_verification("memory.verification.cancelled");
     engine_->revoke_trust();
 }
@@ -1442,12 +1861,12 @@ bool AppController::remember_network() {
         next.excluded.insert(merging.begin(), merging.end());
         if (next.excluded.size() > 64) {
             preferences.auto_join = false;
-            save_wifi_preferences(preferences, true, true);
+            save_wifi_preferences(preferences, true, WifiWrite::merge);
             engine_->cancel();
             return reject("wifiRecovery.revokeSaveFailed");
         }
         // Persist every possible survivor's opt-out before merging any memory records.
-        if (!save_wifi_preferences(next, true, true)) {
+        if (!save_wifi_preferences(next, true, WifiWrite::merge)) {
             engine_->cancel();
             return reject("wifiRecovery.revokeSaveFailed");
         }
@@ -1457,6 +1876,7 @@ bool AppController::remember_network() {
     campus_service_only_verification_ = false;
     set_memory_verification_message("memory.verification.checking");
     memory_verification_merge_ids_ = merging;
+    deferred_auto_deadline_.reset();
     KillTimer(window_, kTimerAuto);
     auto_armed_ = false;
     next_due_.reset();
@@ -1494,8 +1914,9 @@ bool AppController::verify_campus_service() {
     const auto epoch = state.epoch;
     campus_service_only_verification_ = true;
     set_memory_verification_message("campus.verify.checking");
-    campus_verification_schedule_ = CampusVerificationSchedule{auto_armed_ || auto_timer_retry_deadline_.has_value(),
-        auto_armed_ ? next_due_ : auto_timer_retry_deadline_, settings_.mode};
+    const auto reserved = next_due_ ? next_due_ : auto_timer_retry_deadline_ ? auto_timer_retry_deadline_ : deferred_auto_deadline_;
+    campus_verification_schedule_ = CampusVerificationSchedule{reserved.has_value(), reserved, settings_.mode};
+    deferred_auto_deadline_.reset();
     KillTimer(window_, kTimerAuto);
     auto_armed_ = false; next_due_.reset();
     auto_timer_retry_deadline_.reset();
@@ -1528,6 +1949,7 @@ void AppController::forget_network() {
     if (engine_->snapshot().verifying_memory) invalidate_memory_verification("memory.verification.cancelled");
     else clear_memory_verification_message();
     const auto ids = engine_->current_remembered_ids();
+    if (!ids.empty()) suspend_wifi_search();
     engine_->forget_current_network();
     auto next = wifi_preferences();
     for (const auto& id : ids) { next.manual_names.erase(id); next.excluded.insert(id); }
@@ -1540,6 +1962,7 @@ void AppController::forget_network(const std::string& id) {
     if (read_only_) return;
     const auto before = engine_->remembered_networks();
     if (std::none_of(before.begin(), before.end(), [&](const auto& record) { return record.id == id; })) return;
+    suspend_wifi_search();
     engine_->forget_network(id);
     const auto after = engine_->remembered_networks();
     auto next = wifi_preferences();
@@ -1549,6 +1972,7 @@ void AppController::forget_network(const std::string& id) {
         next.manual_names.erase(record.id); next.excluded.insert(record.id); removed = true;
     }
     if (removed) save_wifi_preferences(next, true);
+    else update_wifi_context();
     refresh_network_labels();
     if (engine_->snapshot().memory_write_failed) notice_ = "memory.writeFailed";
 }
@@ -1557,6 +1981,7 @@ void AppController::forget_all_networks() {
     if (read_only_) return;
     if (engine_->snapshot().verifying_memory) invalidate_memory_verification("memory.verification.cancelled");
     else clear_memory_verification_message();
+    suspend_wifi_search();
     engine_->forget_all_networks();
     auto next = wifi_preferences(); next.manual_names.clear(); next.auto_join = false;
     save_wifi_preferences(next, true);
@@ -1564,19 +1989,131 @@ void AppController::forget_all_networks() {
     if (engine_->snapshot().memory_write_failed) notice_ = "memory.writeFailed";
 }
 
-void AppController::set_draft(const std::string& account, const std::string& password) { engine_->set_draft(Credentials{account, password}); }
+void AppController::set_draft(const std::string& account, const std::string& password) {
+    engine_->set_draft(Credentials{account, password});
+}
+
+bool AppController::should_offer_account() const {
+    return !read_only_ && settings_writable_ && !settings_.account_offered && !snapshot().has_saved;
+}
+
+void AppController::dismiss_account_offer() {
+    if (read_only_ || !settings_writable_ || settings_.account_offered) return;
+    settings_.account_offered = true;
+    save_settings();
+    post_changed();
+}
+
+ConnectionEngine::SaveResult AppController::save_account(CampusArea area) {
+    using Result = ConnectionEngine::SaveResult;
+    if (area == settings_.area && !settings_.review_account_area) return save_account();
+    if (read_only_ || !settings_writable_ || shutting_down_ || credential_read_failed_) return Result::failed;
+    std::lock_guard<std::mutex> gate(worker_mutex_);
+    const auto state = snapshot();
+    if (stopping_ || engine_busy_ || !jobs_.empty() || manual_confirmation_pending_ || state.busy || state.sleeping)
+        return Result::failed;
+    if (!state.draft_complete) return Result::invalid;
+    const auto prior = settings_;
+    const auto fail_area = [&] {
+        const bool readable = settings_writable_;
+        settings_ = prior;
+        if (!readable) {
+            settings_.mode = MonitoringMode::manual;
+            settings_.background_checks = false;
+        } else notice_ = "compact.home.areaFailed";
+        post_changed();
+        return Result::failed;
+    };
+    const auto clear_saved_notice = [&] {
+        if (notice_ == "account.saveFailed" || notice_ == "compact.home.areaFailed" ||
+            notice_ == "compact.home.reviewArea" || notice_ == "compact.home.reviewAuto") notice_.clear();
+    };
+    const auto publish = [&] {
+        invalidate_manual_connection();
+        if (state.area != settings_.area) {
+            clear_memory_verification_message();
+            engine_->set_area(settings_.area);
+        }
+        engine_->set_mode(settings_.mode);
+        update_wifi_context();
+        if (state.mode != settings_.mode || settings_.mode == MonitoringMode::recover) schedule_auto(2);
+        post_changed();
+    };
+    settings_.area = area;
+    settings_.account_offered = true;
+    if (engine_->draft_matches_saved()) {
+        settings_.review_account_area = false;
+        if (!save_settings()) return fail_area();
+        const auto saved = engine_->save_draft();
+        clear_saved_notice();
+        publish();
+        return saved;
+    }
+    // Across the two independent stores, the only intermediate state on disk
+    // must require explicit review and must never run automatic authentication.
+    settings_.mode = MonitoringMode::manual;
+    settings_.review_account_area = true;
+    std::string original, staged;
+    if (!save_settings(&original, &staged)) return fail_area();
+    const auto pending = settings_;
+    const auto saved = engine_->save_draft();
+    if (saved != Result::saved) {
+        settings_ = prior;
+        std::string current;
+        const bool rolled_back = original.empty() ? save_settings(nullptr, nullptr, staged) :
+            runtime_->read(L"settings.json", current) == win::Storage::ReadStatus::ok &&
+            current == staged && runtime_->write(L"settings.json", original);
+        if (rolled_back) {
+            notice_ = "account.saveFailed";
+            post_changed();
+            return saved;
+        }
+        settings_ = pending;
+        notice_ = "compact.home.reviewArea";
+    } else {
+        const bool restoring = restoring_missing_account_ && !state.has_saved;
+        restoring_missing_account_ = false;
+        settings_.mode = restoring ? (prior.background_checks ? MonitoringMode::observe : MonitoringMode::manual) : prior.mode;
+        settings_.review_account_area = false;
+        if (save_settings(nullptr, nullptr, staged)) {
+            clear_saved_notice();
+            if (restoring && notice_.empty()) notice_ = "compact.state.checkAuto";
+        } else {
+            settings_ = pending;
+            notice_ = "compact.home.reviewAuto";
+        }
+    }
+    publish();
+    return saved;
+}
 
 ConnectionEngine::SaveResult AppController::save_account() {
+    if (settings_.review_account_area) return save_account(settings_.area);
     if (read_only_) return ConnectionEngine::SaveResult::failed;
+    if (credential_read_failed_) {
+        // A failed vault read does not prove the previous entry is absent.
+        notice_ = "settings.account.readFailed";
+        post_changed();
+        return ConnectionEngine::SaveResult::failed;
+    }
+    const auto state = snapshot();
+    const bool restoring = restoring_missing_account_ && !state.has_saved;
+    if (restoring && state.draft_complete &&
+        !set_mode(settings_.background_checks ? MonitoringMode::observe : MonitoringMode::manual))
+        return ConnectionEngine::SaveResult::failed;
     const auto result = engine_->save_draft();
-    if (result == ConnectionEngine::SaveResult::saved || result == ConnectionEngine::SaveResult::unchanged)
-        credential_read_failed_ = false;
+    if (result == ConnectionEngine::SaveResult::saved) {
+        restoring_missing_account_ = false;
+        dismiss_account_offer();
+        if (restoring && notice_.empty()) notice_ = "compact.state.checkAuto";
+    }
     if (result == ConnectionEngine::SaveResult::saved && settings_.mode == MonitoringMode::recover && !engine_busy_) schedule_auto(2);
     return result;
 }
 
 bool AppController::delete_account() {
     if (read_only_) return false;
+    deferred_auto_deadline_.reset();
     invalidate_manual_connection();
     if (memory_verification_pending()) invalidate_memory_verification("memory.verification.cancelled");
     else clear_memory_verification_message();
@@ -1591,11 +2128,14 @@ bool AppController::delete_account() {
     clear_system_connectivity();
     { std::lock_guard<std::mutex> lock(wifi_mutex_); wifi_schedule_.cancel(); }
     const bool removed = engine_->delete_account();
-    if (removed) credential_read_failed_ = false;
+    if (removed) {
+        credential_read_failed_ = false;
+        restoring_missing_account_ = settings_.mode == MonitoringMode::recover;
+    }
     internet_service_.invalidate();
     update_wifi_context();
     if (!removed) notice_ = "account.deleteFailed";
-    else if (notice_ == "account.deleteFailed" || notice_ == "account.readFailed") notice_.clear();
+    else if (notice_ == "account.deleteFailed" || notice_ == "settings.account.readFailed") notice_.clear();
     post_changed();
     return removed;
 }
@@ -1849,24 +2389,27 @@ records::ExportContext AppController::export_context() const {
 
 namespace {
 std::optional<std::wstring> pick_diagnostics_file(HWND owner) {
+    // Only closing the save dialog explicitly is a cancellation. An empty
+    // result instead means the picker failed to provide a filesystem path.
     ComPtr<IFileSaveDialog> dialog;
-    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(dialog.GetAddressOf())))) return std::nullopt;
+    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(dialog.GetAddressOf()))) ||
+        !dialog) return std::wstring{};
     const COMDLG_FILTERSPEC types[] = {{L"JSON", L"*.json"}};
-    dialog->SetFileTypes(1, types);
-    dialog->SetDefaultExtension(L"json");
+    if (FAILED(dialog->SetFileTypes(1, types)) || FAILED(dialog->SetDefaultExtension(L"json"))) return std::wstring{};
     const std::time_t t = static_cast<std::time_t>(AppController::wall_now());
     std::tm local{};
-    localtime_s(&local, &t);
     wchar_t name[64];
-    wcsftime(name, 64, L"SZUConnect-diagnostics-%Y%m%d-%H%M%S.json", &local);
-    dialog->SetFileName(name);
-    if (FAILED(dialog->Show(owner))) return std::nullopt;
+    if (localtime_s(&local, &t) || !wcsftime(name, 64, L"SZUConnect-diagnostics-%Y%m%d-%H%M%S.json", &local) ||
+        FAILED(dialog->SetFileName(name))) return std::wstring{};
+    const HRESULT result = dialog->Show(owner);
+    if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return std::nullopt;
+    if (result != S_OK) return std::wstring{};
     ComPtr<IShellItem> item;
+    if (FAILED(dialog->GetResult(item.GetAddressOf())) || !item) return std::wstring{};
     PWSTR path = nullptr;
-    if (FAILED(dialog->GetResult(item.GetAddressOf())) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) return std::nullopt;
-    std::wstring selected(path);
-    CoTaskMemFree(path);
-    return selected;
+    const auto status = item->GetDisplayName(SIGDN_FILESYSPATH, &path);
+    const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> release(path, &CoTaskMemFree);
+    return SUCCEEDED(status) && path ? std::wstring(path) : std::wstring{};
 }
 std::string save_diagnostics_file(const std::wstring& path, const std::string& data, const CancelToken& token) {
     if (token.cancelled()) return "records.exportCancelled";
@@ -1889,28 +2432,44 @@ std::string save_diagnostics_file(const std::wstring& path, const std::string& d
         offset += written;
     }
     if (ok && !token.cancelled()) ok = FlushFileBuffers(file) != FALSE;
-    CloseHandle(file);
+    if (!CloseHandle(file)) ok = false;
     const bool cancelled = token.cancelled();
     if (ok && !cancelled && MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return "records.exportDone";  // cancellation after the commit must not claim the file was discarded
     DeleteFileW(temporary.c_str());
-    return cancelled ? "records.exportCancelled" : "records.exportFailed";
+    return ok && cancelled ? "records.exportCancelled" : "records.exportFailed";
 }
 }
 
 bool AppController::export_diagnostics(HWND owner) {
-    if (offline_smoke() || shutting_down_ || diagnostics_export_running_) return false;
-    const auto path = diagnostics_save_picker_ ? diagnostics_save_picker_(owner) : pick_diagnostics_file(owner);
-    if (!path || path->empty() || shutting_down_) return false;
-    auto context = export_context();
-    auto health = health_;
-    auto events = events_;
-    if (diagnostics_export_worker_.joinable()) diagnostics_export_worker_.join();
-    diagnostics_export_token_ = CancelToken{};
-    const auto token = diagnostics_export_token_;
-    diagnostics_export_running_ = true;
-    diagnostics_export_feedback_ = "records.exporting";
+    if (offline_smoke() || shutting_down_ || diagnostics_export_running_ || diagnostics_export_picking_) return false;
+    // The file picker pumps messages from the other windows on this thread.
+    ++diagnostics_export_revision_;
+    diagnostics_export_picking_ = true;
+    diagnostics_export_feedback_.clear();
+    std::optional<std::wstring> path;
     try {
+        path = diagnostics_save_picker_ ? diagnostics_save_picker_(owner) : pick_diagnostics_file(owner);
+    } catch (...) {
+        path = std::wstring{};
+    }
+    diagnostics_export_picking_ = false;
+    ++diagnostics_export_revision_;
+    if (shutting_down_) return false;
+    if (!path || path->empty()) {
+        diagnostics_export_feedback_ = path ? "records.exportFailed" : "records.exportCancelled";
+        post_changed();
+        return false;
+    }
+    try {
+        auto context = export_context();
+        auto health = health_;
+        auto events = events_;
+        if (diagnostics_export_worker_.joinable()) diagnostics_export_worker_.join();
+        diagnostics_export_token_ = CancelToken{};
+        const auto token = diagnostics_export_token_;
+        diagnostics_export_running_ = true;
+        diagnostics_export_feedback_ = "records.exporting";
         diagnostics_export_worker_ = std::thread([this, path = *path, context = std::move(context),
             health = std::move(health), events = std::move(events), token]() mutable {
             std::string result = "records.exportFailed";
@@ -1919,7 +2478,7 @@ bool AppController::export_diagnostics(HWND owner) {
                     runtime_->crash_diagnostics(token) : crash::Report{});
                 if (token.cancelled()) result = "records.exportCancelled";
                 else result = save_diagnostics_file(path, json::serialize(records::diagnostics_export(context, health, events), true), token);
-            } catch (...) { result = token.cancelled() ? "records.exportCancelled" : "records.exportFailed"; }
+            } catch (...) { result = "records.exportFailed"; }
             { std::lock_guard<std::mutex> lock(diagnostics_export_mutex_); diagnostics_export_inbox_ = std::move(result); }
             post_changed();
         });
@@ -1932,7 +2491,8 @@ bool AppController::export_diagnostics(HWND owner) {
 }
 
 void AppController::cancel_diagnostics_export() {
-    if (!diagnostics_export_running_) return;
+    if (!diagnostics_export_running_ || diagnostics_export_token_.cancelled()) return;
+    ++diagnostics_export_revision_;
     diagnostics_export_token_.cancel();
     diagnostics_export_feedback_ = "records.exportCancelling";
     post_changed();
@@ -1942,6 +2502,7 @@ void AppController::drain_diagnostics_export() {
     std::optional<std::string> result;
     { std::lock_guard<std::mutex> lock(diagnostics_export_mutex_); result.swap(diagnostics_export_inbox_); }
     if (!result) return;
+    ++diagnostics_export_revision_;
     diagnostics_export_running_ = false;
     diagnostics_export_feedback_ = std::move(*result);
 }
@@ -1962,18 +2523,17 @@ std::string AppController::diagnostic_export_text() const {
 bool AppController::copy_rules(HWND owner) { return !offline_smoke() && win::copy_to_clipboard(owner, compat::rules_text()); }
 
 void AppController::open_proxy_assistant() {
-    cancel_compat();
     close_proxy_assistant();
     proxy_config_has_backup_ = !read_only_ && runtime_->proxy_config_has_backup();
 }
 void AppController::close_proxy_assistant() {
+    ++proxy_config_revision_;
     cancel_compat();
     runtime_->clear_proxy_config_preview(); proxy_config_preview_ = {}; proxy_config_feedback_.clear();
 }
 void AppController::set_proxy_config_format(proxyassist::Format format) {
     if (format != proxyassist::Format::clashVergeScript && format != proxyassist::Format::mihomoYaml && format != proxyassist::Format::singBoxJson) return;
     if (format == proxy_config_format_) return;
-    cancel_compat();
     close_proxy_assistant(); proxy_config_format_ = format;
 }
 namespace {
@@ -1983,9 +2543,23 @@ std::string proxy_error_key(const std::string& error) {
 }
 }
 void AppController::prepare_proxy_config(HWND owner) {
-    if (read_only_ || snapshot().busy) return;
+    if (read_only_ || proxy_config_picking_ || snapshot().busy) return;
+    const auto revision = ++proxy_config_revision_;
     runtime_->clear_proxy_config_preview(); proxy_config_preview_ = {}; proxy_config_feedback_.clear();
-    proxy_config_preview_ = runtime_->prepare_proxy_config(owner, proxy_config_format_);
+    proxy_config_picking_ = true;
+    proxyassist::Preview preview;
+    try {
+        preview = runtime_->prepare_proxy_config(owner, proxy_config_format_);
+    } catch (...) {
+        preview.error = "unavailable";
+    }
+    proxy_config_picking_ = false;
+    ++proxy_config_revision_;
+    if (revision + 1 != proxy_config_revision_ || preview.format != proxy_config_format_) {
+        runtime_->clear_proxy_config_preview();
+        return;
+    }
+    proxy_config_preview_ = std::move(preview);
     if (!proxy_config_preview_.error.empty()) {
         proxy_config_feedback_ = proxy_error_key(proxy_config_preview_.error);
         proxy_config_preview_ = {};
@@ -1994,7 +2568,9 @@ void AppController::prepare_proxy_config(HWND owner) {
     else if (proxy_config_preview_.ready && !proxy_config_preview_.changed) proxy_config_feedback_ = "proxyAssistant.unchanged";
 }
 void AppController::apply_proxy_config() {
-    if (read_only_ || snapshot().busy || !proxy_config_preview_.error.empty() || !proxy_config_preview_.ready || !proxy_config_preview_.changed) return;
+    if (read_only_ || proxy_config_picking_ || snapshot().busy || !proxy_config_preview_.error.empty() ||
+        proxy_config_preview_.format != proxy_config_format_ || !proxy_config_preview_.ready || !proxy_config_preview_.changed) return;
+    ++proxy_config_revision_;
     cancel_compat();
     const auto result = runtime_->apply_proxy_config();
     proxy_config_feedback_ = result.success ? (result.changed ? "proxyAssistant.saved" : "proxyAssistant.unchanged") : proxy_error_key(result.error);
@@ -2002,7 +2578,8 @@ void AppController::apply_proxy_config() {
     proxy_config_has_backup_ = runtime_->proxy_config_has_backup();
 }
 void AppController::restore_proxy_config() {
-    if (read_only_ || snapshot().busy) return;
+    if (read_only_ || proxy_config_picking_ || snapshot().busy) return;
+    ++proxy_config_revision_;
     cancel_compat();
     const auto result = runtime_->restore_proxy_config();
     proxy_config_feedback_ = result.success ? "proxyAssistant.restored" : proxy_error_key(result.error);
@@ -2013,7 +2590,8 @@ bool AppController::copy_proxy_script(HWND owner) {
     return !offline_smoke() && win::copy_to_clipboard(owner, proxyassist::clash_verge_script());
 }
 void AppController::discard_proxy_config_backup() {
-    if (read_only_ || snapshot().busy || !proxy_config_has_backup_) return;
+    if (read_only_ || proxy_config_picking_ || snapshot().busy || !proxy_config_has_backup_) return;
+    ++proxy_config_revision_;
     cancel_compat();
     const auto result = runtime_->discard_proxy_config_backup();
     proxy_config_feedback_ = result.success ? "proxyAssistant.backupDiscarded" : proxy_error_key(result.error);
@@ -2026,7 +2604,7 @@ void AppController::load() {
     std::string text;
     const auto settings_status = runtime_->read(L"settings.json", text);
     if (settings_status != win::Storage::ReadStatus::missing) {
-        const auto decoded = settings_status == win::Storage::ReadStatus::ok ? decode_settings(text) : std::nullopt;
+        const auto decoded = settings_status == win::Storage::ReadStatus::ok ? decode_settings(json::parse(text)) : std::nullopt;
         if (decoded) settings_ = *decoded;
         else {
             // Leave unknown, damaged and temporarily unreadable originals in place.
@@ -2075,31 +2653,49 @@ void AppController::load() {
     if (!runtime_->storage_available()) notice_ = "error.storage";
 }
 
-void AppController::save_settings() {
-    if (read_only_) return;
-    if (!settings_writable_) { notice_ = "error.settingsUnreadable"; return; }
+bool AppController::save_settings(std::string* previous, std::string* written, std::string_view expected) {
+    if (read_only_) return false;
+    if (!settings_writable_) { notice_ = "error.settingsUnreadable"; return false; }
     std::string existing;
     const auto status = runtime_->read(L"settings.json", existing);
-    if (status == win::Storage::ReadStatus::failed || (status == win::Storage::ReadStatus::ok && !decode_settings(existing))) {
+    if (!expected.empty() && (status != win::Storage::ReadStatus::ok || existing != expected)) return false;
+    auto parsed = status == win::Storage::ReadStatus::ok ? json::parse(existing) : std::nullopt;
+    if (status == win::Storage::ReadStatus::failed || (status == win::Storage::ReadStatus::ok && !decode_settings(parsed))) {
         settings_writable_ = false;
         settings_.mode = MonitoringMode::manual;
+        settings_.background_checks = false;
         engine_->set_mode(MonitoringMode::manual);
         update_wifi_context();
         schedule_auto(0);
         notice_ = "error.settingsUnreadable";
         post_changed();
-        return;
+        return false;
     }
-    json::Value root = json::Value::object();
+    if (previous) *previous = std::move(existing);
+    auto root = parsed ? std::move(*parsed) : json::Value::object();
+    if (settings_.review_account_area) root.set("reviewAccountArea", json::Value::boolean(true));
+    else if (root.find("reviewAccountArea")) {
+        auto clean = json::Value::object();
+        for (const auto& key : root.keys()) if (key != "reviewAccountArea") clean.set(key, *root.find(key));
+        root = std::move(clean);
+    }
     root.set("formatVersion", json::Value::number(1));
     root.set("monitoringMode", json::Value::string(std::string(to_string(settings_.mode))));
+    root.set("checkWhenOff", json::Value::boolean(settings_.background_checks));
+    root.set("offeredAccount", json::Value::boolean(settings_.account_offered));
     root.set("area", json::Value::string(std::string(to_string(settings_.area))));
     root.set("probeMode", json::Value::string(std::string(to_string(settings_.probe))));
     root.set("appearanceMode", json::Value::string(std::string(appearance_name(settings_.appearance))));
-    json::Value tutorial = json::Value::object();
+    auto tutorial = root.find("tutorial") ? *root.find("tutorial") : json::Value::object();
     tutorial.set("status", json::Value::string(settings_.tutorial));
     root.set("tutorial", std::move(tutorial));
-    if (!runtime_->write(L"settings.json", json::serialize(root, true))) notice_ = "error.writeFailed";
+    auto data = json::serialize(root, true);
+    if (runtime_->write(L"settings.json", data)) {
+        if (written) *written = std::move(data);
+        return true;
+    }
+    notice_ = "error.writeFailed";
+    return false;
 }
 
 void AppController::schedule_log_persistence() {

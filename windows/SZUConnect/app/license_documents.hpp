@@ -31,10 +31,10 @@ inline const std::array<LicenseDocument, 4>& license_documents() {
         const auto yaml_start = yaml == std::string::npos ? std::string::npos : notices.find("Copyright (c) 2008-2015 Jesse Beder.", yaml);
         auto yaml_license = yaml_start == std::string::npos ? std::string{} : notices.substr(yaml_start);
         return std::array<LicenseDocument, 4>{{
-            {"project", L"SZUConnect · MIT", embedded_license_document(instance, kInstallLicenseResource)},
-            {"autoszuweb", L"AutoSZUWeb · MIT", std::move(upstream)},
-            {"curl", L"libcurl · curl", embedded_license_document(instance, kInstallCurlResource)},
-            {"yamlcpp", L"yaml-cpp · MIT", std::move(yaml_license)}
+            {"project", L"SZUConnect (MIT)", embedded_license_document(instance, kInstallLicenseResource)},
+            {"autoszuweb", L"AutoSZUWeb (MIT)", std::move(upstream)},
+            {"curl", L"libcurl (curl)", embedded_license_document(instance, kInstallCurlResource)},
+            {"yamlcpp", L"yaml-cpp (MIT)", std::move(yaml_license)}
         }};
     }();
     return documents;

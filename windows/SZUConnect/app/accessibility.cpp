@@ -1,8 +1,10 @@
 #include "accessibility.hpp"
 
+#include <algorithm>
 #include <charconv>
-#include <cstdlib>
+#include <cstdint>
 #include <map>
+#include <new>
 #include <vector>
 
 #include "szu/win/text.hpp"
@@ -11,11 +13,58 @@
 #pragma comment(lib, "oleaut32.lib")
 
 namespace szu::app {
-struct AccessHostLifetime { AccessHost* host; };
+struct AccessHostLifetime {
+    AccessHost* host;
+    std::uint64_t generation = 0;
+    int layer = 0;
+    std::map<std::string, std::uint64_t> runtime_ids{};
+    std::uint64_t next_runtime_id = 1;
+};
 namespace {
 #ifdef SZU_VIEW_TESTING
 std::size_t accessible_list_builds = 0;
 #endif
+
+bool exposed(const Widget& w, int top) {
+    return w.layer == top && w.role != Role::none && w.role != Role::field &&
+        (!w.name.empty() || !w.text.empty());
+}
+
+D2D1_RECT_F clipped_rect(const AccessHost& host, const Widget& w) {
+    if (!host.host_interactive()) return {};
+    const auto& scene = host.host_scene();
+    auto r = scene.visible_rect(w);
+    if (scene.menu) {
+        // A flyout anchored below the pointer can be shorter than its layout.
+        // Report only the portion of the translated row that is already on screen.
+        RECT client{};
+        if (w.look.alpha <= .004f || !GetClientRect(host.host_window(), &client)) return {};
+        const auto scale = host.host_scale();
+        r.left = std::max(0.f, r.left + w.look.dx);
+        r.right = std::min(client.right / scale, r.right + w.look.dx);
+        r.top = std::max(0.f, r.top + w.look.dy);
+        r.bottom = std::min(client.bottom / scale, r.bottom + w.look.dy);
+    } else if (!scene.dialog) {
+        if (w.look.alpha <= .004f || (w.action && !w.look.readable(w.rect.bottom))) return {};
+        r.left += w.look.dx;
+        r.right += w.look.dx;
+        r.bottom = std::min(r.bottom + w.look.dy, r.top - w.rect.top + w.look.clip_bottom);
+        r.top += w.look.dy;
+    }
+    if (w.scrolls) {
+        const auto view = scene.viewport(w);
+        r.left = std::max(r.left, view.left);
+        r.top = std::max(r.top, view.top);
+        r.right = std::min(r.right, view.right);
+        r.bottom = std::min(r.bottom, view.bottom);
+    }
+    if (r.left >= r.right || r.top >= r.bottom) return {};
+    if (w.layer > 0 && w.layer == scene.top_layer()) {
+        if (scene.sheet_opacity() < .8f) return {};
+        return scene.sheet_bounds(r);
+    }
+    return r;
+}
 
 std::vector<const Widget*> accessible(const Scene& scene) {
 #ifdef SZU_VIEW_TESTING
@@ -23,20 +72,18 @@ std::vector<const Widget*> accessible(const Scene& scene) {
 #endif
     std::vector<const Widget*> out;
     const int top = scene.top_layer();
-    for (const Widget& w : scene.widgets) {
-        if (w.layer != top || w.role == Role::none || w.role == Role::field) continue;
-        if (w.name.empty() && w.text.empty()) continue;
-        out.push_back(&w);
-    }
+    for (const Widget& w : scene.widgets)
+        if (exposed(w, top)) out.push_back(&w);
     return out;
 }
 
-// Widgets without an id still need a stable key inside one scene: role + index among accessible widgets.
+// Anonymous labels use their index among accessible widgets in this scene.
 std::string key_of(const Scene& scene, const Widget* target) {
     if (!target->id.empty()) return target->id;
     int index = 0;
-    for (const Widget* w : accessible(scene)) {
-        if (w == target) return "auto." + std::to_string(index);
+    for (const Widget& w : scene.widgets) {
+        if (!exposed(w, scene.top_layer())) continue;
+        if (&w == target) return "auto." + std::to_string(index);
         ++index;
     }
     return {};
@@ -44,26 +91,22 @@ std::string key_of(const Scene& scene, const Widget* target) {
 
 const Widget* resolve(const Scene& scene, const std::string& key) {
     if (key.rfind("auto.", 0) == 0) {
-        const int wanted = std::atoi(key.c_str() + 5);
-        int index = 0;
-        for (const Widget* w : accessible(scene)) {
-            if (index == wanted) return w->id.empty() ? w : nullptr;
+        const char* first = key.data() + 5;
+        const char* last = key.data() + key.size();
+        std::size_t wanted = 0;
+        const auto parsed = std::from_chars(first, last, wanted);
+        if (parsed.ec != std::errc{} || parsed.ptr != last || (last - first > 1 && *first == '0')) return nullptr;
+        std::size_t index = 0;
+        for (const Widget& w : scene.widgets) {
+            if (!exposed(w, scene.top_layer())) continue;
+            if (index == wanted) return w.id.empty() ? &w : nullptr;
             ++index;
         }
         return nullptr;
     }
-    for (const Widget* w : accessible(scene))
-        if (w->id == key) return w;
+    for (auto w = scene.widgets.rbegin(); w != scene.widgets.rend(); ++w)
+        if (w->id == key && exposed(*w, scene.top_layer())) return &*w;
     return nullptr;
-}
-
-int runtime_for(const std::string& key) {
-    static std::map<std::string, int> ids;
-    auto found = ids.find(key);
-    if (found != ids.end()) return found->second;
-    const int id = static_cast<int>(ids.size()) + 1;
-    ids.emplace(key, id);
-    return id;
 }
 
 void set_bstr(VARIANT* v, const std::wstring& text) {
@@ -81,6 +124,11 @@ void set_int(VARIANT* v, int value) {
 
 class RootProvider;
 
+// 下拉框的当前项属于单选列表。普通命令只在确有勾选标志时报告勾选，
+// 不能把同一菜单里的“退出”等命令误报成未选中的开关。
+bool menu_choice(const Widget& w) { return w.role == Role::menu_item && w.group == "combo"; }
+bool menu_check(const Widget& w) { return w.role == Role::menu_item && w.checked && w.group != "combo"; }
+
 class NodeProvider final : public IRawElementProviderSimple,
                            public IRawElementProviderFragment,
                            public IInvokeProvider,
@@ -88,6 +136,8 @@ class NodeProvider final : public IRawElementProviderSimple,
                            public ISelectionItemProvider {
 public:
     NodeProvider(std::shared_ptr<AccessHostLifetime> state, IRawElementProviderFragmentRoot* root, std::string key) : state_(std::move(state)), root_(root), key_(std::move(key)) {
+        generation_ = state_->generation;
+        layer_ = state_->host ? state_->host->host_scene().top_layer() : -1;
         root_->AddRef();
     }
     ~NodeProvider() { root_->Release(); }
@@ -121,11 +171,11 @@ public:
         *out = nullptr;
         const Widget* w = widget();
         if (!w) return static_cast<HRESULT>(UIA_E_ELEMENTNOTAVAILABLE);
-        if (pattern == UIA_InvokePatternId && (w->role == Role::button || w->role == Role::link) && w->action)
+        if (pattern == UIA_InvokePatternId && (w->role == Role::button || w->role == Role::link || w->role == Role::menu_item) && w->action)
             *out = static_cast<IInvokeProvider*>(this);
-        else if (pattern == UIA_TogglePatternId && w->role == Role::toggle)
+        else if (pattern == UIA_TogglePatternId && (w->role == Role::toggle || menu_check(*w)))
             *out = static_cast<IToggleProvider*>(this);
-        else if (pattern == UIA_SelectionItemPatternId && (w->role == Role::radio || w->role == Role::tab))
+        else if (pattern == UIA_SelectionItemPatternId && (w->role == Role::radio || w->role == Role::tab || menu_choice(*w)))
             *out = static_cast<ISelectionItemProvider*>(this);
         if (*out) AddRef();
         return S_OK;
@@ -140,6 +190,12 @@ public:
             case UIA_HelpTextPropertyId:
                 if (!w->detail.empty()) set_bstr(v, w->detail);
                 break;
+            case UIA_SelectionItemIsSelectedPropertyId:
+                if (menu_choice(*w)) set_bool(v, w->checked);
+                break;
+            case UIA_ToggleToggleStatePropertyId:
+                if (menu_check(*w)) set_int(v, ToggleState_On);
+                break;
             case UIA_ControlTypePropertyId: {
                 int type = UIA_TextControlTypeId;
                 switch (w->role) {
@@ -148,14 +204,23 @@ public:
                     case Role::toggle: type = UIA_CheckBoxControlTypeId; break;
                     case Role::radio: type = UIA_RadioButtonControlTypeId; break;
                     case Role::tab: type = UIA_TabItemControlTypeId; break;
+                    case Role::menu_item: type = UIA_MenuItemControlTypeId; break;
                     default: break;
                 }
                 set_int(v, type);
                 break;
             }
             case UIA_IsKeyboardFocusablePropertyId: set_bool(v, w->focusable && w->enabled && state_->host->host_interactive()); break;
-            case UIA_HasKeyboardFocusPropertyId: set_bool(v, state_->host->host_interactive() && !w->id.empty() && state_->host->host_focus() == w->id); break;
+            case UIA_HasKeyboardFocusPropertyId:
+                set_bool(v, w->enabled && w->focusable && state_->host->host_interactive() &&
+                    !w->id.empty() && state_->host->host_focus() == w->id);
+                break;
             case UIA_IsEnabledPropertyId: set_bool(v, w->enabled && state_->host->host_interactive()); break;
+            case UIA_IsOffscreenPropertyId: {
+                const auto rect = clipped_rect(*state_->host, *w);
+                set_bool(v, rect.left >= rect.right || rect.top >= rect.bottom);
+                break;
+            }
             case UIA_IsControlElementPropertyId:
             case UIA_IsContentElementPropertyId: set_bool(v, true); break;
             case UIA_LiveSettingPropertyId:
@@ -174,10 +239,24 @@ public:
     // IRawElementProviderFragment
     IFACEMETHODIMP Navigate(NavigateDirection direction, IRawElementProviderFragment** out) override;
     IFACEMETHODIMP GetRuntimeId(SAFEARRAY** out) override {
-        int ids[2] = {UiaAppendRuntimeId, runtime_for(key_)};
-        SAFEARRAY* array = SafeArrayCreateVector(VT_I4, 0, 2);
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!widget()) return static_cast<HRESULT>(UIA_E_ELEMENTNOTAVAILABLE);
+        std::uint64_t id = 0;
+        try {
+            auto [item, added] = state_->runtime_ids.try_emplace(key_, state_->next_runtime_id);
+            if (added) ++state_->next_runtime_id;
+            id = item->second;
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
+        LONG ids[] = {UiaAppendRuntimeId, static_cast<LONG>(id >> 32), static_cast<LONG>(id)};
+        SAFEARRAY* array = SafeArrayCreateVector(VT_I4, 0, 3);
         if (!array) return E_OUTOFMEMORY;
-        for (LONG i = 0; i < 2; ++i) SafeArrayPutElement(array, &i, &ids[i]);
+        for (LONG i = 0; i < 3; ++i) {
+            const HRESULT result = SafeArrayPutElement(array, &i, &ids[i]);
+            if (FAILED(result)) { SafeArrayDestroy(array); return result; }
+        }
         *out = array;
         return S_OK;
     }
@@ -185,12 +264,13 @@ public:
         *out = UiaRect{};
         const Widget* w = widget();
         if (!w) return static_cast<HRESULT>(UIA_E_ELEMENTNOTAVAILABLE);
-        const D2D1_RECT_F r = state_->host->host_scene().visible_rect(*w);
+        const auto r = clipped_rect(*state_->host, *w);
+        if (r.left >= r.right || r.top >= r.bottom) return S_OK;
         const float s = state_->host->host_scale();
-        POINT origin{static_cast<LONG>(r.left * s), static_cast<LONG>(r.top * s)};
+        POINT origin{};
         ClientToScreen(state_->host->host_window(), &origin);
-        out->left = origin.x;
-        out->top = origin.y;
+        out->left = origin.x + static_cast<double>(r.left) * s;
+        out->top = origin.y + static_cast<double>(r.top) * s;
         out->width = (r.right - r.left) * s;
         out->height = (r.bottom - r.top) * s;
         return S_OK;
@@ -202,8 +282,9 @@ public:
     IFACEMETHODIMP SetFocus() override {
         const Widget* w = widget();
         if (!w) return static_cast<HRESULT>(UIA_E_ELEMENTNOTAVAILABLE);
-        if (!state_->host->host_interactive()) return static_cast<HRESULT>(UIA_E_ELEMENTNOTENABLED);
-        if (w->focusable && !w->id.empty()) state_->host->host_set_focus(w->id);
+        if (!state_->host->host_interactive() || !w->enabled) return static_cast<HRESULT>(UIA_E_ELEMENTNOTENABLED);
+        if (!w->focusable || w->id.empty()) return static_cast<HRESULT>(UIA_E_INVALIDOPERATION);
+        state_->host->host_set_focus(key_);
         return S_OK;
     }
     IFACEMETHODIMP get_FragmentRoot(IRawElementProviderFragmentRoot** out) override {
@@ -236,19 +317,27 @@ public:
     }
 
 private:
-    const Widget* widget() const { return state_->host ? resolve(state_->host->host_scene(), key_) : nullptr; }
+    bool current() const {
+        return state_->host && state_->generation == generation_ && state_->host->host_scene().top_layer() == layer_;
+    }
+    const Widget* widget() const { return current() ? resolve(state_->host->host_scene(), key_) : nullptr; }
     HRESULT activate() {
         const Widget* w = widget();
         if (!w) return static_cast<HRESULT>(UIA_E_ELEMENTNOTAVAILABLE);
         if (!state_->host->host_interactive() || !w->enabled || !w->action || w->id.empty())
             return static_cast<HRESULT>(UIA_E_ELEMENTNOTENABLED);
-        state_->host->host_activate(w->id);
+        const auto& scene = state_->host->host_scene();
+        if (!scene.menu && !scene.dialog && !w->look.readable(w->rect.bottom))
+            return static_cast<HRESULT>(UIA_E_ELEMENTNOTENABLED);
+        state_->host->host_activate(key_);
         return S_OK;
     }
     LONG refs_ = 1;
     std::shared_ptr<AccessHostLifetime> state_;
     IRawElementProviderFragmentRoot* root_;
     std::string key_;
+    std::uint64_t generation_;
+    int layer_;
 };
 
 class RootProvider final : public IRawElementProviderSimple, public IRawElementProviderFragment, public IRawElementProviderFragmentRoot {
@@ -299,6 +388,9 @@ public:
         *out = nullptr;
         if (direction != NavigateDirection_FirstChild && direction != NavigateDirection_LastChild) return S_OK;
         if (!state_->host) return static_cast<HRESULT>(UIA_E_ELEMENTNOTAVAILABLE);
+        // A retained HWND root survives hiding. Do not issue child providers
+        // from its last scene while the host is unavailable.
+        if (!state_->host->host_interactive()) return S_OK;
         const auto items = accessible(state_->host->host_scene());
         if (items.empty()) return S_OK;
         const Widget* target = direction == NavigateDirection_FirstChild ? items.front() : items.back();
@@ -332,16 +424,26 @@ public:
     IFACEMETHODIMP ElementProviderFromPoint(double x, double y, IRawElementProviderFragment** out) override {
         *out = nullptr;
         if (!state_->host) return static_cast<HRESULT>(UIA_E_ELEMENTNOTAVAILABLE);
-        POINT pt{static_cast<LONG>(x), static_cast<LONG>(y)};
-        ScreenToClient(state_->host->host_window(), &pt);
+        if (!state_->host->host_interactive()) return S_OK;
+        POINT origin{};
+        ClientToScreen(state_->host->host_window(), &origin);
         const float s = state_->host->host_scale();
-        const float dx = static_cast<float>(pt.x) / s, dy = static_cast<float>(pt.y) / s;
+        const float dx = static_cast<float>((x - origin.x) / s), dy = static_cast<float>((y - origin.y) / s);
         const Scene& scene = state_->host->host_scene();
-        const auto items = accessible(scene);
-        for (auto it = items.rbegin(); it != items.rend(); ++it) {
-            const D2D1_RECT_F r = scene.visible_rect(**it);
+        if (scene.menu) {
+            RECT client{};
+            if (!GetClientRect(state_->host->host_window(), &client) || dx < 0 || dy < 0 ||
+                dx >= client.right / s || dy >= client.bottom / s) return S_OK;
+        }
+        if (const auto* hit = scene.hit(dx, dy); hit && exposed(*hit, scene.top_layer())) {
+            *out = new NodeProvider(state_, this, key_of(scene, hit));
+            return S_OK;
+        }
+        for (auto it = scene.widgets.rbegin(); it != scene.widgets.rend(); ++it) {
+            if (!exposed(*it, scene.top_layer())) continue;
+            const auto r = clipped_rect(*state_->host, *it);
             if (dx >= r.left && dx < r.right && dy >= r.top && dy < r.bottom) {
-                *out = new NodeProvider(state_, this, key_of(scene, *it));
+                *out = new NodeProvider(state_, this, key_of(scene, &*it));
                 return S_OK;
             }
         }
@@ -352,8 +454,10 @@ public:
     IFACEMETHODIMP GetFocus(IRawElementProviderFragment** out) override {
         *out = nullptr;
         if (!state_->host) return static_cast<HRESULT>(UIA_E_ELEMENTNOTAVAILABLE);
+        if (!state_->host->host_interactive()) return S_OK;
         const std::string id = state_->host->host_focus();
-        if (!id.empty() && resolve(state_->host->host_scene(), id)) *out = new NodeProvider(state_, this, id);
+        const auto* focused = id.empty() ? nullptr : resolve(state_->host->host_scene(), id);
+        if (focused && focused->enabled && focused->focusable) *out = new NodeProvider(state_, this, id);
         return S_OK;
     }
 
@@ -364,32 +468,24 @@ private:
 
 IFACEMETHODIMP NodeProvider::Navigate(NavigateDirection direction, IRawElementProviderFragment** out) {
     *out = nullptr;
+    if (!current()) return static_cast<HRESULT>(UIA_E_ELEMENTNOTAVAILABLE);
+    if (!state_->host->host_interactive()) return S_OK;
     if (direction == NavigateDirection_Parent) {
         return root_->QueryInterface(__uuidof(IRawElementProviderFragment), reinterpret_cast<void**>(out));
     }
     if (direction != NavigateDirection_NextSibling && direction != NavigateDirection_PreviousSibling) return S_OK;
-    if (!state_->host) return static_cast<HRESULT>(UIA_E_ELEMENTNOTAVAILABLE);
     const Scene& scene = state_->host->host_scene();
-    const auto items = accessible(scene);
-    std::size_t anonymous_index = items.size();
-    if (key_.rfind("auto.", 0) == 0) {
-        const char* first = key_.data() + 5;
-        const char* last = key_.data() + key_.size();
-        const auto parsed = std::from_chars(first, last, anonymous_index);
-        if (parsed.ec != std::errc{} || parsed.ptr != last ||
-            (last - first > 1 && *first == '0')) anonymous_index = items.size();
+    const auto* item = resolve(scene, key_);
+    if (!item) return static_cast<HRESULT>(UIA_E_ELEMENTNOTAVAILABLE);
+    const bool next = direction == NavigateDirection_NextSibling;
+    const auto* end = next ? &scene.widgets.back() : &scene.widgets.front();
+    while (item != end) {
+        item += next ? 1 : -1;
+        if (!exposed(*item, layer_)) continue;
+        *out = new NodeProvider(state_, root_, key_of(scene, item));
+        break;
     }
-    for (std::size_t i = 0; i < items.size(); ++i) {
-        if (items[i]->id.empty() ? i != anonymous_index : items[i]->id != key_) continue;
-        const bool next = direction == NavigateDirection_NextSibling;
-        if ((next && i + 1 < items.size()) || (!next && i > 0)) {
-            const auto adjacent = next ? i + 1 : i - 1;
-            const auto adjacent_key = items[adjacent]->id.empty() ? "auto." + std::to_string(adjacent) : items[adjacent]->id;
-            *out = new NodeProvider(state_, root_, adjacent_key);
-        }
-        return S_OK;
-    }
-    return static_cast<HRESULT>(UIA_E_ELEMENTNOTAVAILABLE);
+    return S_OK;
 }
 
 }  // namespace
@@ -399,6 +495,7 @@ Accessibility::Accessibility(AccessHost& host) : state_(std::make_shared<AccessH
 Accessibility::~Accessibility() { disconnect(); }
 #ifdef SZU_VIEW_TESTING
 IRawElementProviderFragment* Accessibility::root_for_testing() { return new RootProvider(state_); }
+std::size_t Accessibility::runtime_ids_for_testing() const { return state_->runtime_ids.size(); }
 std::size_t accessible_list_builds_for_testing() { return accessible_list_builds; }
 void reset_accessible_list_builds_for_testing() { accessible_list_builds = 0; }
 #endif
@@ -417,7 +514,7 @@ bool Accessibility::verify_retained_provider_disconnect() {
 }
 
 IRawElementProviderFragment* Accessibility::retained_node_for_smoke(const std::string& id) {
-    if (!state_->host || !resolve(state_->host->host_scene(), id)) return nullptr;
+    if (!state_->host || !state_->host->host_interactive() || !resolve(state_->host->host_scene(), id)) return nullptr;
     auto* root = new RootProvider(state_);
     auto* node = new NodeProvider(state_, root, id);
     root->Release();
@@ -426,6 +523,7 @@ IRawElementProviderFragment* Accessibility::retained_node_for_smoke(const std::s
 
 void Accessibility::disconnect() {
     state_->host = nullptr; // retained root/node COM references can no longer reach a destroyed window
+    state_->runtime_ids.clear();
     if (root_) {
         UiaDisconnectProvider(root_);
         root_->Release();
@@ -441,7 +539,9 @@ LRESULT Accessibility::on_get_object(WPARAM wparam, LPARAM lparam) {
 }
 
 void Accessibility::focus_changed(const std::string& id) {
-    if (!root_ || id.empty() || !UiaClientsAreListening()) return;
+    if (!root_ || id.empty() || !UiaClientsAreListening() || !state_->host || !state_->host->host_interactive()) return;
+    const auto* w = resolve(state_->host->host_scene(), id);
+    if (!w || !w->enabled || !w->focusable) return;
     IRawElementProviderFragmentRoot* fragment_root = nullptr;
     if (FAILED(root_->QueryInterface(__uuidof(IRawElementProviderFragmentRoot), reinterpret_cast<void**>(&fragment_root)))) return;
     auto* node = new NodeProvider(state_, fragment_root, id);
@@ -450,13 +550,29 @@ void Accessibility::focus_changed(const std::string& id) {
     fragment_root->Release();
 }
 
+void Accessibility::raise(EVENTID event) {
+    if (root_ && UiaClientsAreListening()) UiaRaiseAutomationEvent(root_, event);
+}
+
+void Accessibility::invalidate_nodes() {
+    ++state_->generation;
+    state_->runtime_ids.clear();
+}
+
 void Accessibility::structure_changed() {
+    if (!state_->host) return;
+    const int layer = state_->host->host_scene().top_layer();
+    if (state_->layer != layer) {
+        state_->layer = layer;
+        invalidate_nodes();
+    }
     if (!root_ || !UiaClientsAreListening()) return;
     UiaRaiseStructureChangedEvent(root_, StructureChangeType_ChildrenInvalidated, nullptr, 0);
 }
 
 void Accessibility::live_region(const std::string& id) {
-    if (!root_ || id.empty() || !UiaClientsAreListening()) return;
+    if (!root_ || id.empty() || !UiaClientsAreListening() || !state_->host ||
+        !state_->host->host_interactive() || !resolve(state_->host->host_scene(), id)) return;
     IRawElementProviderFragmentRoot* fragment_root = nullptr;
     if (FAILED(root_->QueryInterface(__uuidof(IRawElementProviderFragmentRoot), reinterpret_cast<void**>(&fragment_root)))) return;
     auto* node = new NodeProvider(state_, fragment_root, id);

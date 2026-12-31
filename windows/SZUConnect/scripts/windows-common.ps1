@@ -104,154 +104,127 @@ function Get-SzuPython {
     throw 'Python 3 is required for fixture, shared-resource and ZIP checks. Install Python 3 or use the Windows CI artifact.'
 }
 
-function Assert-SzuReceipt($Receipt, $Version) {
-    foreach ($field in 'schemaVersion', 'version', 'build', 'mode', 'passed', 'failure', 'nativePaintedPages', 'fakeAuthPassed', 'formalServicesCreated', 'checks', 'isolation') {
-        if (-not $Receipt.PSObject.Properties[$field]) { throw "Smoke receipt is missing $field." }
+function Assert-SzuReceipt($Receipt, $Version, [string]$ReceiptPath = '') {
+    function Require-SzuFields($Object, [string[]]$Fields) {
+        if ($Object -isnot [pscustomobject] -or $Object -is [array]) { throw 'Invalid smoke object.' }
+        foreach ($key in $Fields) {
+            if (-not $Object.PSObject.Properties[$key] -or $Object.PSObject.Properties[$key].Name -cne $key) {
+                throw "Smoke receipt is missing $key."
+            }
+        }
     }
-    if (($Receipt.schemaVersion -isnot [int] -and $Receipt.schemaVersion -isnot [long]) -or $Receipt.schemaVersion -ne 2 -or
-        $Receipt.version -isnot [string] -or $Receipt.version -cne $Version.Version -or
+    function Assert-SzuCount($Value, [long]$Minimum, [long]$Maximum, [string]$Field) {
+        if (($Value -isnot [int] -and $Value -isnot [long]) -or $Value -lt $Minimum -or $Value -gt $Maximum) {
+            throw "Invalid native smoke count for $Field."
+        }
+    }
+    Require-SzuFields $Receipt @('schemaVersion', 'version', 'build', 'mode', 'passed', 'failure', 'nativePaintedPages',
+        'fakeAuthPassed', 'formalServicesCreated', 'checks', 'isolation', 'visualQA')
+    Assert-SzuCount $Receipt.schemaVersion 3 3 'schemaVersion'
+    Assert-SzuCount $Receipt.formalServicesCreated 0 0 'formalServicesCreated'
+    if ($Receipt.version -isnot [string] -or $Receipt.version -cne $Version.Version -or
         $Receipt.build -isnot [string] -or $Receipt.build -cne $Version.Build -or
-        $Receipt.mode -isnot [string] -or $Receipt.mode -cne 'offlineSmoke' -or $Receipt.failure -isnot [string] -or $Receipt.failure -ne '') {
-        throw 'Smoke receipt schema, version, mode or failure field is invalid.'
+        $Receipt.mode -isnot [string] -or $Receipt.mode -cne 'offlineSmoke' -or
+        $Receipt.failure -isnot [string] -or $Receipt.failure.Length -ne 0 -or
+        $Receipt.passed -isnot [bool] -or -not $Receipt.passed -or
+        $Receipt.fakeAuthPassed -isnot [bool] -or -not $Receipt.fakeAuthPassed) {
+        throw 'Smoke receipt version, mode or outcome is invalid.'
     }
-    foreach ($value in @($Receipt.passed, $Receipt.fakeAuthPassed)) {
-        if ($value -isnot [bool] -or -not $value) { throw 'Native smoke or fake authentication did not pass.' }
+    $pages = $Receipt.nativePaintedPages
+    if ($pages -isnot [array] -or $pages.Length -ne 5) { throw 'Native smoke page count is invalid.' }
+    foreach ($page in @('connection', 'records', 'settings', 'help', 'about')) {
+        if ($pages -cnotcontains $page) { throw "Missing painted native page $page." }
     }
-    if (($Receipt.formalServicesCreated -isnot [int] -and $Receipt.formalServicesCreated -isnot [long]) -or $Receipt.formalServicesCreated -ne 0) { throw 'Smoke mode created formal services.' }
-    $pages = @($Receipt.nativePaintedPages)
-    if ($pages.Count -ne 3 -or (@($pages | Where-Object { $_ -isnot [string] }).Count -ne 0) -or
-        (@($pages | Sort-Object -Unique) -join ',') -cne 'connection,records,settings') { throw 'Smoke receipt does not confirm all three native-painted pages.' }
-    foreach ($field in 'windowCreated', 'canvasInitialized', 'cleanShutdown') {
-        if (-not $Receipt.checks.PSObject.Properties[$field] -or $Receipt.checks.$field -isnot [bool] -or -not $Receipt.checks.$field) { throw "Native smoke check failed: $field." }
+    $isolated = $Receipt.isolation
+    $zero = @('productionStorageAccesses', 'vaultAccesses', 'networkCalls', 'wifiCalls', 'watchersStarted', 'autostartWrites')
+    Require-SzuFields $isolated (@('passed') + $zero)
+    if ($isolated.passed -isnot [bool] -or -not $isolated.passed) { throw 'Smoke isolation did not pass.' }
+    foreach ($field in $zero) { Assert-SzuCount $isolated.$field 0 0 $field }
+
+    $checks = $Receipt.checks
+    $flags = @('windowCreated', 'canvasInitialized', 'cleanShutdown')
+    $minimum = @{renderFrames = 5; sceneWidgets = 1; fakeProbeCalls = 1; interactionChecks = 30; nativeEditChecks = 6; hiddenFramesPrepared = 4}
+    $exact = @{
+        fakeAuthSubmissions = 1; pressCycles = 200; toolWindowsChecked = 3; checkedLayouts = 24; windowPresentationsChecked = 6
+        backgroundChangeMessages = 40; backgroundChangeRebuilds = 0; backgroundModelUpdates = 4
+        backgroundLatestPresentations = 4; backgroundUiaBlocks = 4; backgroundUiaVisibleInvocations = 4
     }
-    foreach ($field in 'renderFrames', 'sceneWidgets', 'fakeProbeCalls', 'fakeAuthSubmissions') {
-        if (-not $Receipt.checks.PSObject.Properties[$field] -or
-            ($Receipt.checks.$field -isnot [int] -and $Receipt.checks.$field -isnot [long]) -or $Receipt.checks.$field -le 0) { throw "Native smoke count is invalid: $field." }
+    Require-SzuFields $checks ($flags + @($minimum.Keys) + @($exact.Keys))
+    foreach ($field in $flags) {
+        if ($checks.$field -isnot [bool] -or -not $checks.$field) { throw "Native smoke check failed for $field." }
     }
-    if ($Receipt.checks.renderFrames -lt 3 -or $Receipt.checks.fakeAuthSubmissions -ne 1) { throw 'Native frames or single fake-auth submission check failed.' }
-    if (-not $Receipt.checks.PSObject.Properties['interactionChecks'] -or $Receipt.checks.interactionChecks -ne 65) {
-        throw 'Native navigation, disclosure, and synchronized probe selection interactions are incomplete.'
+    foreach ($field in $minimum.Keys) { Assert-SzuCount $checks.$field $minimum[$field] ([int]::MaxValue) $field }
+    foreach ($field in $exact.Keys) { Assert-SzuCount $checks.$field $exact[$field] $exact[$field] $field }
+
+    $expected = @('home', 'home-dark', 'home-large', 'details', 'details-dark', 'history', 'history-search',
+        'split-560', 'split-680', 'login', 'detection', 'general', 'login-large', 'help', 'help-search', 'about',
+        'licenses', 'proxy', 'network-short', 'home-125', 'home-150', 'home-175', 'home-200', 'login-max')
+    $qa = $Receipt.visualQA
+    Require-SzuFields $qa @('available', 'renderer', 'expectedFrames', 'frames')
+    Assert-SzuCount $qa.expectedFrames $expected.Length $expected.Length 'expectedFrames'
+    if ($qa.available -isnot [bool] -or -not $qa.available -or $qa.renderer -isnot [string] -or
+        $qa.renderer -cne 'direct2d-wic' -or $qa.frames -isnot [array] -or $qa.frames.Length -ne $expected.Length) {
+        throw 'Native visual evidence is incomplete.'
     }
-    if (-not $Receipt.checks.PSObject.Properties['windowPresentationsChecked'] -or $Receipt.checks.windowPresentationsChecked -ne 6 -or
-        -not $Receipt.checks.PSObject.Properties['hiddenFramesPrepared'] -or $Receipt.checks.hiddenFramesPrepared -lt 5) {
-        throw 'Native tray, duplicate activation, maximized, and minimized presentation checks are incomplete.'
-    }
-    if (-not $Receipt.checks.PSObject.Properties['captionFeedbackChecks'] -or $Receipt.checks.captionFeedbackChecks -ne 200 -or
-        -not $Receipt.checks.PSObject.Properties['captionFeedbackRebuilds'] -or $Receipt.checks.captionFeedbackRebuilds -ne 0) {
-        throw 'Native caption feedback, input preservation, or zero-layout-rebuild checks are incomplete.'
-    }
-    if (-not $Receipt.checks.PSObject.Properties['backgroundChangeMessages'] -or $Receipt.checks.backgroundChangeMessages -ne 40 -or
-        -not $Receipt.checks.PSObject.Properties['backgroundChangeRebuilds'] -or $Receipt.checks.backgroundChangeRebuilds -ne 0 -or
-        -not $Receipt.checks.PSObject.Properties['backgroundModelUpdates'] -or $Receipt.checks.backgroundModelUpdates -ne 4 -or
-        -not $Receipt.checks.PSObject.Properties['backgroundLatestPresentations'] -or $Receipt.checks.backgroundLatestPresentations -ne 4 -or
-        -not $Receipt.checks.PSObject.Properties['backgroundUiaBlocks'] -or $Receipt.checks.backgroundUiaBlocks -ne 4 -or
-        -not $Receipt.checks.PSObject.Properties['backgroundUiaVisibleInvocations'] -or $Receipt.checks.backgroundUiaVisibleInvocations -ne 4) {
-        throw 'Hidden/minimized updates must preserve Controller work without rebuilding and present the latest state on restore.'
-    }
-    foreach ($field in 'captionFeedbackMicroseconds', 'captionFeedbackCpuMicroseconds') {
-        if (-not $Receipt.checks.PSObject.Properties[$field] -or
-            ($Receipt.checks.$field -isnot [int] -and $Receipt.checks.$field -isnot [long] -and
-                $Receipt.checks.$field -isnot [double] -and $Receipt.checks.$field -isnot [decimal]) -or
-            [double]::IsNaN([double]$Receipt.checks.$field) -or [double]::IsInfinity([double]$Receipt.checks.$field) -or
-            $Receipt.checks.$field -lt 0) { throw 'Native caption performance measurement is missing or invalid.' }
-    }
-    $expectedFrames = @('connection', 'records', 'settings', 'settings-detail', 'connection-wide', 'records-wide', 'settings-wide', 'connection-detail', 'connection-dark', 'settings-dark', 'connection-text150', 'text-readability', 'about', 'about-detail', 'about-text150', 'help', 'help-expanded', 'help-detail', 'help-text150', 'network', 'network-text150', 'records-detail', 'result-chips', 'result-chips-text150')
-    if (-not $Receipt.PSObject.Properties['visualQA'] -or $Receipt.visualQA.available -isnot [bool] -or -not $Receipt.visualQA.available) {
-        throw 'Native visual layout captures are unavailable.'
-    }
-    $dpiMatrix = $Receipt.visualQA.configuredDpiMatrix
-    if (-not $dpiMatrix -or $dpiMatrix.method -cne 'configuredNativeD2DDirectWriteTarget' -or
-        $dpiMatrix.clientWidthDIP -ne 480 -or $dpiMatrix.liveMonitorSwitchTested -isnot [bool] -or $dpiMatrix.liveMonitorSwitchTested -or
-        (@($dpiMatrix.clientWidthsDIP) -join ',') -cne '480,500' -or
-        $dpiMatrix.pixelsInspected -isnot [bool] -or $dpiMatrix.pixelsInspected -or
-        (@($dpiMatrix.textScales) -join ',') -cne '1,1.5' -or @($dpiMatrix.cases).Count -ne 4 -or
-        (@($dpiMatrix.cases | ForEach-Object { $_.dpi }) -join ',') -cne '120,144,168,192' -or
-        (@($dpiMatrix.cases | ForEach-Object { $_.displayPercent }) -join ',') -cne '125,150,175,200' -or
-        @($dpiMatrix.cases | Where-Object { $_.nativePaintedLayouts -ne 12 }).Count -ne 0) {
-        throw 'Configured native DPI rendering or its explicit live-monitor limitations are missing.'
-    }
-    $frameLabels = @($Receipt.visualQA.frames | ForEach-Object { $_.page })
-    if ($frameLabels.Count -ne $expectedFrames.Count -or (@($frameLabels | Sort-Object -Unique) -join ',') -cne (@($expectedFrames | Sort-Object) -join ',')) {
-        throw 'Native visual layout scenarios are incomplete.'
-    }
-    if ($Receipt.checks.aboutLinksChecked -ne 3) { throw 'About canonical link checks are incomplete.' }
-    if ($Receipt.visualQA.expectedFrames -ne $expectedFrames.Count -or $Receipt.checks.checkedLayouts -ne $expectedFrames.Count -or
-        $Receipt.checks.fixedSheetHeadersChecked -ne 7 -or $Receipt.checks.helpLayoutsChecked -ne 4 -or
-        $Receipt.checks.recordsLayoutsChecked -ne 3 -or $Receipt.checks.networkLayoutsChecked -ne 7) {
-        throw 'Native sheet, disclosure, or record layout checks are incomplete.'
-    }
-    if ($Receipt.checks.navigationTextLayoutsChecked -le 0 -or $Receipt.checks.navigationIconLayoutsChecked -le 0 -or
-        $Receipt.checks.navigationBrandLayoutsChecked -ne $expectedFrames.Count -or
-        ($Receipt.checks.navigationTextLayoutsChecked + $Receipt.checks.navigationIconLayoutsChecked) -ne $expectedFrames.Count -or
-        $Receipt.checks.sectionTitleSpacingChecked -ne 21) { throw 'Navigation tiers or connection title spacing were not verified.' }
-    if ($Receipt.checks.resultChipLayoutsChecked -ne 4 -or $Receipt.checks.stackedFooterLayoutsChecked -ne 2) {
-        throw 'Result chip bounds or wrapped-footer spacing were not verified.'
-    }
-    if (-not $Receipt.visualQA.PSObject.Properties['textRenderingProfiles'] -or
-        $Receipt.visualQA.textRenderingProfiles -isnot [array] -or
-        $Receipt.visualQA.textRenderingProfiles.Count -lt 1 -or $Receipt.visualQA.textRenderingProfiles.Count -gt $expectedFrames.Count) {
-        throw 'Native text rendering profiles are missing or invalid.'
-    }
-    $renderingProfiles = $Receipt.visualQA.textRenderingProfiles
-    $profileFields = @('antialiasMode', 'renderingMode', 'pixelGeometry', 'fontFamily', 'primaryFontHasCjk', 'dpi', 'gamma', 'enhancedContrast', 'clearTypeLevel', 'opaqueTarget', 'monitorParameters', 'customParameters')
-    $profileKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    $usedProfiles = [Collections.Generic.HashSet[int]]::new()
-    foreach ($renderingProfile in $renderingProfiles) {
-        if ($renderingProfile -isnot [pscustomobject] -or
-            (@($renderingProfile.PSObject.Properties.Name | Sort-Object) -join ',') -cne (@($profileFields | Sort-Object) -join ',')) {
-            throw 'A native text rendering profile does not contain the complete schema.'
+    $basename = if ($ReceiptPath) { [IO.Path]::GetFileName($ReceiptPath) } else { 'receipt.json' }
+    $dpis = @{'home-125' = 120; 'home-150' = 144; 'home-175' = 168; 'home-200' = 192}
+    $total = 0L
+    for ($i = 0; $i -lt $expected.Length; ++$i) {
+        $frame = $qa.frames[$i]
+        Require-SzuFields $frame @('page', 'file', 'width', 'height', 'dpi', 'textScale', 'dark', 'bytes', 'inkPixels')
+        $label = $expected[$i]
+        $dpi = if ($dpis.ContainsKey($label)) { $dpis[$label] } else { 96 }
+        $scale = if ($label -eq 'login-max') { 2 } elseif ($label.EndsWith('-large')) { 1.5 } else { 1 }
+        if ($frame.page -isnot [string] -or $frame.page -cne $label -or $frame.file -isnot [string] -or
+            $frame.file -cne "$basename.ui-$label.bmp" -or $frame.dark -isnot [bool] -or $frame.dark -ne $label.EndsWith('-dark') -or
+            ($frame.textScale -isnot [int] -and $frame.textScale -isnot [long] -and $frame.textScale -isnot [double] -and
+             $frame.textScale -isnot [decimal]) -or [double]$frame.textScale -ne $scale) {
+            throw "Invalid visual frame metadata for $label."
         }
-        foreach ($field in 'antialiasMode', 'renderingMode', 'pixelGeometry', 'fontFamily') {
-            if ($renderingProfile.$field -isnot [string] -or [string]::IsNullOrWhiteSpace($renderingProfile.$field)) { throw "Native text profile string is invalid: $field." }
-        }
-        foreach ($field in 'primaryFontHasCjk', 'opaqueTarget', 'monitorParameters', 'customParameters') {
-            if ($renderingProfile.$field -isnot [bool]) { throw "Native text profile boolean is invalid: $field." }
-        }
-        foreach ($field in 'dpi', 'gamma', 'enhancedContrast', 'clearTypeLevel') {
-            $value = $renderingProfile.$field
-            if (($value -isnot [int] -and $value -isnot [long] -and $value -isnot [double] -and $value -isnot [decimal]) -or
-                [double]::IsNaN([double]$value) -or [double]::IsInfinity([double]$value)) { throw "Native text profile number is invalid: $field." }
-        }
-        if ($renderingProfile.renderingMode -cne 'automatic' -or $renderingProfile.antialiasMode -cnotin @('cleartype', 'grayscale') -or
-            $renderingProfile.pixelGeometry -cnotin @('flat', 'rgb', 'bgr') -or -not $renderingProfile.opaqueTarget -or -not $renderingProfile.customParameters -or
-            $renderingProfile.dpi -le 0 -or $renderingProfile.gamma -le 0 -or $renderingProfile.enhancedContrast -lt 0 -or
-            $renderingProfile.clearTypeLevel -lt 0 -or $renderingProfile.clearTypeLevel -gt 1 -or
-            ($renderingProfile.antialiasMode -ceq 'cleartype' -and
-                ($renderingProfile.pixelGeometry -cnotin @('rgb', 'bgr') -or $renderingProfile.clearTypeLevel -le 0))) {
-            throw 'Native text rendering profile values are invalid.'
-        }
-        $canonicalProfile = [ordered]@{}
-        foreach ($field in $profileFields) { $canonicalProfile[$field] = $renderingProfile.$field }
-        if (-not $profileKeys.Add(($canonicalProfile | ConvertTo-Json -Depth 3 -Compress))) { throw 'Native text rendering profiles are duplicated.' }
+        Assert-SzuCount $frame.dpi $dpi $dpi "$label DPI"
+        Assert-SzuCount $frame.width 64 2048 "$label width"
+        Assert-SzuCount $frame.height 64 2048 "$label height"
+        $pixels = $frame.width * $frame.height
+        $bytes = 54 + 4 * $pixels
+        Assert-SzuCount $frame.bytes $bytes $bytes "$label bytes"
+        Assert-SzuCount $frame.inkPixels 16 ($pixels - 1) "$label ink"
+        $total += $bytes
+        if ($total -gt 48MB) { throw 'Native smoke bitmap budget exceeded.' }
     }
-    foreach ($frame in $Receipt.visualQA.frames) {
-        if (-not $frame.PSObject.Properties['textRenderingProfile'] -or $frame.PSObject.Properties['textRendering'] -or
-            ($frame.textRenderingProfile -isnot [int] -and $frame.textRenderingProfile -isnot [long]) -or
-            $frame.textRenderingProfile -lt 0 -or $frame.textRenderingProfile -ge $renderingProfiles.Count) {
-            throw 'A native frame has an invalid text rendering profile index.'
-        }
-        $rendering = $renderingProfiles[[int]$frame.textRenderingProfile]
-        [void]$usedProfiles.Add([int]$frame.textRenderingProfile)
-        if ($frame.headerEdgePixelSamples -ne 9) { throw 'The common toolbar/caption bottom edge was not painted continuously.' }
-        if ($frame.navigationTier -cne 'brand' -or $frame.brandingPixelSamples -lt 12) { throw 'The visible navigation branding was not painted.' }
-        $aboutFrame = @('about', 'about-detail', 'about-text150') -ccontains $frame.page
-        $helpFrame = @('help', 'help-expanded', 'help-detail', 'help-text150') -ccontains $frame.page
-        if ($aboutFrame -or $helpFrame) {
-            $expectedLinks = if ($aboutFrame) { 1 } else { 0 }
-            if ($frame.selectionPixelCheck -cne 'notApplicableModal' -or $frame.selectionPixelSamples -ne 0 -or $frame.aboutLinksChecked -ne $expectedLinks) { throw 'Modal link or selection applicability check failed.' }
-        } elseif ($frame.selectionPixelCheck -cne 'sampled' -or $frame.selectionPixelSamples -le 0) {
-            throw 'Native choice selection pixels were not sampled.'
-        }
-        if ($rendering.renderingMode -cne 'automatic' -or
-            $rendering.antialiasMode -cnotin @('cleartype', 'grayscale') -or
-            -not $rendering.opaqueTarget -or -not $rendering.customParameters) {
-            throw 'Native antialiased text with automatic rasterization or application icon was not painted.'
+    if (-not $ReceiptPath) { return }
+    if (-not ('SZUConnect.SmokeFrameV3' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+namespace SZUConnect {
+    public static class SmokeFrameV3 {
+        public static bool Matches(string path, int width, int height, int ink) {
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return false;
+            int length = 54 + width * height * 4;
+            using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var reader = new BinaryReader(file)) {
+                if (file.Length != length || reader.ReadUInt16() != 0x4D42 || reader.ReadInt32() != length) return false;
+                file.Position = 10;
+                if (reader.ReadInt32() != 54 || reader.ReadInt32() != 40 ||
+                    reader.ReadInt32() != width || reader.ReadInt32() != -height ||
+                    reader.ReadUInt16() != 1 || reader.ReadUInt16() != 32 || reader.ReadInt32() != 0) return false;
+                file.Position = 54;
+                var data = reader.ReadBytes(length - 54);
+                if (data.Length != length - 54) return false;
+                for (int i = 4; i < data.Length; i += 4) {
+                    if (data[i] != data[0] || data[i+1] != data[1] || data[i+2] != data[2]) --ink;
+                }
+                return ink == 0;
+            }
         }
     }
-    if ($usedProfiles.Count -ne $renderingProfiles.Count) { throw 'Native text rendering profiles contain unused entries.' }
-    if (-not $Receipt.isolation.PSObject.Properties['passed'] -or $Receipt.isolation.passed -isnot [bool] -or -not $Receipt.isolation.passed) { throw 'Smoke isolation did not pass.' }
-    foreach ($field in 'productionStorageAccesses', 'vaultAccesses', 'networkCalls', 'wifiCalls', 'watchersStarted', 'autostartWrites') {
-        if (-not $Receipt.isolation.PSObject.Properties[$field] -or
-            ($Receipt.isolation.$field -isnot [int] -and $Receipt.isolation.$field -isnot [long]) -or $Receipt.isolation.$field -ne 0) { throw "Smoke isolation counter is invalid: $field." }
+}
+'@
+    }
+    foreach ($frame in $qa.frames) {
+        $path = $ReceiptPath + '.ui-' + $frame.page + '.bmp'
+        if (-not [SZUConnect.SmokeFrameV3]::Matches($path, $frame.width, $frame.height, $frame.inkPixels)) {
+            throw "Native smoke bitmap does not match the receipt for $($frame.page)."
+        }
     }
 }

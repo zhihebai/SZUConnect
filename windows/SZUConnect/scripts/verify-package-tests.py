@@ -15,6 +15,30 @@ verifier = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verifier)
 
 
+def smoke_v3():
+    labels = ("home home-dark home-large details details-dark history history-search split-560 split-680 login "
+              "detection general login-large help help-search about licenses proxy network-short home-125 home-150 "
+              "home-175 home-200 login-max").split()
+    frames = []
+    for label in labels:
+        dpi = {"home-125": 120, "home-150": 144, "home-175": 168, "home-200": 192}.get(label, 96)
+        frames.append({"page": label, "file": f"receipt.json.ui-{label}.bmp", "width": 300, "height": 180,
+                       "dpi": dpi, "textScale": 2 if label == "login-max" else 1.5 if label.endswith("-large") else 1,
+                       "dark": label.endswith("-dark"), "bytes": 54 + 300 * 180 * 4, "inkPixels": 42})
+    return {"schemaVersion": 3, "version": "1.0.0", "build": "33", "mode": "offlineSmoke",
+            "passed": True, "fakeAuthPassed": True, "failure": "", "formalServicesCreated": 0,
+            "nativePaintedPages": ["about", "settings", "records", "help", "connection"],
+            "isolation": {"passed": True, **dict.fromkeys(("productionStorageAccesses", "vaultAccesses",
+                           "networkCalls", "wifiCalls", "watchersStarted", "autostartWrites"), 0)},
+            "checks": {"windowCreated": True, "canvasInitialized": True, "cleanShutdown": True,
+                       "renderFrames": 5, "sceneWidgets": 1, "fakeProbeCalls": 1, "fakeAuthSubmissions": 1, "pressCycles": 200,
+                       "interactionChecks": 30, "nativeEditChecks": 6, "hiddenFramesPrepared": 4,
+                       "checkedLayouts": 24, "windowPresentationsChecked": 6, "toolWindowsChecked": 3,
+                       "backgroundChangeMessages": 40, "backgroundChangeRebuilds": 0, "backgroundModelUpdates": 4,
+                       "backgroundLatestPresentations": 4, "backgroundUiaBlocks": 4, "backgroundUiaVisibleInvocations": 4},
+            "visualQA": {"available": True, "renderer": "direct2d-wic", "expectedFrames": 24, "frames": frames}}
+
+
 def executable_fixture(documents):
     section = bytearray()
 
@@ -69,10 +93,7 @@ class PackageVerificationTests(unittest.TestCase):
         self.package_root = "SZUConnect-1.0.0-win-x64"
         self.archive = self.root / "package.zip"
         self.write_zip()
-        self.smoke = {"schemaVersion": 2, "version": "1.0.0", "build": "33", "mode": "offlineSmoke",
-                      "passed": True, "fakeAuthPassed": True, "failure": "", "formalServicesCreated": 0,
-                      "isolation": {"passed": True, **dict.fromkeys(("productionStorageAccesses", "vaultAccesses",
-                                     "networkCalls", "wifiCalls", "watchersStarted", "autostartWrites"), 0)}}
+        self.smoke = smoke_v3()
         self.manifest = {"schemaVersion": 2, "version": "1.0.0", "build": "33", "architecture": "x64",
                          "configuration": "Release", "packageRoot": self.package_root,
                          "files": [{"name": "SZUConnect.exe", "size": len(self.data), "sha256": verifier.digest(self.data)}],
@@ -105,6 +126,51 @@ class PackageVerificationTests(unittest.TestCase):
 
     def test_expected_executable_alone_passes(self):
         self.assertEqual(verifier.verify_package(self.archive, self.package_root, expected_exe=self.exe), 1)
+
+    def test_embedded_document_size_matches_the_install_and_license_readers(self):
+        for resource_id in self.documents:
+            limit = (2 if resource_id == 401 else 1) * 1024 * 1024
+            for size in (0, 1, limit, limit + 1):
+                with self.subTest(resource=resource_id, size=size):
+                    data = executable_fixture({**self.documents, resource_id: b"x" * size})
+                    self.write_zip(data=data)
+                    self.exe.write_bytes(data)
+                    if size in (1, limit):
+                        self.assertEqual(verifier.verify_package(self.archive, self.package_root, expected_exe=self.exe), 1)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "Invalid embedded document size"):
+                            verifier.verify_package(self.archive, self.package_root, expected_exe=self.exe)
+                        with self.assertRaisesRegex(ValueError, "Invalid embedded document size"):
+                            self.verify()
+
+    def test_expected_executable_cannot_attest_a_mislabeled_root(self):
+        for root in ("SZUConnect-1.2.0-win-x64", "SZUConnect-1.0.1-win-x64",
+                     "SZUConnect-1.0.0-win-arm64", "SZUConnect-1.00.0-win-x64"):
+            with self.subTest(root=root):
+                self.write_zip(filename=root + "/SZUConnect.exe")
+                with self.assertRaisesRegex(ValueError, "package root"):
+                    verifier.verify_package(self.archive, root, expected_exe=self.exe)
+
+    def test_expected_executable_requires_consistent_fixed_versions(self):
+        offset = self.data.index(struct.pack("<II", 0xfeef04bd, 0x10000))
+        for delta, replacement, error in ((0, 0, "Missing executable fixed version"),
+                                          (16, 0x20000, "file and product versions"),
+                                          (20, 34, "file and product versions")):
+            with self.subTest(delta=delta):
+                data = bytearray(self.data)
+                struct.pack_into("<I", data, offset + delta, replacement)
+                self.write_zip(data=data)
+                self.exe.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, error):
+                    verifier.verify_package(self.archive, self.package_root, expected_exe=self.exe)
+
+    def test_manifest_build_must_be_the_canonical_executable_build(self):
+        for build in ("033", " 33", "+33", 33, 33.0):
+            with self.subTest(build=build):
+                self.manifest["build"] = self.smoke["build"] = build
+                self.save_manifest()
+                with self.assertRaisesRegex(ValueError, "Executable version"):
+                    self.verify()
 
     def test_missing_external_evidence_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "external manifest or expected executable"):
@@ -161,6 +227,76 @@ class PackageVerificationTests(unittest.TestCase):
         self.manifest["nativeOfflineSmoke"]["executableSha256"] = "0" * 64
         self.manifest_path.write_text(json.dumps(self.manifest), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "receipt or tested executable"):
+            self.verify()
+
+    def test_manifest_and_receipt_schema_are_independent(self):
+        self.manifest["schemaVersion"] = 3
+        self.save_manifest()
+        with self.assertRaisesRegex(ValueError, "package manifest"):
+            self.verify()
+        self.manifest["schemaVersion"] = 2
+        for field, value in (("schemaVersion", 2), ("schemaVersion", 3.0), ("build", 33),
+                             ("passed", 1), ("fakeAuthPassed", 1), ("formalServicesCreated", False),
+                             ("nativePaintedPages", ["connection", "records", "settings", "help", "help"])):
+            with self.subTest(field=field, value=value):
+                self.smoke = {**smoke_v3(), field: value}
+                self.save_manifest()
+                with self.assertRaises(ValueError):
+                    self.verify()
+
+    def test_receipt_checks_reject_missing_wrong_and_coerced_types(self):
+        for group in ("checks", "isolation"):
+            for key, value in smoke_v3()[group].items():
+                invalid = (None, 1, False) if type(value) is bool else (None, value - 1, str(value), float(value), bool(value))
+                for wrong in invalid:
+                    with self.subTest(group=group, field=key, wrong=wrong):
+                        self.smoke = smoke_v3()
+                        if wrong is None:
+                            del self.smoke[group][key]
+                        else:
+                            self.smoke[group][key] = wrong
+                        self.save_manifest()
+                        with self.assertRaises(ValueError):
+                            self.verify()
+
+    def test_receipt_scene_order_metadata_and_pixels_are_enforced(self):
+        for field, value in (("expectedFrames", 23), ("expectedFrames", 24.0), ("available", 1),
+                             ("renderer", "screen"), ("frames", []), ("frames", {})):
+            with self.subTest(field=field):
+                self.smoke = smoke_v3()
+                self.smoke["visualQA"][field] = value
+                self.save_manifest()
+                with self.assertRaises(ValueError):
+                    self.verify()
+        for index, key, value in ((0, "page", "home-dark"), (0, "file", "../other.bmp"), (0, "width", 63),
+                                  (0, "height", 2049), (0, "dark", 0), (1, "dark", False), (4, "dark", False),
+                                  (2, "textScale", 1), (12, "textScale", "1.5"), (23, "textScale", 1.5),
+                                  (19, "dpi", 96), (20, "dpi", 120), (21, "dpi", 192), (22, "dpi", 168),
+                                  (0, "bytes", 0), (0, "inkPixels", 15), (0, "inkPixels", 300 * 180),
+                                  (0, "textScale", True), (0, "width", 300.0)):
+            with self.subTest(index=index, key=key, value=value):
+                self.smoke = smoke_v3()
+                self.smoke["visualQA"]["frames"][index][key] = value
+                self.save_manifest()
+                with self.assertRaises(ValueError):
+                    self.verify()
+        self.smoke = smoke_v3()
+        self.smoke["visualQA"]["frames"].reverse()
+        self.save_manifest()
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_verified_bytes_cannot_hide_duplicate_fields_or_oversized_bitmap_budget(self):
+        data = json.dumps(self.smoke).replace('"networkCalls": 0', '"networkCalls": 1, "networkCalls": 0').encode()
+        (self.root / "package.smoke.json").write_bytes(data)
+        self.manifest["nativeOfflineSmoke"].update(size=len(data), sha256=verifier.digest(data))
+        self.manifest_path.write_text(json.dumps(self.manifest), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Duplicate field"):
+            self.verify()
+        for frame in self.smoke["visualQA"]["frames"][:3]:
+            frame.update(width=2048, height=2048, bytes=54 + 4 * 2048 * 2048)
+        self.save_manifest()
+        with self.assertRaisesRegex(ValueError, "bitmap budget"):
             self.verify()
 
     def test_changed_source_notice_is_rejected(self):

@@ -2,7 +2,7 @@
 """Generate SZUConnect icons with Pillow and Node.js sharp (override via SZU_SHARP).
 
 The macOS app reads shared/icon/app-icon.svg and app-icon-small.svg as masters.
-By default, also generate the iOS, Windows and tray artwork from geometry.
+Windows ICOs use shared/windows masters. The iOS and legacy tray SVGs use geometry.
 """
 import argparse
 import io
@@ -203,11 +203,14 @@ def write_windows_icons():
     WIN_ICONS.mkdir(parents=True, exist_ok=True)
     sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256]
     tray_sizes = sizes[:7]
-    jobs = [(platform_app_svg("windows"), size) for size in sizes]
+    masters = ROOT / "shared/windows"
+    app = (masters / "app-icon-small.svg").read_text("utf-8")
+    jobs = [(app, size) for size in sizes]
     trays = {}
-    for state in STATES:
+    for state in ("idle", "online", "attention", "disconnected", "busy"):
+        source = (masters / "tray" / f"{state}.svg").read_text("utf-8")
         for theme, color in (("light", "#1B1B1B"), ("dark", "#FFFFFF")):
-            svg = glyph(state, color)
+            svg = source.replace("#1B1B1B", color)
             trays[f"tray-{state}-{theme}"] = svg
             jobs.extend((svg, size) for size in tray_sizes)
     images = render(jobs)
@@ -215,13 +218,13 @@ def write_windows_icons():
     for index, name in enumerate(trays):
         start = len(sizes) + index * len(tray_sizes)
         write_ico(WIN_ICONS / f"{name}.ico", images[start:start + len(tray_sizes)])
-    return trays
 
 
-def write_other_assets(trays):
+def write_other_assets():
     ios = platform_app_svg("ios")
-    for name, svg in trays.items():
-        (ICON / f"{name}.svg").write_text(svg + "\n", "utf-8")
+    for state in STATES:
+        for theme, color in (("light", "#1B1B1B"), ("dark", "#FFFFFF")):
+            (ICON / f"tray-{state}-{theme}.svg").write_text(glyph(state, color) + "\n", "utf-8")
     (ICON / "app-icon-full.svg").write_text(ios + "\n", "utf-8")
     image, = render([(ios, 1024)])
     image.convert("RGB").save(MAC_ASSETS / "AppIcon.appiconset/ios-1024.png", optimize=True)
@@ -237,10 +240,10 @@ def main():
         write_macos_icons()
         print("macOS app icons written")
     if not options.macos_only:
-        trays = write_windows_icons()
+        write_windows_icons()
         print("Windows icons written: all sizes retained, lossless PNG entries")
         if not options.windows_only:
-            write_other_assets(trays)
+            write_other_assets()
             print("iOS and tray artwork written")
 
 

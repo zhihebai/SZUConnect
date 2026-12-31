@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
@@ -324,8 +326,9 @@ std::optional<double> parse_iso8601(std::string_view text) {
     };
     const int y = number(0, 4), mo = number(5, 2), d = number(8, 2),
               h = number(11, 2), mi = number(14, 2), s = number(17, 2);
-    if (y < 0 || h < 0 || mi < 0 || s < 0) return std::nullopt;
-    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || s > 60) return std::nullopt;
+    if (y < 1 || mo < 1 || d < 1 || h < 0 || h > 23 || mi < 0 || mi > 59 || s < 0 || s > 59) return std::nullopt;
+    const auto date = std::chrono::year(y) / mo / d;
+    if (!date.ok()) return std::nullopt;
     return static_cast<double>(days_from_civil(y, static_cast<unsigned>(mo), static_cast<unsigned>(d)) * 86400 + h * 3600 + mi * 60 + s);
 }
 
@@ -333,14 +336,21 @@ namespace {
 std::optional<FailureContext> safe_failure_context(const std::optional<FailureContext>&);
 json::Value failure_context_json(const FailureContext&, bool timestamps = true);
 std::optional<FailureContext> failure_context_from_json(const json::Value*);
+bool sample_time(double value) { return std::isfinite(value) && value >= -62135596800.0 && value <= 253402300799.0; }
+
+std::uint64_t new_record_id() {
+    static std::atomic<std::uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
 }
 
 bool EventLog::append(double now, std::string message, bool failure, const std::optional<FailureContext>& context) {
+    if (!sample_time(now)) return false;
     const auto safe = safe_failure_context(context);
     const auto signature = [](const std::optional<FailureContext>& c) { return c ? json::serialize(failure_context_json(*c, false)) : std::string(); };
     if (!items_.empty() && items_.back().message == message && now - items_.back().time < kDedupeSeconds &&
         signature(items_.back().context) == signature(safe)) return false;
-    items_.push_back(Event{now, std::move(message), failure, safe});
+    items_.push_back(Event{now, std::move(message), failure, safe, new_record_id()});
     if (items_.size() > kLimit) items_.erase(items_.begin(), items_.begin() + static_cast<std::ptrdiff_t>(items_.size() - kLimit));
     return true;
 }
@@ -373,7 +383,8 @@ std::optional<EventLog> EventLog::from_json(std::string_view text) {
         if (!date || !message) return std::nullopt;
         const auto time = parse_iso8601(*date);
         if (!time) return std::nullopt;
-        log.items_.push_back(Event{*time, *message, item.string_at("kind").value_or("") == "failure", failure_context_from_json(item.find("context"))});
+        log.items_.push_back(Event{*time, *message, item.string_at("kind").value_or("") == "failure",
+            failure_context_from_json(item.find("context")), new_record_id()});
     }
     if (log.items_.size() > kLimit) log.items_.erase(log.items_.begin(), log.items_.end() - static_cast<std::ptrdiff_t>(kLimit));
     return log;
@@ -383,7 +394,6 @@ namespace {
 bool sample_token(std::string_view value, std::initializer_list<std::string_view> allowed) {
     return std::find(allowed.begin(), allowed.end(), value) != allowed.end();
 }
-bool sample_time(double value) { return std::isfinite(value) && value >= -62135596800.0 && value <= 253402300799.0; }
 std::optional<double> sample_duration(std::optional<double> value) {
     return value && std::isfinite(*value) && *value >= 0 && *value <= 120000 ? value : std::nullopt;
 }
@@ -589,6 +599,7 @@ std::optional<FailureContext> failure_context_from_json(const json::Value* value
 void HealthLog::append(const Sample& sample) {
     if (!sample_time(sample.time)) return;
     items_.push_back(safe_sample(sample));
+    items_.back().transient_id = new_record_id();
     prune(sample.time);
 }
 
@@ -601,12 +612,23 @@ void HealthLog::prune(double now) {
     if (items_.size() > kLimit) items_.erase(items_.begin(), items_.begin() + static_cast<std::ptrdiff_t>(items_.size() - kLimit));
 }
 
-HealthSummary HealthLog::summary(double now) const {
+namespace {
+// The compact timeline and feedback documents show (now - 24h, now].
+// Keep later samples locally if the clock moves backwards.
+struct DiagnosticWindow {
+    double now;
+    bool operator()(const Sample& sample) const {
+        return now >= sample.time && now - sample.time < HealthLog::kWindowSeconds;
+    }
+};
+
+template<class Include>
+HealthSummary summarize_checks(const HealthLog& health, Include include) {
     HealthSummary out;
-    std::array<double, kLimit> latencies;
+    std::array<double, HealthLog::kLimit> latencies;
     std::size_t count = 0;
-    for (const Sample& s : items_) {
-        if (now - s.time > kWindowSeconds) continue;
+    for (const Sample& s : health.items()) {
+        if (!include(s)) continue;
         ++out.samples;
         if (s.online) ++out.online;
         if (s.latency_ms >= 0) latencies[count++] = s.latency_ms;
@@ -617,6 +639,11 @@ HealthSummary HealthLog::summary(double now) const {
         out.median_latency_ms = count % 2 ? *middle : (*std::max_element(latencies.begin(), middle) + *middle) / 2;
     }
     return out;
+}
+}
+
+HealthSummary HealthLog::summary(double now) const {
+    return summarize_checks(*this, [now](const Sample& s) { return now - s.time <= kWindowSeconds; });
 }
 
 HealthRange HealthLog::range(double now, std::size_t ribbon) const {
@@ -638,11 +665,12 @@ HealthRange HealthLog::range(double now, std::size_t ribbon) const {
     return out;
 }
 
-json::Value HealthLog::to_json() const {
-    json::Value root = json::Value::object();
-    root.set("schemaVersion", json::Value::number(1));
+namespace {
+template<class Include>
+json::Value sample_list(const HealthLog& health, Include include) {
     json::Value list = json::Value::array();
-    for (const Sample& s : items_) {
+    for (const Sample& s : health.items()) {
+        if (!include(s)) continue;
         json::Value item = json::Value::object();
         item.set("date", json::Value::string(iso8601(s.time)));
         item.set("online", json::Value::boolean(s.online));
@@ -661,7 +689,14 @@ json::Value HealthLog::to_json() const {
         }
         list.push(std::move(item));
     }
-    root.set("samples", std::move(list));
+    return list;
+}
+}
+
+json::Value HealthLog::to_json() const {
+    json::Value root = json::Value::object();
+    root.set("schemaVersion", json::Value::number(1));
+    root.set("samples", sample_list(*this, [](const Sample&) { return true; }));
     return root;
 }
 
@@ -800,6 +835,64 @@ std::string recovery_state_text(const ExportContext& context, const DiagnosticRe
     if (state == "unknown") return std::string(copy::text("env.access.unknown"));
     return std::string(copy::text("auto." + state + ".chip"));
 }
+
+// Older logs store rendered text only. Match complete messages generated from
+// fixed application keys, never a prefix or a field taken from the local file.
+std::string diagnostic_message(std::string_view local) {
+    static const auto messages = [] {
+        std::vector<std::string> values;
+        for (const char* key : {"account.deleted", "account.deleteFailed", "event.accepted", "event.campusVerificationFailure", "event.diagnosticsFailure",
+                 "event.forgot", "event.forgotAll", "event.forgotSelected", "event.offlineAfterOnline", "event.online",
+                 "event.pathLost", "event.paused", "event.remembered", "event.resumed", "event.saved",
+                 "event.succeededDormitory", "event.succeededTeaching", "event.trustRevoked", "event.trusted",
+                 "event.uncertainSettled"})
+            values.emplace_back(copy::text(key));
+        for (const auto mode : {"mode.manual.title", "mode.observe.title", "mode.recover.title"})
+            values.push_back(copy::format("event.modeChanged", {{"mode", std::string(copy::text(mode))}}));
+        for (const auto key : {"hold.area.dormitory", "hold.area.teaching"}) {
+            const std::string area(copy::text(key));
+            values.push_back(copy::format("event.holdReleased", {{"area", area}}));
+            for (const auto scope : {"hold.scope.network", "hold.scope.sticky"})
+                values.push_back(copy::format("event.holdCreated", {{"area", area}, {"scope", std::string(copy::text(scope))}}));
+        }
+        for (const auto reason : {"dns", "incomplete", "portal", "response", "security", "timeout", "unreachable"}) {
+            const std::string label(copy::text("diagnosis." + std::string(reason) + ".title"));
+            values.push_back(copy::format("event.manualCheckFailed", {{"reason", label}}));
+        }
+        for (const auto reason : {"invalidCredentials", "network", "response", "rejected", "cryptography", "forbiddenTarget",
+                 "tls", "timeout", "dns", "redirect", "httpStatus", "responseTooLarge", "authenticationUncertain",
+                 "protocolConflict", "challengeRefused"}) {
+            const std::string label(copy::text("portalError." + std::string(reason)));
+            values.push_back(copy::format("event.failed", {{"reason", label}}));
+        }
+        std::sort(values.begin(), values.end());
+        return values;
+    }();
+    const auto it = std::lower_bound(messages.begin(), messages.end(), local);
+    return it != messages.end() && *it == local ? *it : std::string{};
+}
+
+json::Value diagnostic_events(const EventLog& log) {
+    auto list = json::Value::array();
+    for (const auto& event : log.items()) {
+        if (!sample_time(event.time)) continue;
+        auto item = json::Value::object();
+        item.set("date", json::Value::string(iso8601(event.time)));
+        auto message = diagnostic_message(event.message);
+        if (event.failure) {
+            item.set("kind", json::Value::string("failure"));
+            if (event.context && message == copy::text(event.context->kind == "campusVerification"
+                    ? "event.campusVerificationFailure" : "event.diagnosticsFailure")) {
+                if (auto safe = safe_failure_context(event.context))
+                    item.set("context", failure_context_json(*safe));
+            }
+        }
+        // Format 1 requires a string even when an old event cannot be identified.
+        item.set("message", json::Value::string(std::move(message)));
+        list.push(std::move(item));
+    }
+    return list;
+}
 }
 
 json::Value diagnostics_export(const ExportContext& c, const HealthLog& health, const EventLog& events) {
@@ -816,19 +909,16 @@ json::Value diagnostics_export(const ExportContext& c, const HealthLog& health, 
     settings.set("area", json::Value::string(c.area));
     settings.set("probeMode", json::Value::string(c.probe_mode));
     root.set("settings", std::move(settings));
-    const HealthSummary summary = health.summary(c.now);
+    const DiagnosticWindow window{c.now};
+    const HealthSummary summary = summarize_checks(health, window);
     json::Value sum = json::Value::object();
     sum.set("samples", json::Value::number(summary.samples));
     sum.set("successPercent", json::Value::number(summary.success_percent()));
     if (summary.median_latency_ms) sum.set("medianLatencyMilliseconds", json::Value::number(std::round(*summary.median_latency_ms)));
     root.set("summary", std::move(sum));
     root.set("measurement", json::Value::string(std::string(copy::text("records.health.note"))));
-    auto retained_health = health;
-    retained_health.prune(c.now);
-    const json::Value health_json = retained_health.to_json();
-    const json::Value events_json = events.to_json();
-    root.set("samples", *health_json.find("samples"));
-    root.set("events", *events_json.find("events"));
+    root.set("samples", sample_list(health, window));
+    root.set("events", diagnostic_events(events));
     root.set("privacy", json::Value::string(std::string(copy::text("records.exportPrivacy"))));
     if (known_campus_state(c.campus_state)) {
         json::Value campus = json::Value::object();
@@ -877,16 +967,17 @@ json::Value diagnostics_export(const ExportContext& c, const HealthLog& health, 
 }
 
 std::string diagnostics_summary_text(const ExportContext& c, const HealthLog& health) {
-    const HealthSummary s = health.summary(c.now);
-    std::string text = std::string(copy::text("app.name")) + " " + c.version + " · " + c.platform + "\n";
-    text += copy::format("records.health.samples", {{"count", std::to_string(s.samples)}}) + " · " +
+    const DiagnosticWindow window{c.now};
+    const HealthSummary s = summarize_checks(health, window);
+    std::string text = std::string(copy::text("app.name")) + " " + c.version + " (" + c.platform + ")\n";
+    text += copy::format("records.health.samples", {{"count", std::to_string(s.samples)}}) + "，" +
             copy::format("records.health.successRate", {{"percent", std::to_string(s.success_percent())}});
-    if (s.median_latency_ms) text += " · " + copy::format("records.health.latency", {{"ms", std::to_string(static_cast<long>(std::lround(*s.median_latency_ms)))}});
+    if (s.median_latency_ms) text += "，" + copy::format("records.health.latency", {{"ms", std::to_string(static_cast<long>(std::lround(*s.median_latency_ms)))}});
     text += "\n" + std::string(copy::text("records.health.note"));
     std::size_t failures = 0;
     for (auto it = health.items().rbegin(); it != health.items().rend() && failures < 3; ++it) {
         const auto& sample = *it;
-        if (c.now - sample.time > HealthLog::kWindowSeconds || sample.complete_result == "cancelled" ||
+        if (!window(sample) || sample.complete_result == "cancelled" ||
             sample.apple == "cancelled" || sample.microsoft == "cancelled") continue;
         if (sample.online && sample.mode != "complete") continue;
         const auto failed = [](const std::string& endpoint) { return endpoint != "success" && endpoint != "notCompleted"; };
@@ -894,7 +985,7 @@ std::string diagnostics_summary_text(const ExportContext& c, const HealthLog& he
         if (!failures++) text += "\n" + std::string(copy::text("records.diagnostics.recentFailures"));
         const auto endpoint = [](const std::string& state, const std::optional<double>& milliseconds) {
             std::string value(copy::text(state == "success" ? "endpoint.successTitle" : "endpoint." + state));
-            if (milliseconds) value += " · " + std::to_string(static_cast<long>(std::lround(*milliseconds))) + " ms";
+            if (milliseconds) value += " " + std::to_string(static_cast<long>(std::lround(*milliseconds))) + " ms";
             return value;
         };
         const std::string reason = sample.online ? std::string(copy::text("records.sampleResult.partial")) :

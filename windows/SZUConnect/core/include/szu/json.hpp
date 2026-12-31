@@ -59,8 +59,13 @@ private:
 struct ParseOptions {
     std::size_t max_depth = 64;
     std::size_t max_bytes = 4 * 1024 * 1024;
+    bool reject_duplicate_keys = false;
+    std::size_t max_object_members = 0;  // zero leaves the byte limit in control
+    std::size_t max_values = 0;
 };
 
+enum class ParseError { none, syntax, unsupported };
+std::optional<Value> parse(std::string_view text, const ParseOptions& options, ParseError& error);
 std::optional<Value> parse(std::string_view text, const ParseOptions& options = {});
 std::string serialize(const Value& value, bool pretty = false);
 // JSON string literal like Python json.dumps(ensure_ascii=False) / Swift JSONSerialization

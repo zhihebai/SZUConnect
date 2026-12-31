@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -13,7 +14,10 @@ void verify_record_feedback_explanations(HWND window, Canvas& canvas, float widt
     health.append(records::sample_from(ConnectivityReport::simple(true, true), AppController::wall_now(), 2, 1));
     fake->files[L"health.json"] = json::serialize(health.to_json());
     records::EventLog events;
-    events.append(AppController::wall_now(), "Fixture feedback event", false);
+    const auto stamp = AppController::wall_now();
+    const auto known = U("event.succeededTeaching");
+    events.append(stamp - 1, known);
+    events.append(stamp, "Fixture feedback event", true);
     fake->files[L"events.json"] = json::serialize(events.to_json());
     AppController app(nullptr, mode, std::move(services)); app.start();
     const auto files = fake->files; const auto before = app.snapshot(); const auto deadline = app.next_check();
@@ -40,11 +44,16 @@ void verify_record_feedback_explanations(HWND window, Canvas& canvas, float widt
         copy->text == T("action.copyDiagnostics") && report->text == T("action.exportDiagnostics") &&
         info->name == info_label("recordDiagnostics"),
         "records distinguish text summary and report-file actions with one accessible explanation beside the section heading");
+    const auto* rows = initial_report ? initial_report->find("events") : nullptr;
     check(initial_report && initial_report->find("app") && initial_report->find("settings") &&
-        initial_report->find("summary") && initial_report->find("samples") && initial_report->find("events") &&
-        initial_report->find("campusVerification") && initial_summary.find("Fixture feedback event") == std::string::npos &&
-        app.diagnostic_export_text().find("Fixture feedback event") != std::string::npos,
-        "the documented summary and detailed report match actual Controller output rather than being two names for the same data");
+        initial_report->find("summary") && initial_report->find("samples") && initial_report->find("campusVerification") &&
+        rows && rows->is_array() && rows->size() >= 2 && rows->items()[0].string_at("message") == known &&
+        rows->items()[1].string_at("date") == records::iso8601(stamp) && rows->items()[1].string_at("kind") == "failure" &&
+        rows->items()[1].string_at("message") == "" && initial_summary.find(known) == std::string::npos &&
+        initial_summary.find("Fixture feedback event") == std::string::npos &&
+        app.diagnostic_export_text().find("Fixture feedback event") == std::string::npos &&
+        app.events().items().size() >= 2 && app.events().items()[1].message == "Fixture feedback event",
+        "only the detailed report contains recognized events and neither document exposes free-form local text");
     const auto samples = initial_report && initial_report->find("samples") ? json::serialize(*initial_report->find("samples")) : std::string();
     const auto event_rows = initial_report && initial_report->find("events") ? json::serialize(*initial_report->find("events")) : std::string();
     ui.search = L"Fixture no matching record"; ui.failures_only = true; ui.showing_samples = true; build();
@@ -87,11 +96,52 @@ void verify_record_export_interaction(HWND window, Canvas& canvas, float width, 
     // Cancellation occurs during the injected scan, before any file is created.
     const auto report_path = (std::filesystem::temp_directory_path() /
         (L"SZUConnect-view-export-fixture-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()) + L".json")).wstring();
+    int selections = 0;
     AppController exporting(nullptr, RuntimeMode::normal, std::move(export_services), {}, {},
-        [&](HWND) -> std::optional<std::wstring> { return report_path; }); exporting.start();
+        [&](HWND) -> std::optional<std::wstring> {
+            ++selections;
+            if (selections == 1 || selections == 3) throw std::runtime_error("fixture picker failure");
+            if (selections == 2) return std::nullopt;
+            return report_path;
+        }); exporting.start();
     UiState export_ui; export_ui.page = Page::records;
     ViewContext export_context{exporting, export_ui, window, [] {}, [&](const std::string& name) { export_ui.overlays.push_back(name); },
         [&] { if (!export_ui.overlays.empty()) export_ui.overlays.pop_back(); }, [](const std::string&) {}};
+    UiState settings;
+    settings.compact = true;
+    settings.page = Page::settings;
+    settings.settings_tab = 2;
+    ViewContext other{exporting, settings, window, [] {}, [](const std::string&) {}, [] {}, [](const std::string&) {}};
+    const auto shows = [&](ViewContext& ctx, const char* id, const char* key, const char* color) {
+        build_scene(host.scene, canvas, ctx, width, height);
+        const auto* item = host.scene.find(id);
+        return item && item->role == Role::status && item->text == T(key) && item->color == color;
+    };
+    export_ui.compact = true;
+    export_ui.records_feedback = "records.copyDone";
+    build_scene(host.scene, canvas, other, width, height);
+    host.host_activate("settings.export");
+    check(selections == 1 && !export_fake->calls &&
+        shows(export_context, "records.feedback", "records.exportFailed", "warning") &&
+        shows(other, "settings.export.feedback", "records.exportFailed", "warning"),
+        "a picker failure in settings supersedes an older copy receipt in the history window");
+    export_ui.records_copy_revision = exporting.diagnostics_export_revision();
+    check(shows(export_context, "records.feedback", "records.copyDone", "success"),
+        "a later copy in history can still replace a prior export failure");
+    build_scene(host.scene, canvas, other, width, height);
+    host.host_activate("settings.export");
+    check(selections == 2 && !export_fake->calls &&
+        shows(other, "settings.export.feedback", "records.exportCancelled", "textSecondary") &&
+        shows(export_context, "records.feedback", "records.exportCancelled", "textSecondary"),
+        "only an explicit picker cancellation replaces failure feedback with a neutral cancellation");
+    export_ui.compact = false;
+    export_ui.records_feedback = "records.copyFailed";
+    build_scene(host.scene, canvas, export_context, width, height);
+    host.host_activate("records.export");
+    check(selections == 3 && !export_fake->calls &&
+        shows(export_context, "records.exportFeedback", "records.exportFailed", "warning") &&
+        !host.scene.find("records.feedback"), "picker failure removes stale copy feedback even without a worker");
+    if (selections != 3) { exporting.shutdown(); return; }
     build_scene(host.scene, canvas, export_context, width, height);
     check(invoke_r11_action(host, L"records.export"), "record export starts through the actual view action with an injected picker");
     wifiruntime::wait_for([&] { return export_fake->started.load(); });
@@ -104,7 +154,8 @@ void verify_record_export_interaction(HWND window, Canvas& canvas, float width, 
     crashexportfixture::wait(exporting);
     build_scene(host.scene, canvas, export_context, width, height);
     const auto* stopped = host.scene.find("records.exportFeedback");
-    check(stopped && stopped->text == T("records.exportCancelled") && host.scene.find("records.export")->text == T("action.exportDiagnostics") &&
+    check(stopped && stopped->text == T("records.exportCancelled") && stopped->color == "textSecondary" &&
+        host.scene.find("records.export")->text == T("action.exportDiagnostics") &&
         !std::filesystem::exists(report_path), "cancelled export restores the export action and states that no report was saved");
     exporting.shutdown();
 }

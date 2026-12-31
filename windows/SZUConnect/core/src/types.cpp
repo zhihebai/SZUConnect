@@ -8,7 +8,7 @@ bool ConnectivityReport::complete_partial() const {
 }
 
 bool ConnectivityReport::website_only_issues() const {
-    return complete_partial() && all_passed();
+    return !websites_deferred && complete_partial() && all_passed();
 }
 
 bool ConnectivityReport::recoverable_partial() const {

@@ -119,11 +119,14 @@ class Policy:
         return before != len(self.holds)
 
     def resume(self):
-        self.holds = []
-        self.candidate_counts = {}
+        if len(self.holds) != 1 or self.holds[0] != Hold("userPaused", None, None, None, "user"):
+            return False
+        self.holds.clear()
         self.consecutive_failures = 0
+        return True
 
     def credentials_changed(self, new_generation):
+        self.consecutive_failures = 0
         self.holds = [h for h in self.holds if h.generation is None or h.generation == new_generation]
         self.candidate_counts = {k: v for k, v in self.candidate_counts.items() if k[1] == new_generation}
 

@@ -249,7 +249,112 @@ inline void tun_attachment_reacquisition_tests(Harness& t) {
     }
 }
 
+inline void repair_guard_tests(Harness& t) {
+    t.begin("journal-repair-on-bound-interface");
+    const auto setup = [&](TunParityFixture& f) {
+        auto path = f.path();
+        path.descriptors = {f.wifi.descriptor};
+        path.physical_candidates = {f.wifi};
+        f.engine->receive_path(path);
+        f.engine->set_probe_mode(ProbeMode::quick);
+        const auto stale = f.engine->manual_login_context();
+        t.check(!f.engine->restore_recovery("{bad") && f.engine->snapshot().recovery_unreadable,
+            "corrupt recovery data blocks admissions");
+        t.check(f.engine->repair_recovery([&](const auto& data) { f.persisted = data; return true; }),
+            "an explicit backup transaction writes the repair marker");
+        t.check(!f.engine->connect(stale, false, [] { return true; }) && !f.engine->resume_auto_login(),
+            "pre-repair intent and ordinary resume cannot bypass the repair marker");
+        f.advance(89);
+        f.engine->connect();
+        t.check(f.base.submissions.empty() && f.engine->snapshot().repair_only() &&
+            f.engine->snapshot().cooldown_remaining.has_value(), "manual login observes the repair cooldown");
+        f.advance(2);
+        f.engine->automatic_round(); f.engine->automatic_round();
+        t.check(f.engine->snapshot().repair_login_allowed() && f.base.submissions.empty(),
+            "even repeated offline evidence cannot submit before manual verification");
+    };
+    for (const auto outcome : {Outcome::security, Outcome::success}) {
+        TunParityFixture f;
+        setup(f);
+        f.base.outcome = outcome;
+        f.base.response = ConnectivityReport::simple(false, false);
+        f.base.response.microsoft.state = EndpointState::redirect;
+        f.base.response.microsoft.campus_area_hint = CampusPortalHint::dormitory;
+        f.base.response.microsoft.authentication_required = true;
+        f.engine->connect(f.engine->manual_login_context(), false, [] { return true; });
+        auto state = f.engine->snapshot();
+        if (outcome == Outcome::security) {
+            t.check(!state.recovery_repaired && state.pause_reason == HoldReason::security &&
+                !state.repair_login_allowed() && !state.can_release_tls && !f.engine->resume_auto_login(),
+                "security failure replaces temporary protection with a real independent security hold");
+        } else {
+            t.check(!state.recovery_repaired && state.online && state.holds.empty() && f.base.submissions.size() == 1,
+                "an offline verified portal may recover once through the bound manual path");
+        }
+    }
+    for (int scenario = 0; scenario < 7; ++scenario) {
+        TunParityFixture f;
+        setup(f);
+        f.base.response = ConnectivityReport::simple(true, false);
+        auto& peer = f.base.response.microsoft;
+        peer.state = scenario == 0 ? EndpointState::timeout : EndpointState::redirect;
+        if (scenario != 0) peer.campus_area_hint = scenario == 1 ? CampusPortalHint::teaching : CampusPortalHint::dormitory;
+        peer.authentication_required = scenario != 2;
+        if (scenario == 3) f.base.proof.dormitory = Discovery::unconfirmed;
+        if (scenario == 4) f.base.outcome = Outcome::rejected;
+        if (scenario == 5) f.base.outcome = Outcome::uncertain;
+        const auto context = f.engine->manual_login_context();
+        f.engine->connect(context, ConnectionEngine::LoginPurpose::standard, [] { return true; });
+        const auto s = f.engine->snapshot();
+        t.check(f.base.modes.back() == ProbeMode::complete && s.probe_mode == ProbeMode::quick &&
+            f.base.submissions.size() == (scenario >= 4 ? 1u : 0u),
+            "only fresh, matching campus evidence permits a single bound manual request without changing quick mode");
+        if (scenario < 4) t.check(s.repair_only(), "a timeout, conflicting area, generic redirect or unproved service keeps protection");
+        if (scenario == 4 || scenario == 5) {
+            const auto reason = scenario == 4 ? HoldReason::credentials : HoldReason::uncertain;
+            t.check(!s.repair_login_allowed() && !f.engine->resume_auto_login() &&
+                std::any_of(s.holds.begin(), s.holds.end(), [reason](const Hold& h) { return h.reason == reason; }),
+                "new rejection or uncertainty is independent of the temporary hold");
+        }
+        if (scenario == 6) t.check(s.online && !s.recovery_repaired && s.holds.empty() && s.cooldown_remaining &&
+            f.base.submissions.front() == f.wifi.interface_key, "only a successful saved-account login lifts the temporary hold");
+    }
+}
+
 inline void tun_parity_tests(Harness& t) {
+    t.begin("temporary-trust-guard");
+    {
+        TunParityFixture f;
+        auto p = f.path();
+        p.physical_candidates = {f.wifi};
+        p.descriptors = {f.wifi.descriptor};
+        f.engine->receive_path(p);
+        t.check(f.engine->trust_current_network(), "grant temporary Wi-Fi trust");
+        auto before = f.engine->snapshot();
+        auto invalid = before;
+        invalid.read_only = true;
+        t.check(!f.engine->revoke_current_trust(invalid), "read-only snapshots cannot revoke");
+        f.engine->revoke_trust();
+        t.check(f.engine->trust_current_network() && !f.engine->revoke_current_trust(before),
+                "regrant on the same network invalidates an old confirmation");
+        const auto renewed = f.engine->snapshot();
+        f.base.during_binding = [&] {
+            t.check(!f.engine->revoke_current_trust(renewed), "revoke must not cancel a running check");
+        };
+        f.engine->check();
+        f.base.during_binding = {};
+        t.check(f.engine->snapshot().trusted, "busy check keeps trust intact");
+        p.physical_candidates = {f.wired};
+        p.descriptors = {f.wired.descriptor};
+        f.engine->receive_path(p);
+        t.check(f.engine->trust_current_network() && !f.engine->revoke_current_trust(renewed),
+                "old Wi-Fi intent does not revoke a wired grant");
+        const auto wired = f.engine->snapshot();
+        t.check(f.engine->revoke_current_trust(wired) && !f.engine->snapshot().trusted &&
+                f.engine->snapshot().remembered && !f.engine->revoke_current_trust(wired),
+                "only the matching temporary grant is revoked, once");
+    }
+    repair_guard_tests(t);
     bound_website_presentation_tests(t);
     tun_attachment_reacquisition_tests(t);
     t.begin("tun-physical-engine-parity");

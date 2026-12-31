@@ -181,9 +181,15 @@ template<class Check> void run_design_parity_runtime_tests(Check& check) {
         wifiruntime::wait_for([&] { return fake->system_calls == 1; });
         fake->changed = true; app.refresh_environment();
         fake->release(1);
-        wifiruntime::wait_for([&] { app.on_changed(); return fake->system_calls >= 2; });
-        check(fake->cancelled == 1 && !app.system_checked_at() && !app.system_checked_mode() && !app.system_connectivity(),
-            "a late system response from the old cable cannot fill the new connection column while its replacement remains pending");
+        wifiruntime::wait_for([&] { app.on_changed(); return fake->returned == 1 && !app.snapshot().busy; });
+        check(fake->system_calls == 1 && fake->cancelled == 1 && !app.system_checked_at() &&
+            !app.system_checked_mode() && !app.system_connectivity(),
+            "a manual-mode refresh invalidates the previous system response without starting a new check");
+        app.check();
+        wifiruntime::wait_for([&] { app.on_changed(); return fake->system_calls == 2; });
+        check(fake->system_calls == 2 && app.system_connectivity_running() && !app.system_checked_at() &&
+            !app.system_checked_mode() && !app.system_connectivity(),
+            "a late response from the old cable cannot fill the new connection column during the requested replacement");
         app.cancel(); fake->release(100); app.shutdown();
     }
     {

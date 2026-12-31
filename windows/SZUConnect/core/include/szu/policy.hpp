@@ -81,7 +81,10 @@ public:
     int next_check_delay(bool constrained, double now, bool paused) const;
 
     // ---- trust (session-scoped, never persisted) ----
-    void authorize() { if (available && foreground) authorized_ = true; }
+    void authorize() {
+        if (available && foreground) { authorized_ = true; ++trust_revision_; }
+    }
+    std::uint64_t trust_revision() const { return trust_revision_; }
     void revoke_authorization() { authorized_ = false; }
     bool authorized() const { return authorized_; }
     void reset_for_path_change();
@@ -115,7 +118,7 @@ public:
                                        std::uint64_t epoch, const LoginAttempt& attempt);
     std::vector<Hold> record_success(CampusArea area, std::optional<std::uint64_t> generation, std::uint64_t epoch);
     bool settle_uncertain();
-    void resume();  // clears every hold and failure counter; keeps the cooldown deadline
+    bool resume();
     void pause_by_user();
     void credentials_changed(std::uint64_t new_generation);
     void path_changed(std::uint64_t new_epoch);
@@ -123,12 +126,15 @@ public:
     const Hold* global_hold(std::optional<std::uint64_t> generation, std::uint64_t epoch) const;
 
 private:
+    friend class ConnectionEngine;
+    bool remove_sole_security_hold();
     std::optional<Operation> active_;
     std::uint64_t next_id_ = 1;
     int failures_ = 0;
     int consecutive_probe_failures_ = 0;
     int stable_rounds_ = 0;
     bool authorized_ = false;
+    std::uint64_t trust_revision_ = 0;
     std::optional<double> not_before_;
     std::optional<AuthenticationScope> accepted_scope_;
     bool accepted_scope_verified_ = false;

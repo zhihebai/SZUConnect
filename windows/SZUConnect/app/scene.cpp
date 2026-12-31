@@ -1,4 +1,6 @@
 #include "scene.hpp"
+#include "szu_kit.hpp"
+#include "compact_controls.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -9,9 +11,53 @@ namespace szu::app {
 
 D2D1_RECT_F inflate(const D2D1_RECT_F& r, float d) { return D2D1::RectF(r.left - d, r.top - d, r.right + d, r.bottom + d); }
 
+Widget& add_signal_line(Builder& b, motion::LineInput input) {
+    Widget signal;
+    signal.kind = Kind::signal;
+    signal.id = "home.signal";
+    constexpr float height = design::size::line_area;
+    const float width = b.left() * 2 + b.width();
+    input.width = width;
+    b.scene_.signal_input = std::move(input);
+    signal.rect = D2D1::RectF(0, b.y(), width, b.y() + height);
+    b.gap(height);
+    return b.add(std::move(signal));
+}
+
+UINT Canvas::update_motion(const Scene& scene, bool visible, bool reduced) {
+    const auto* signal = visible && scene.signal_input ? scene.find("home.signal") : nullptr;
+    if (!signal || signal->layer != scene.top_layer()) {
+        pointer_dirty_ = false;
+        signal_bounds_ = {};
+        signal_motion_.stop();
+        return 0;
+    }
+    auto rect = scene.visible_rect(*signal);
+    rect.bottom = rect.top + 60;
+    if (signal->scrolls) {
+        const auto view = scene.viewport(*signal);
+        rect.left = std::max(rect.left, view.left);
+        rect.top = std::max(rect.top, view.top);
+        rect.right = std::min(rect.right, view.right);
+        rect.bottom = std::min(rect.bottom, view.bottom);
+    }
+    const float scale = dpi_ / 96.0f;
+    signal_bounds_ = {static_cast<LONG>(std::floor(rect.left * scale)), static_cast<LONG>(std::floor(rect.top * scale)),
+                      static_cast<LONG>(std::ceil(rect.right * scale)), static_cast<LONG>(std::ceil(rect.bottom * scale))};
+    const bool shown = !IsRectEmpty(&signal_bounds_);
+    const auto interval = signal_motion_.update(*scene.signal_input, shown, reduced || limit_motion(), motion_clock());
+    // X can move after the vertical spring has settled. No scheduled frame will repaint that change.
+    if (pointer_dirty_ && !interval && shown && hwnd_ && window_target_) InvalidateRect(hwnd_, &signal_bounds_, FALSE);
+    pointer_dirty_ = false;
+    return interval;
+}
+
 namespace {
 bool contains(const D2D1_RECT_F& r, float x, float y) { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
 constexpr float kTarget = tokens::kSizeMinTarget;  // 44 DIP minimum hit target
+float field_visual_height(const Canvas& canvas) {
+    return std::max(tokens::kSizeDesktopInputVisualHeight, canvas.line_height(TextStyle::body) + 2 * tokens::kSpaceXs);
+}
 }  // namespace
 
 // ---------------- Scene ----------------
@@ -25,18 +71,58 @@ const Widget* Scene::find(const std::string& id) const {
 
 D2D1_RECT_F Scene::visible_rect(const Widget& w) const {
     if (!w.scrolls || w.layer >= static_cast<int>(layers.size())) return w.rect;
-    const float dy = layers[static_cast<std::size_t>(w.layer)].scroll;
+    const float dy = pane(w).scroll;
     return D2D1::RectF(w.rect.left, w.rect.top - dy, w.rect.right, w.rect.bottom - dy);
 }
 
+D2D1_POINT_2F Scene::sheet_center() const noexcept {
+    const auto& layer = layers.back();
+    const auto& r = layer.frame.bottom > layer.frame.top ? layer.frame : layer.viewport;
+    return {(r.left + r.right) / 2, (r.top + r.bottom) / 2};
+}
+
+D2D1_RECT_F Scene::sheet_bounds(D2D1_RECT_F r) const noexcept {
+    if (!top_layer() || dialog_in >= 1) return r;
+    const auto center = sheet_center();
+    const auto zoom = sheet_scale();
+    return {center.x + (r.left - center.x) * zoom, center.y + (r.top - center.y) * zoom,
+            center.x + (r.right - center.x) * zoom, center.y + (r.bottom - center.y) * zoom};
+}
+
+bool Scene::contains_widget(const Widget& w, float x, float y) const {
+    if (w.layer > 0 && w.layer == top_layer() && dialog_in < 1) {
+        if (sheet_opacity() < .8f) return false;
+        const auto center = sheet_center();
+        x = center.x + (x - center.x) / sheet_scale();
+        y = center.y + (y - center.y) / sheet_scale();
+    }
+    if (w.layer != top_layer() || (w.scrolls && !contains(viewport(w), x, y)) || w.look.alpha <= .004f)
+        return false;
+    if (!menu && !dialog && w.action && !w.look.readable(w.rect.bottom)) return false;
+    return contains(visible_rect(w), x - w.look.dx, y - w.look.dy);
+}
+
 const Widget* Scene::hit(float x, float y) const {
-    const int top = top_layer();
     for (auto it = widgets.rbegin(); it != widgets.rend(); ++it) {
-        if (it->layer != top || !it->action || !it->enabled) continue;
-        if (it->scrolls && !contains(layers[static_cast<std::size_t>(top)].viewport, x, y)) continue;
-        if (contains(visible_rect(*it), x, y)) return &*it;
+        if (it->action && it->enabled && contains_widget(*it, x, y)) return &*it;
     }
     return nullptr;
+}
+
+const Widget* Scene::field_at(float x, float y) const {
+    for (auto it = widgets.rbegin(); it != widgets.rend(); ++it) {
+        if (it->kind == Kind::field && it->focusable && it->enabled &&
+            it->look.readable(it->rect.bottom) && contains_widget(*it, x, y)) return &*it;
+    }
+    return nullptr;
+}
+
+float Scene::field_right_inset(const Widget& field) const {
+    const auto* eye = field.id == "account.password" ? find("account.show") : nullptr;
+    const bool inset_eye = eye && eye->layer == field.layer && eye->rect.left < field.rect.right;
+    if ((field.compact && field.id == "help.search") || inset_eye)
+        return design::size::icon_button + 4.f;
+    return field.compact ? design::size::field_pad : 12.f;
 }
 
 std::vector<const Widget*> Scene::focus_order() const {
@@ -48,10 +134,12 @@ std::vector<const Widget*> Scene::focus_order() const {
 }
 
 void Scene::clamp_scroll(int layer) {
-    Layer& l = layers[static_cast<std::size_t>(layer)];
-    const float visible = l.viewport.bottom - l.viewport.top;
-    const float max_scroll = std::max(0.0f, l.content_height - visible);
-    l.scroll = std::clamp(l.scroll, 0.0f, max_scroll);
+    const auto limit = [](Layer& l) {
+        const float visible = std::max(0.0f, l.viewport.bottom - l.viewport.top);
+        l.scroll = std::clamp(l.scroll, 0.0f, std::max(0.0f, l.content_height - visible));
+    };
+    limit(layers[static_cast<std::size_t>(layer)]);
+    if (layer == 0 && right_pane) limit(*right_pane);
 }
 
 // ---------------- Builder ----------------
@@ -148,12 +236,13 @@ void Builder::button(std::string id, std::wstring label, ButtonStyle style, std:
     y_ += height;
 }
 
-void Builder::icon_button(std::string id, std::wstring name, std::string icon, std::function<void()> action, bool enabled) {
+void Builder::icon_button(std::string id, std::wstring name, std::string icon, std::function<void()> action, bool enabled, float height) {
+    height = std::max(kTarget, height);
     Widget w; w.kind = Kind::button; w.button = ButtonStyle::plain; w.icon = std::move(icon);
-    w.rect = D2D1::RectF(x_, y_, x_ + std::min(w_, kTarget), y_ + kTarget);
+    w.rect = D2D1::RectF(x_, y_, x_ + std::min(w_, kTarget), y_ + height);
     w.id = std::move(id); w.name = std::move(name); w.role = Role::button;
     w.focusable = true; w.enabled = enabled; w.action = std::move(action);
-    add(std::move(w)); y_ += kTarget;
+    add(std::move(w)); y_ += height;
 }
 
 void Builder::menu_button(std::string id, std::wstring label, std::wstring name, std::function<void()> action, bool enabled) {
@@ -388,7 +477,7 @@ void Builder::selector_row(std::string group, std::wstring leading, std::vector<
 }
 
 void Builder::metadata_text(std::wstring_view value) {
-    constexpr std::wstring_view separator = L" · ";
+    constexpr std::wstring_view separator = L"　";
     if (value.find(separator) == std::wstring_view::npos) { text(value, TextStyle::caption, "textSecondary"); return; }
     const float separator_width = std::ceil(canvas_.measure(separator, TextStyle::caption, 10000).width);
     float x = x_, top = y_, row_height = 0;
@@ -413,11 +502,16 @@ void Builder::metadata_text(std::wstring_view value) {
     y_ = top + row_height;
 }
 
+float Builder::field_height() const {
+    return std::max(kTarget, std::ceil(field_visual_height(canvas_)));
+}
+
 void Builder::field(std::string id, std::wstring label, std::wstring hint, bool secret, bool show_label) {
     if (show_label && !label.empty()) { text(label, TextStyle::body_strong, "textPrimary"); y_ += 6; }
+    const float height = field_height();
     Widget w;
     w.kind = Kind::field;
-    w.rect = D2D1::RectF(x_, y_, x_ + w_, y_ + kTarget);
+    w.rect = D2D1::RectF(x_, y_, x_ + w_, y_ + height);
     w.radius = 8;
     w.id = std::move(id);
     w.role = Role::field;
@@ -425,7 +519,7 @@ void Builder::field(std::string id, std::wstring label, std::wstring hint, bool 
     w.secret = secret;
     w.focusable = true;
     add(std::move(w));
-    y_ += kTarget;
+    y_ += height;
     if (!hint.empty()) {
         y_ += 4;
         text(hint, TextStyle::caption, "textTertiary");
@@ -765,21 +859,39 @@ struct VisualState {
     bool hovered, pressed, focused;
 };
 
-void draw(Canvas& c, const Palette& p, const Widget& w, const D2D1_RECT_F& r, const VisualState& s, float spin) {
+void draw(Canvas& c, const Palette& p, const Widget& w, const D2D1_RECT_F& r, const VisualState& s, float spin,
+          const Scene& scene) {
     const bool hover = s.hovered;
     const bool pressed = s.pressed;
+    if (w.control != CompactControl::none && draw_home_control(c, p, w, r, hover, pressed, spin)) return;
     const float alpha = w.enabled ? 1.0f : 0.45f;
     switch (w.kind) {
         case Kind::panel:
             if (!w.fill.empty()) c.fill_round(r, w.radius, p.role(w.fill));
-            if (!w.border.empty()) c.stroke_round(r, w.radius, p.role(w.border), w.checked ? 2.0f : 1.0f);
+            if (w.id == "tutorial.target" && !w.border.empty() && !p.high_contrast)
+                c.stroke_round(r, w.radius, with_alpha(p.accent, .72f), 1.f);
+            else if (!w.border.empty()) c.stroke_round(r, w.radius, p.role(w.border), w.checked ? 2.0f : 1.0f);
             break;
-        case Kind::text:
-            c.text(w.text, w.style, r, p.role(w.color), w.center);
+        case Kind::text: {
+            auto ink = p.role(w.color);
+            if (p.glass_ink && w.color == "accent")
+                ink = D2D1::ColorF(p.glass_link >> 8);
+            if (!p.high_contrast && (w.color == "warning" || w.color == "danger" || w.color == "success")) {
+                const auto& colors = c.kit(p).colors();
+                const auto color = w.color == "warning" ? colors.warn_text :
+                                   w.color == "danger" ? colors.bad_text : colors.ok_text;
+                ink = D2D1::ColorF(color >> 8, (color & 255u) / 255.f);
+            }
+            if (w.compact && !w.center) c.text_single_line(w.text, w.style, r, ink);
+            else c.text(w.text, w.style, r, ink, w.center);
             break;
+        }
         case Kind::icon:
             if (w.icon == "appBrand") c.app_icon(r);
             else c.icon(w.icon, r, with_alpha(p.role(w.color), alpha));  // tone names are palette roles too
+            break;
+        case Kind::signal:
+            if (scene.signal_input) c.signal(*scene.signal_input, r, p);
             break;
         case Kind::spinner:
             c.icon("loader", r, p.role(w.color), spin);
@@ -876,8 +988,9 @@ void draw(Canvas& c, const Palette& p, const Widget& w, const D2D1_RECT_F& r, co
                     border = p.border_strong;
                     break;
                 case ButtonStyle::plain:
-                    bg = pressed ? p.surface_pressed : hover ? p.surface_muted : D2D1_COLOR_F{0, 0, 0, 0};
-                    fg = w.text.empty() ? p.text_secondary : p.accent;
+                    bg = pressed ? p.surface_pressed : w.checked ? p.accent_surface :
+                        hover ? p.surface_muted : D2D1_COLOR_F{0, 0, 0, 0};
+                    fg = w.text.empty() && !w.checked ? p.text_secondary : p.accent;
                     break;
                 case ButtonStyle::link:
                     fg = hover ? p.accent_hover : p.accent;
@@ -896,7 +1009,7 @@ void draw(Canvas& c, const Palette& p, const Widget& w, const D2D1_RECT_F& r, co
             if (w.button == ButtonStyle::tile) break;
             if (w.text.empty() && !w.icon.empty()) {  // icon-only button (ⓘ): centred glyph
                 const float cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
-                c.icon(w.icon, D2D1::RectF(cx - 9, cy - 9, cx + 9, cy + 9), w.enabled ? p.text_secondary : fg);
+                c.icon(w.icon, D2D1::RectF(cx - 9, cy - 9, cx + 9, cy + 9), fg);
                 break;
             }
             const TextStyle style = w.button == ButtonStyle::link ? TextStyle::body : TextStyle::body_strong;
@@ -977,8 +1090,20 @@ void draw(Canvas& c, const Palette& p, const Widget& w, const D2D1_RECT_F& r, co
         }
         case Kind::field: {
             const bool focused = s.focused;
-            const float inset = std::max(0.0f, (r.bottom - r.top - std::max(tokens::kSizeDesktopInputVisualHeight, c.line_height(TextStyle::body) + 8)) / 2);
+            const float inset = std::max(0.0f, (r.bottom - r.top - field_visual_height(c)) / 2);
             const auto visual = D2D1::RectF(r.left, r.top + inset, r.right, r.bottom - inset);
+            if (w.compact) {                         // 紧凑界面的输入框：底边深线，聚焦时 2 DIP 强调色。文字仍由原来的编辑控件画
+                const float extra = w.group == "passwordWithEye" ? design::size::field_action_space : 0.f;
+                c.kit(p).field({r.left, r.top, r.right - r.left + extra, r.bottom - r.top}, L"", L"", focused,
+                               w.field_error, w.secret, w.enabled ? design::State::rest : design::State::disabled, w.look.on_color);
+                if (scene.paint_fields) {
+                    const auto& shown = w.text.empty() ? w.detail : w.text;
+                    const float line = c.line_height(TextStyle::body), top = r.top + (r.bottom - r.top - line) / 2;
+                    const auto inner = D2D1::RectF(r.left + design::size::field_pad, top, r.right - scene.field_right_inset(w), top + line);
+                    c.text_single_line(shown, TextStyle::body, inner, w.text.empty() ? p.text_secondary : p.text_primary);
+                }
+                break;
+            }
             c.fill_round(visual, tokens::kRadiusSmall, p.surface);
             c.stroke_round(visual, tokens::kRadiusSmall, focused ? p.accent : p.border, focused ? 2.0f : 1.0f);
             break;
@@ -988,7 +1113,19 @@ void draw(Canvas& c, const Palette& p, const Widget& w, const D2D1_RECT_F& r, co
 
 }  // namespace
 
-void paint(Canvas& canvas, const Palette& palette, const Scene& scene, const Interaction& state, float width, float height, float spin) {
+namespace {
+/// 动效偏移后的位置。卡片的底边可以单独走，展开时像长出来
+D2D1_RECT_F moved(D2D1_RECT_F r, const Widget& w) {
+    if (w.control == CompactControl::pill) return r;
+    r.left += w.look.dx;
+    r.right += w.look.dx;
+    r.top += w.look.dy;
+    r.bottom += w.control == CompactControl::card ? w.look.grow : w.look.dy;
+    return r;
+}
+}
+
+void paint(Canvas& canvas, const Palette& base_palette, const Scene& scene, const Interaction& state, float width, float height, float spin, std::optional<D2D1_COLOR_F> background, bool sheet_only) {
     // Resolve feedback through the same top-layer target used by activation.
     const auto target = [&scene](const std::string& id) -> const Widget* {
         const Widget* widget = scene.find(id);
@@ -998,15 +1135,31 @@ void paint(Canvas& canvas, const Palette& palette, const Scene& scene, const Int
     const Widget* pressed = target(state.pressed);
     const Widget* focused = target(state.focused);
     if (focused && !focused->focusable) focused = nullptr;
-    canvas.clear(palette.background);
-    for (int layer = 0; layer <= scene.top_layer(); ++layer) {
-        const Layer& l = scene.layers[static_cast<std::size_t>(layer)];
+    const auto tint = background ? *background : scene.backdrop(base_palette, canvas.has_backdrop());
+    const auto palette = tint.a < 1 && (tint.a > 0 || canvas.has_backdrop()) ? base_palette.on_glass() : base_palette;
+    const bool tool = !scene.menu && !scene.dialog && !scene.flyout && !scene.panel;
+    if (!sheet_only) canvas.clear(tint, tool && !palette.high_contrast && tint.a > 0 && tint.a < 1);
+    for (int layer = sheet_only ? 1 : 0; layer <= scene.top_layer(); ++layer) {
+        const auto& base = scene.layers[static_cast<std::size_t>(layer)];
         if (layer > 0) {
+            // 遮罩盖住整个窗口，连选项卡和标题栏一起变暗：它们这时确实点不到
+            const bool leading = layer == scene.top_layer();
+            canvas.set_zoom(1, {});
             canvas.set_scroll(0);
-            canvas.fill_rect(D2D1::RectF(0, scene.chrome_height, width, height), D2D1::ColorF(0, 0, 0, palette.dark ? 0.55f : 0.32f));
+            auto scrim = palette.high_contrast ? D2D1::ColorF(0, 0, 0, .3f) : palette.role("panelScrim");
+            if (leading) scrim.a *= scene.smoke_in;
+            canvas.fill_rect(D2D1::RectF(0, 0, width, height), scrim);
+            if (leading && scene.dialog_in < 1) {
+                canvas.set_zoom(scene.sheet_scale(), scene.sheet_center());
+                canvas.set_opacity(scene.sheet_opacity());
+                canvas.kit(palette).set_alpha(scene.sheet_opacity());
+            }
         }
-        for (int pass = 0; pass < 2; ++pass) {  // fixed chrome first, then the scrolled content clipped to its viewport
-            const bool scrolled = pass == 1;
+        const bool split = layer == 0 && scene.right_pane;
+        for (int pass = 0; pass < (split ? 3 : 2); ++pass) {
+            const bool scrolled = pass > 0;
+            const bool right = pass == 2;
+            const auto& l = right ? *scene.right_pane : base;
             if (scrolled) {
                 canvas.set_scroll(0);
                 canvas.push_clip(l.viewport);
@@ -1015,38 +1168,92 @@ void paint(Canvas& canvas, const Palette& palette, const Scene& scene, const Int
                 canvas.set_scroll(0);
             }
             for (const Widget& w : scene.widgets) {
-                if (w.layer != layer || w.scrolls != scrolled) continue;
-                if (scrolled) {
+                if (w.layer != layer || w.scrolls != scrolled || (scrolled && w.right_pane != right)) continue;
+                if (scrolled || canvas.partial_frame()) {
                     // Clipping prevents pixels outside the viewport, but does not
                     // avoid DirectWrite layout work. Keep focus strokes and glyph
                     // overhang near the edge, and retain intersecting large panels.
-                    const auto visible = inflate(scene.visible_rect(w), 4.0f);
-                    if (visible.right < l.viewport.left || visible.left > l.viewport.right ||
-                        visible.bottom < l.viewport.top || visible.top > l.viewport.bottom) continue;
+                    auto visible = inflate(moved(scene.visible_rect(w), w), 4.0f);
+                    if (w.kind == Kind::signal) visible.bottom = visible.top + 68;
+                    if (canvas.outside_damage(visible)) continue;
+                    if (scrolled && (visible.right < l.viewport.left || visible.left > l.viewport.right ||
+                        visible.bottom < l.viewport.top || visible.top > l.viewport.bottom)) continue;
                 }
                 const VisualState feedback{&w == hovered, &w == hovered && &w == pressed, &w == focused};
-                draw(canvas, palette, w, w.rect, feedback, spin);
+                const auto place = moved(w.rect, w);
+                if (w.look.clip_bottom <= place.top) continue;
+                const bool faint = w.look.alpha < 1 && !(layer > 0 && scene.dialog_in < 1);
+                if (faint) {
+                    if (w.look.alpha <= .004f) continue;
+                    canvas.set_opacity(w.look.alpha);
+                    canvas.kit(palette).set_alpha(w.look.alpha);
+                }
+                // 延用当前滚动变换和外层裁切。只截取正在展开的下沿，不改变文字排版。
+                const bool cropped = w.look.clip_bottom < place.bottom + 4.f;
+                if (cropped) canvas.push_clip({0, place.top - 4.f, width, w.look.clip_bottom});
+                draw(canvas, palette, w, place, feedback, spin, scene);
+                if (faint) {
+                    canvas.set_opacity(1);
+                    canvas.kit(palette).set_alpha(1);
+                }
                 if (feedback.focused && w.kind != Kind::field) {
-                    if (info_button(w)) {
+                    if (w.kind == Kind::signal) {
+                        // The line spans the client and starts at the viewport edge.
+                        const auto ring = D2D1::RectF(w.rect.left + 8, w.rect.top + 3, w.rect.right - 8, w.rect.bottom - 3);
+                        canvas.stroke_round(ring, 6, palette.high_contrast ? palette.text_primary : palette.focus_ring,
+                                            tokens::kSizeFocusRingWidth);
+                    } else if (info_button(w)) {
                         const float size = tokens::kSizeIconSmall + 2 * tokens::kSpaceXs;
-                        canvas.stroke_round(centered_square(w.rect, size), size / 2, palette.focus_ring, tokens::kSizeFocusRingWidth);
+                        canvas.stroke_round(centered_square(place, size), size / 2, palette.focus_ring, tokens::kSizeFocusRingWidth);
+                    } else if (w.control != CompactControl::none) {
+                        // 焦点框贴着看得见的控件，不贴着放大过的点击区域
+                        design::Rect ring{place.left, place.top, place.right - place.left, place.bottom - place.top};
+                        float radius = design::size::control_radius;
+                        if (w.control == CompactControl::switch_state || w.control == CompactControl::switch_left ||
+                            w.control == CompactControl::switch_right) {
+                            const float x = w.control == CompactControl::switch_left ? ring.x : ring.right() - design::size::toggle_w;
+                            ring = {x, ring.y + (ring.h - design::size::toggle_h) / 2, design::size::toggle_w, design::size::toggle_h};
+                            radius = design::size::toggle_h / 2;
+                        } else if (w.control == CompactControl::row_button) {
+                            ring = ring.inset(4);
+                        } else if (w.group == "caption") {
+                            ring = ring.inset(4);
+                        }
+                        canvas.kit(palette).focus_ring(ring, radius);
                     } else {
-                        canvas.stroke_round(inflate(w.rect, 3), w.radius + 3, palette.focus_ring, tokens::kSizeFocusRingWidth);
+                        canvas.stroke_round(inflate(place, 3), w.radius + 3, palette.focus_ring, tokens::kSizeFocusRingWidth);
                     }
                 }
+                if (cropped) canvas.pop_clip();
             }
             if (scrolled) {
                 canvas.set_scroll(0);
                 canvas.pop_clip();
             }
         }
-        // Thin scroll indicator when the layer content overflows.
-        const float visible = l.viewport.bottom - l.viewport.top;
-        if (l.content_height > visible + 1 && visible > 0) {
+        const auto scrollbar = [&](const Layer& l) {
+            const float visible = l.viewport.bottom - l.viewport.top;
+            if (scene.resizing || l.content_height <= visible + 1 || visible <= 0) return;
             const float ratio = visible / l.content_height;
             const float bar_h = std::min(visible, std::max(32.0f, visible * ratio));
             const float top = l.viewport.top + (visible - bar_h) * (l.scroll / (l.content_height - visible));
-            canvas.fill_round(D2D1::RectF(l.viewport.right - 6, top, l.viewport.right - 2, top + bar_h), 2, palette.border_strong);
+            const float wide = scene.scroll_hot, right = l.viewport.right - 3;
+            canvas.kit(palette).fill({right - 3 - 3 * wide, top + 2, 3 + 3 * wide, bar_h - 4}, 1.5f + 1.5f * wide, canvas.kit(palette).colors().text3);
+        };
+        scrollbar(base);
+        if (split) {
+            const auto& right = scene.right_pane->viewport;
+            const float top = right.top;
+            const float bottom = std::min(base.viewport.bottom, right.bottom);
+            if (bottom > top)
+                canvas.fill_rect({right.left, top, right.left + 1, bottom}, palette.border);
+            scrollbar(*scene.right_pane);
+        }
+        if (layer > 0) {
+            canvas.set_zoom(1, {});
+            canvas.set_opacity(1);
+            canvas.kit(palette).set_alpha(1);
+            canvas.set_scroll(0);
         }
     }
 }

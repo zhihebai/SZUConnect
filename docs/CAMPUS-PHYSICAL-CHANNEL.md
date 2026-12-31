@@ -73,4 +73,4 @@ Windows CMake 使用固定 libcurl 源码、静态运行库和 Schannel，不附
 
 Windows 网络共享会启用接口转发；物理出口启用转发或弱主机发送时，TUN 可能重新接管已绑定的连接。应用只读双采样所选接口的相关标志，给出兼容性提示。标志不参与物理租约、网络记忆或认证资格判断，也不自动修改。未读到、两次不一致或绑定已变化时显示未知。匿名报告仅保留固定状态枚举。
 
-参考接口：[源接口绑定](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-ip-socket-options) · [网卡状态](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/ns-netioapi-mib_if_row2) · [套接字回调](https://curl.se/libcurl/c/CURLOPT_OPENSOCKETFUNCTION.html) · [发送前回调](https://curl.se/libcurl/c/CURLOPT_PREREQFUNCTION.html)
+参考接口：[源接口绑定](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-ip-socket-options)、[网卡状态](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/ns-netioapi-mib_if_row2)、[套接字回调](https://curl.se/libcurl/c/CURLOPT_OPENSOCKETFUNCTION.html)、[发送前回调](https://curl.se/libcurl/c/CURLOPT_PREREQFUNCTION.html)

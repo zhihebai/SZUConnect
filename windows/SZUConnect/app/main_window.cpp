@@ -1,11 +1,14 @@
 #include "main_window.hpp"
+#include "../tests/compact_hidden_access_checks.hpp"
 
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <imm.h>
 #include <oleacc.h>
 #include <windowsx.h>
 #include <wrl/client.h>
 #include <wingdi.h>
+#include <wtsapi32.h>
 
 #include <algorithm>
 #include <chrono>
@@ -13,15 +16,26 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 #include "../resources/resource.h"
 #include "installation.hpp"
+#include "compact_motion.hpp"
+#include "compact_home.hpp"
+#include "compact_history.hpp"
+#include "compact_settings.hpp"
+#include "compact_status.hpp"
+#include "record_feedback.hpp"
+#include "dialog_window.hpp"
+#include "menu_flyout.hpp"
 #include "license_documents.hpp"
 #include "shared_copy.hpp"
 #include "shared_icons.hpp"
 #include "shared_tokens.hpp"
+#include "szu_kit.hpp"
 #include "szu/win/system.hpp"
 #include "text_rendering_policy.hpp"
+#include "window_frame.hpp"
 
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "comctl32.lib")
@@ -31,6 +45,39 @@
 namespace szu::app {
 
 namespace {
+constexpr UINT_PTR kTimerExpiry = 13;
+constexpr UINT_PTR kTimerPaintRetry = 15;
+constexpr UINT_PTR kTimerHistory = 16;
+constexpr UINT_PTR kTimerRenderer = 17;
+bool needs_wide_page(const UiState& ui) {
+    return ui.page == Page::settings || !ui.overlays.empty();
+}
+
+SIZE tool_size(const UiState& ui) {
+    if (ui.tool == "about") return {design::size::about_width, design::size::about_height};
+    if (ui.tool == "help") return {design::size::help_width, design::size::help_height};
+    if (ui.tool == "proxyAssistant") return {design::size::direct_width, design::size::direct_height};
+    return {CompactWindow::utility_width, CompactWindow::utility_height};
+}
+
+EngineSnapshot menu_state(const AppController& app) {
+    auto s = app.snapshot();
+    s.busy = s.busy || app.system_connectivity_running() || app.wifi_searching();
+    return s;
+}
+
+bool compact_shortcut(WPARAM key) {
+    if (GetKeyState(VK_CONTROL) >= 0 || GetKeyState(VK_MENU) < 0) return false;
+    return key == 'Q' || key == 'R' || key == 'F' || key == 'I' || key == 'W' || key == 'L' ||
+           key == 'Y' || key == VK_OEM_COMMA || (key >= '1' && key <= '3');
+}
+
+POINT tray_fallback(const Tray& tray, WPARAM position, UINT event) {
+    POINT point{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
+    if (!tray.version4() || event == NIN_KEYSELECT || (point.x == -1 && point.y == -1)) GetCursorPos(&point);
+    return point;
+}
+
 std::wstring window_text(HWND edit) {
     const int length = GetWindowTextLengthW(edit);
     std::wstring text(static_cast<std::size_t>(length) + 1, L'\0');
@@ -46,13 +93,12 @@ MainWindow::MainWindow(HINSTANCE instance, bool read_only, bool background, bool
 MainWindow::~MainWindow() {
     if (hwnd_ && IsWindow(hwnd_)) DestroyWindow(hwnd_);
     if (edit_font_) DeleteObject(edit_font_);
-    if (edit_brush_) DeleteObject(edit_brush_);
 }
 
 bool MainWindow::create() {
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof wc;
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = &MainWindow::window_proc;
     wc.hInstance = instance_;
     wc.hIcon = LoadIconW(instance_, MAKEINTRESOURCEW(IDI_APP));
@@ -63,14 +109,14 @@ bool MainWindow::create() {
     if (!RegisterClassExW(&wc)) return false;
     const int dpi = static_cast<int>(GetDpiForSystem());
     std::wstring title = win::widen(copy::text("app.name"));
-    if (read_only_) title += L" · " + win::widen(copy::text("settings.readOnlyMode"));
-    hwnd_ = CreateWindowExW(0, wc.lpszClassName, title.c_str(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
-                            MulDiv(static_cast<int>(tokens::kSizeWindowsDefaultClientWidth), dpi, 96), MulDiv(static_cast<int>(tokens::kSizeWindowsDefaultClientHeight), dpi, 96), nullptr,
+    if (read_only_) title += L"（" + win::widen(copy::text("settings.readOnlyMode")) + L"）";
+    hwnd_ = CreateWindowExW(0, wc.lpszClassName, title.c_str(), CompactWindow::host_style, 0, 0,
+                            MulDiv(CompactWindow::width, dpi, 96), MulDiv(CompactWindow::height, dpi, 96), nullptr,
                             nullptr, instance_, this);
     return hwnd_ != nullptr;
 }
 
-void MainWindow::show() { present_window(false); }
+void MainWindow::show() { show_from_shell(false); }
 
 int MainWindow::run() {
     MSG message{};
@@ -97,1304 +143,158 @@ LRESULT CALLBACK MainWindow::window_proc(HWND hwnd, UINT message, WPARAM wparam,
     return DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
-bool MainWindow::size_for_client(float width, float height) {
-    RECT bounds{0, 0, MulDiv(static_cast<int>(width), static_cast<int>(dpi_), 96),
-        MulDiv(static_cast<int>(height), static_cast<int>(dpi_), 96)};
-    if (!AdjustWindowRectExForDpi(&bounds, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, FALSE, 0, static_cast<UINT>(dpi_))) return false;
-    bounds.top = 0; // Client toolbar replaces the caption; native side/bottom borders stay.
+bool MainWindow::size_for_client() {
+    const SIZE client = owner_ ? tool_size(ui_) : SIZE{CompactWindow::width, CompactWindow::height};
+    const auto size = CompactWindow::outer_size(hwnd_, static_cast<UINT>(dpi_), client.cx, client.cy);
     MONITORINFO monitor{}; monitor.cbSize = sizeof monitor;
-    if (!GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
+    if (!GetMonitorInfoW(MonitorFromWindow(owner_ ? owner_->hwnd_ : hwnd_, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
     const RECT& work = monitor.rcWork;
-    const int margin = MulDiv(8, static_cast<int>(dpi_), 96);
+    const int margin = MulDiv(CompactWindow::inset, static_cast<int>(dpi_), 96);
     const int available_w = std::max(1, static_cast<int>(work.right - work.left) - 2 * margin);
     const int available_h = std::max(1, static_cast<int>(work.bottom - work.top) - 2 * margin);
-    const int outer_w = std::min(static_cast<int>(bounds.right - bounds.left), available_w);
-    const int outer_h = std::min(static_cast<int>(bounds.bottom - bounds.top), available_h);
+    const int outer_w = std::min(static_cast<int>(size.cx), available_w);
+    const int outer_h = std::min(static_cast<int>(size.cy), available_h);
     const int x = static_cast<int>(work.left) + (static_cast<int>(work.right - work.left) - outer_w) / 2;
     const int y = static_cast<int>(work.top) + (static_cast<int>(work.bottom - work.top) - outer_h) / 2;
     return SetWindowPos(hwnd_, nullptr, x, y, outer_w, outer_h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) != FALSE;
 }
 
+bool MainWindow::resize_for_page() {
+    if (compact_window_.placing()) return true;
+    if (!owner_) compact_window_.prepare(hwnd_, ui_.anchored, needs_wide_page(ui_));
+    return false;
+}
+
+void MainWindow::toggle_panel_width() {
+    if (owner_ || ui_.anchored || needs_wide_page(ui_) || compact_window_.dragging()) return;
+    if (IsZoomed(hwnd_)) {
+        SendMessageW(hwnd_, WM_SYSCOMMAND, SC_RESTORE, 0);
+        return;
+    }
+    const bool expand = width_dip() < CompactWindow::split_width ||
+        width_dip() <= static_cast<float>(compact_window_.panel_width()) + 1.f;
+    compact_window_.toggle_width(hwnd_, expand);
+    if (!ui_.auto_login_prompt) {
+        if (expand && !ui_.advanced_network && ui_.page != Page::records) return navigate_compact("showRecords");
+        if (!expand) return navigate_compact("home");
+    }
+    request_rebuild();
+}
+
+int MainWindow::compact_content_height(const Scene& scene, const UiState& ui, bool tool) {
+    const bool expanded = !tool && !ui.auto_login_prompt && (ui.page == Page::records || ui.advanced_network);
+    const auto& page = scene.layers.front();
+    const int footer = static_cast<int>(std::ceil(scene.compact_footer_height));
+    int measured = static_cast<int>(std::ceil(scene.content_bottom() + scene.compact_footer_height));
+    if (ui.page == Page::settings) return std::max(240, measured);
+    if (tool) {
+        if (ui.tool == "about") measured = std::max(240, measured);
+        else if (ui.tool == "help") measured = static_cast<int>(tool_size(ui).cy);
+        else measured = std::clamp(measured, static_cast<int>(tool_size(ui).cy), CompactWindow::utility_limit);
+    } else if (expanded && (ui.page == Page::records || scene.right_pane)) {
+        const int top = static_cast<int>(std::ceil(page.viewport.top - scene.compact_history_bar.height));
+        measured = std::min(measured, top + CompactWindow::list_height + CompactWindow::list_toolbar + footer);
+    }
+    return measured;
+}
+
+void MainWindow::fit_compact_window() {
+    if (compact_window_.placing() || scene_.layers.empty() || !ui_.overlays.empty()) return;
+    const bool fit_page = ui_.page == Page::settings;
+    const bool expanded = !owner_ && !ui_.auto_login_prompt && (ui_.page == Page::records || ui_.advanced_network);
+    auto& page = scene_.layers.front();
+    const int measured = compact_content_height(scene_, ui_, owner_ != nullptr);
+    const bool animate = !ui_.tutorial_visible && !restore_attached_ && (!offline_smoke_ || exercise_controls_ || (owner_ && owner_->exercise_popup_)) &&
+        !visuals_paused() && !reduce_motion_ &&
+        !palette_.high_contrast && !limit_motion();
+    // A background check can add or remove station labels while the panel is
+    // opening. Keep one projection and fit the latest height at handoff.
+    popup_refit_ = !fit_page && ui_.anchored && popup_.ready() && tray_transition_.opening() &&
+        !ui_.auto_login_prompt && !ui_.history_searching;
+    if (fit_page) {
+        const CompactWindow::PageLayout layout{
+            ui_.tutorial_visible ? ui_.tutorial_step : 0, ui_.page == Page::settings ? ui_.settings_tab : -1,
+            scene_.find("account.account") != nullptr, ui_.settings_guard_expanded, canvas_.text_rendering_info().text_scale};
+        compact_window_.fit_page(hwnd_, layout, measured, composing_ || !edit_id(GetFocus()).empty(),
+                                 animate && !composing_ && owner_ != nullptr);
+    } else if (!popup_refit_)
+        compact_window_.fit_content(hwnd_, ui_.anchored, expanded, measured, animate);
+    page.viewport.bottom = std::max(page.viewport.top, height_dip() - scene_.compact_footer_height);
+    // 高度略有不足时，优先缩小底部留白，避免出现滚动条。
+    if (const float spill = page.content_height - (page.viewport.bottom - page.viewport.top);
+        owner_ && !fit_page && spill > 0 && spill <= 16)
+        page.content_height -= spill;
+    if (scene_.right_pane) scene_.right_pane->viewport.bottom = page.viewport.bottom;
+    fit_compact_station_group(scene_, height_dip(), compact_window_.resizing());
+    scene_.clamp_scroll(0);
+}
+
 bool MainWindow::on_created() {
+    // Only the non-editing tray host receives focus on every open. Native
+    // EDIT children keep their own input contexts, including history search.
+    if (!owner_) ImmAssociateContext(hwnd_, nullptr);
     smoke_result_.window_created = true;
     dpi_ = static_cast<float>(GetDpiForWindow(hwnd_));
-    if (!size_for_client(tokens::kSizeWindowsDefaultClientWidth, tokens::kSizeWindowsDefaultClientHeight)) {
+    if (!size_for_client()) {
         smoke_result_.failure = "initialWindowSizingFailed"; exit_code_ = 1; return false;
     }
     if (!canvas_.init() || !canvas_.attach(hwnd_, dpi_)) { smoke_result_.failure = "canvasInitializationFailed"; exit_code_ = 1; return false; }
     smoke_result_.canvas_initialized = true;
-    app_ = std::make_unique<AppController>(hwnd_, offline_smoke_ ? RuntimeMode::offlineSmoke : read_only_ ? RuntimeMode::observeOnly : RuntimeMode::normal);
+    if (owner_) app_ = owner_->app_;
+    else app_ = std::make_shared<AppController>(hwnd_, offline_smoke_ ? RuntimeMode::offlineSmoke : read_only_ ? RuntimeMode::observeOnly : RuntimeMode::normal);
     ctx_.reset(new ViewContext{*app_, ui_, hwnd_, [this] { request_rebuild(); }, [this](const std::string& name) { open_overlay(name); },
                                [this] { close_overlay(); },
                                [this](const std::string& id) {
                                    ui_.copied = id;
-                                   SetTimer(hwnd_, kTimerFeedback, 2000, nullptr);
-                               }});
+                                   ui_.copy_notice = id == "network.more" || id == "network.copy.failed"
+                                       ? UiState::CopyNotice::network : UiState::CopyNotice::none;
+                                   SetTimer(hwnd_, kTimerFeedback, id.starts_with("update.") ? 6000 : 2000, nullptr);
+                               }, owner_ ? &owner_->ui_ : nullptr, [this](int step) { show_tutorial_step(step); },
+                               [this] { finish_tutorial(true); }});
     access_ = std::make_unique<Accessibility>(*this);
+    if (owner_) {
+        if (!offline_smoke_ && !read_only_ && ui_.tool == "settings") {
+            ctx_->install_update = [this](const std::wstring& shown, std::uint64_t offer) {
+                if (!owner_->updates_ || !host_interactive() || activation_id_ != "settings.updates.install") return;
+                auto& service = *owner_->updates_;
+                const auto& state = service.state();
+                if (state.available && state.can_install && !state.checking && !state.installing &&
+                    state.offer_id == offer && win::widen(state.version) == shown) {
+                    ui_.copied.clear();
+                    service.install(win::narrow(shown));
+                }
+                owner_->refresh_windows();
+            };
+        }
+        apply_theme();
+        return true;
+    }
     app_->start();
+    initial_guide_ = !offline_smoke_ && app_->should_start_tutorial();
+    if (initial_guide_) ui_.home_form_offered = true;
     apply_theme();
+    if (!read_only_ && !offline_smoke_) {
+        updates_ = std::make_unique<UpdateService>(hwnd_, false);
+        sync_updates();
+    }
     taskbar_created_ = RegisterWindowMessageW(L"TaskbarCreated");
     if (!offline_smoke_) {
+        tray_.bind(*app_);
+        update_tray(true);
         tray_.add(hwnd_, instance_);
         power_ = RegisterSuspendResumeNotification(hwnd_, DEVICE_NOTIFY_WINDOW_HANDLE);
-    }
-    if (app_->settings().tutorial == "none" && !background_ && !read_only_ && !offline_smoke_) {
-        ui_.tutorial_visible = true; ui_.tutorial_entered_at = AppController::wall_now();
+        watch_visibility();
+        if (background_ && !read_only_ && popup_motion_allowed())
+            SetTimer(hwnd_, kTimerRenderer, 240, nullptr);
     }
     rebuild();
     update_tray();
     if (offline_smoke_) {
-        prepare_smoke_scene();
-        if (!smoke_result_.failure.empty()) { exit_code_ = 1; return false; }
+        ui_.home_form_offered = true;
         if (!SetTimer(hwnd_, 20, static_cast<UINT>(smoke_timeout_ms_), nullptr)) { smoke_result_.failure = "deadlineTimerFailed"; exit_code_ = 1; return false; }
         app_->connect();
     }
     return true;
-}
-
-void MainWindow::smoke_step() {
-    if (!offline_smoke_ || !app_) return;
-    if (smoke_result_.failure.empty() && (!app_->fake_auth_passed() || app_->snapshot().busy)) return;
-    if (!smoke_result_.failure.empty() || smoke_capture_stage_ == kSmokeFrameLabels.size()) {
-        if (smoke_result_.failure.empty() && (!smoke_result_.visual_unavailable.empty() ||
-            smoke_result_.visual_frames.size() != kSmokeFrameLabels.size())) smoke_result_.failure = "visualCaptureIncomplete";
-        if (smoke_result_.failure.empty() && !access_->verify_retained_provider_disconnect()) smoke_result_.failure = "uiaDisconnectFailed";
-        exit_code_ = smoke_result_.failure.empty() ? 0 : 1; quitting_ = true; DestroyWindow(hwnd_); return;
-    }
-    if (!smoke_capture_ready_) return;
-    smoke_capture_ready_ = false;
-    capture_smoke_frame(kSmokeFrameLabels[smoke_capture_stage_]);
-    if (!smoke_result_.failure.empty()) { PostMessageW(hwnd_, WM_APP + 10, 0, 0); return; }
-    ++smoke_capture_stage_;
-    if (smoke_capture_stage_ < kSmokeFrameLabels.size()) prepare_smoke_scene();
-    else PostMessageW(hwnd_, WM_APP + 10, 0, 0);
-    if (!smoke_result_.failure.empty()) PostMessageW(hwnd_, WM_APP + 10, 0, 0);
-}
-
-void MainWindow::prepare_smoke_scene() {
-    if (!offline_smoke_ || !app_ || !app_->offline_smoke()) return;
-    // Only the isolated test window changes. Default is a 500-DIP client;
-    // actual client dimensions are recorded. Text150 is text size, never a DPI claim.
-    constexpr Page pages[]{Page::connection, Page::records, Page::settings, Page::settings,
-        Page::connection, Page::records, Page::settings, Page::connection,
-        Page::connection, Page::settings, Page::connection, Page::connection,
-        Page::settings, Page::settings, Page::settings,
-        Page::settings, Page::settings, Page::settings, Page::settings,
-        Page::connection, Page::connection, Page::records, Page::connection, Page::connection};
-    static_assert(sizeof pages / sizeof pages[0] == kSmokeFrameLabels.size());
-    if (smoke_capture_stage_ >= kSmokeFrameLabels.size()) return;
-    ui_.page = pages[smoke_capture_stage_];
-    ui_.show_password = false;
-    ui_.account_expanded = smoke_capture_stage_ == 7;
-    ui_.websites_expanded = smoke_capture_stage_ == 7 || smoke_capture_stage_ == 19 || smoke_capture_stage_ == 20;
-    ui_.overlays = smoke_capture_stage_ >= 15 && smoke_capture_stage_ <= 18 ? std::vector<std::string>{"help"} :
-        smoke_capture_stage_ >= 12 && smoke_capture_stage_ <= 14 ? std::vector<std::string>{"about"} : std::vector<std::string>{};
-    ui_.expanded_help_faq = smoke_capture_stage_ == 16 ? std::vector<std::string>{"wifi"} : std::vector<std::string>{};
-    ui_.help_quick_start_expanded = smoke_capture_stage_ == 17 || smoke_capture_stage_ == 18;
-    ui_.advanced_network = smoke_capture_stage_ == 19 || smoke_capture_stage_ == 20;
-    ui_.showing_samples = smoke_capture_stage_ == 21;
-    ui_.selected_sample_key.clear();
-    ui_.failures_only = false;
-    ui_.search.clear();
-    ui_.home_focus = smoke_capture_stage_ == 7 ? "home.account" : "";
-    for (auto& layer : scene_.layers) layer.scroll = 0;
-    smoke_dark_ = smoke_capture_stage_ == 8 || smoke_capture_stage_ == 9;
-    smoke_text_scale_ = smoke_capture_stage_ == 10 || smoke_capture_stage_ == 14 || smoke_capture_stage_ == 18 || smoke_capture_stage_ == 20 || smoke_capture_stage_ == 23 ? 1.5f : 1.0f;
-    apply_theme();
-    const auto is_wide = [](std::size_t stage) { return stage >= 4 && stage <= 6; };
-    // At 200% DPI, the full-height BMP set exceeds the retained-image budget.
-    // Shorten only this isolated test viewport; keep the real DPI and glyph pixels.
-    std::size_t planned_pixel_width = 0;
-    for (std::size_t stage = 0; stage < kSmokeFrameLabels.size(); ++stage) {
-        const int width = static_cast<int>(is_wide(stage) ? tokens::kSizeWindowDefaultWidth : tokens::kSizeWindowsDefaultClientWidth);
-        planned_pixel_width += static_cast<std::size_t>(MulDiv(width, static_cast<int>(dpi_), 96));
-    }
-    const auto height_pixels = (kSmokeBitmapBudgetBytes - kSmokeBitmapHeaderBytes * kSmokeFrameLabels.size()) / (4 * planned_pixel_width);
-    const float capture_height = std::min(tokens::kSizeWindowsDefaultClientHeight,
-        std::floor(static_cast<float>(height_pixels) * 96.0f / dpi_));
-    const bool wide = is_wide(smoke_capture_stage_);
-    // One accessible-text scene uses the narrow client to exercise the text-only
-    // tier even when the operating system's caption metrics are slightly smaller.
-    const float capture_width = smoke_capture_stage_ == 10 ? 480.0f :
-        wide ? tokens::kSizeWindowDefaultWidth : tokens::kSizeWindowsDefaultClientWidth;
-    if (!size_for_client(capture_width, capture_height)) {
-        smoke_result_.failure = "captureResizeUnavailable"; return;
-    }
-    rebuild(true);
-    if (smoke_capture_stage_ == 19) {
-        // The network disclosure owns only connection information. Website
-        // settings remain available in their own card while it is closed.
-        const auto* outer = scene_.find("network.disclosure");
-        if (!outer || !outer->action) { smoke_result_.failure = "networkDisclosureActionMissing"; return; }
-        const auto collapse = outer->action; collapse();
-        if (ui_.advanced_network || scene_.find("network.environment.access") || scene_.find("network.environment.campusService") ||
-            !scene_.find("internet.strategy.heading") || !scene_.find("internet.strategy.scope") ||
-            !scene_.find("internet.strategy.0") || !scene_.find("internet.strategy.1")) {
-            smoke_result_.failure = "networkDisclosureDidNotCollapse"; return;
-        }
-        const auto* closed = scene_.find("network.disclosure");
-        if (!closed || !closed->action) { smoke_result_.failure = "networkDisclosureActionMissing"; return; }
-        const auto reopen = closed->action; reopen();
-        if (!ui_.advanced_network || !scene_.find("network.environment.access") || !scene_.find("network.environment.campusService") ||
-            !scene_.find("internet.strategy.heading") || scene_.find("network.technical") || scene_.find("network.technical.summary")) {
-            smoke_result_.failure = "networkDetailsDidNotExpandInline"; return;
-        }
-    }
-    if (smoke_capture_stage_ == 21) {
-        std::vector<std::string> ribbon_ids;
-        for (const auto& widget : scene_.widgets)
-            if (widget.focusable && widget.id.starts_with("records.cell.")) ribbon_ids.push_back(widget.id);
-        if (ribbon_ids.size() < 2) { smoke_result_.failure = "recordsSelectionFixtureUnavailable"; return; }
-        const auto selection_is = [this](const std::string& key) {
-            std::vector<std::string> ids;
-            int selected = 0, details = 0;
-            for (const auto& widget : scene_.widgets) {
-                if (!widget.focusable) continue;
-                if (widget.id.empty() || std::find(ids.begin(), ids.end(), widget.id) != ids.end()) return false;
-                ids.push_back(widget.id);
-                if (widget.id.starts_with("records.cell.") && widget.checked) {
-                    ++selected;
-                    if (widget.id != key) return false;
-                }
-                details += widget.id == "records.detail.close";
-            }
-            return ui_.selected_sample_key == key && selected == (key.empty() ? 0 : 1) && details == (key.empty() ? 0 : 1);
-        };
-        const auto click_sample = [this](const std::string& id) {
-            const auto* sample = scene_.find(id);
-            if (!sample || !sample->action) return false;
-            const auto click = sample->action; click();
-            return true;
-        };
-        // Different samples can share timestamps; each target must select itself
-        // exclusively, and clicking it again must remove the single details panel.
-        if (!click_sample(ribbon_ids[0]) || !selection_is(ribbon_ids[0]) ||
-            !click_sample(ribbon_ids[1]) || !selection_is(ribbon_ids[1]) ||
-            !click_sample(ribbon_ids[1]) || !selection_is({}) ||
-            !click_sample(ribbon_ids[1]) || !selection_is(ribbon_ids[1])) {
-            smoke_result_.failure = "recordsSelectionIdentityInvalid"; return;
-        }
-    }
-    if (smoke_capture_stage_ == 3 || smoke_capture_stage_ == 13 || smoke_capture_stage_ == 17) scroll_by(1.0e6f);
-    if (smoke_capture_stage_ == 16) if (const auto* faq = scene_.find("help.faq.wifi")) scroll_into_view(*faq);
-    if (ui_.advanced_network) if (const auto* network = scene_.find("network.comparison.heading")) scroll_into_view(*network);
-    if (smoke_capture_stage_ == 21) if (const auto* close = scene_.find("records.detail.close")) scroll_into_view(*close);
-    if (smoke_capture_stage_ == 0) {
-        const auto before = smoke_scene_builds_;
-        for (int i = 0; i < 10; ++i) handle(WM_TIMER, kTimerWiFi, 0);
-        const auto builds = smoke_scene_builds_ - before;
-        std::printf("Idle Wi-Fi: %u scene builds for 10 timer ticks\n", builds);
-        if (builds != 0) { smoke_result_.failure = "idleWifiTimerRebuiltScene." + std::to_string(builds); return; }
-        if (!IsWindowVisible(hwnd_)) {
-            const auto angle = spin_;
-            handle(WM_TIMER, kTimerSpin, 0);
-            handle(WM_TIMER, kTimerUiClock, 0);
-            if (spin_ != angle || smoke_scene_builds_ != before) {
-                smoke_result_.failure = "hiddenVisualTimerUpdatedScene"; return;
-            }
-        }
-    }
-    if (smoke_capture_stage_ == 0) {
-        // Test real ribbon widgets without changing the displayed scene or
-        // retaining another bitmap. A constrained monitor may be narrower than
-        // the normal client minimum; all 24 samples must remain selectable.
-        for (const float width : {72.0f, 200.0f, 320.0f, 392.0f}) {
-            constexpr float left = 17, top = 11;
-            constexpr std::size_t count = 24, selected = 7;
-            Scene sample;
-            sample.layers[0].viewport = D2D1::RectF(left, top, left + width, top + 28);
-            std::vector<bool> activated(count, false);
-            std::vector<RibbonCell> cells;
-            for (std::size_t i = 0; i < count; ++i)
-                cells.push_back({"offline.ribbon." + std::to_string(i), i % 2 ? "warning" : "success",
-                    L"Offline sample " + std::to_wstring(i), i == selected, [&activated, i] { activated[i] = true; }});
-            Builder builder(sample, canvas_, 0, left, width, top);
-            builder.ribbon(std::move(cells));
-            const auto fail = [this, width](const std::string& reason) {
-                smoke_result_.failure = "ribbonLayoutInvalid." + std::to_string(static_cast<int>(width)) + "." + reason;
-            };
-            const auto order = sample.focus_order();
-            if (sample.widgets.size() != count || order.size() != count || builder.y() != top + 28) { fail("count"); return; }
-            for (std::size_t i = 0; i < count; ++i) {
-                const auto& widget = sample.widgets[i];
-                const auto& r = widget.rect;
-                if (!std::isfinite(r.left) || !std::isfinite(r.right) || r.left < left || r.right > left + width ||
-                    r.right <= r.left || r.top != top || r.bottom != top + 28 ||
-                    (i == 0 && r.left != left) || (i + 1 == count && r.right != left + width) ||
-                    (i > 0 && r.left <= sample.widgets[i - 1].rect.right)) { fail("geometry." + std::to_string(i)); return; }
-                if (order[i] != &widget || widget.kind != Kind::panel || widget.role != Role::button ||
-                    widget.id != "offline.ribbon." + std::to_string(i) || widget.name != L"Offline sample " + std::to_wstring(i) ||
-                    widget.fill != (i % 2 ? "warning" : "success") || widget.checked != (i == selected) ||
-                    widget.border != (i == selected ? "selectionFill" : "") || !widget.action ||
-                    sample.hit((r.left + r.right) / 2, (r.top + r.bottom) / 2) != &widget) { fail("identity." + std::to_string(i)); return; }
-                // The ordinary 392-DIP row retains its original cell width and gap.
-                if (width == 392 && (std::abs(r.right - r.left - (width - 3 * (count - 1)) / count) > 0.01f ||
-                    (i > 0 && std::abs(r.left - sample.widgets[i - 1].rect.right - 3) > 0.01f))) { fail("normalSpacing"); return; }
-                widget.action();
-                if (!activated[i]) { fail("action." + std::to_string(i)); return; }
-            }
-        }
-    }
-    if (smoke_capture_stage_ == 0) {
-        // Exercise the real view callbacks against the isolated runtime, without
-        // opening external links, reading credentials or changing formal data.
-        UiState state = ui_; state.tutorial_visible = false; state.overlays.clear(); state.websites_expanded = true;
-        Scene sample;
-        ViewContext context{*app_, state, hwnd_, [] {},
-            [&state](const std::string& name) { state.overlays = {name}; },
-            [&state] { state.overlays.clear(); state.expanded_help_faq.clear(); }, [](const std::string&) {}};
-        const auto rebuild = [&] { build_scene(sample, canvas_, context, 500, 700); };
-        const auto invoke = [&](const std::string& id) {
-            rebuild();
-            const auto* widget = sample.find(id);
-            if (!widget || !widget->enabled || !widget->focusable || !widget->action) {
-                smoke_result_.failure = "interactionMissing." + id; return false;
-            }
-            const auto action = widget->action; action();
-            ++smoke_result_.interaction_checks;
-            return true;
-        };
-        const auto require = [this](bool condition, const char* reason) {
-            if (!condition) smoke_result_.failure = std::string("interactionInvalid.") + reason;
-            return condition;
-        };
-        for (const auto& [id, page] : std::vector<std::pair<std::string, Page>>{
-            {"nav.records", Page::records}, {"nav.settings", Page::settings}, {"nav.connection", Page::connection}}) {
-            if (!invoke(id) || !require(state.page == page, "navigation")) return;
-        }
-        state.overlays = {"help"};
-        rebuild();
-        const auto* quick_start = sample.find("help.quickStart.disclosure");
-        const auto* first_faq = sample.find("help.faqTitle");
-        const auto* links_title = sample.find("help.linksTitle");
-        if (!require(!state.help_quick_start_expanded && quick_start && !quick_start->checked &&
-            !sample.find("help.quickStart.intro") && first_faq && links_title, "quickStartInitiallyCollapsed")) return;
-        const auto closed_faq_top = first_faq->rect.top, closed_links_top = links_title->rect.top;
-        if (!invoke("help.quickStart.disclosure") || !require(state.help_quick_start_expanded, "quickStartExpand")) return;
-        rebuild();
-        const auto* expanded_faq = sample.find("help.faqTitle");
-        const auto* expanded_links = sample.find("help.linksTitle");
-        if (!require(sample.find("help.quickStart.intro") && sample.find("help.quickStart.step.5.detail") &&
-            expanded_faq && expanded_links && expanded_faq->rect.top > closed_faq_top && expanded_links->rect.top > closed_links_top,
-            "quickStartExpandedContent")) return;
-        if (!invoke("sheet.close") || !require(state.overlays.empty() && state.help_quick_start_expanded, "quickStartClosePreservesSession") ||
-            !invoke("nav.help") || !require(state.overlays == std::vector<std::string>{"help"} && state.help_quick_start_expanded,
-                "quickStartReopenPreservesSession") || !invoke("help.quickStart.disclosure")) return;
-        rebuild();
-        const auto* collapsed_faq = sample.find("help.faqTitle");
-        const auto* collapsed_links = sample.find("help.linksTitle");
-        if (!require(!state.help_quick_start_expanded && !sample.find("help.quickStart.intro") && !sample.find("help.quickStart.step.0.title") &&
-            !sample.find("help.quickStart.step.5.detail") && collapsed_faq && collapsed_links &&
-            std::abs(collapsed_faq->rect.top - closed_faq_top) < 0.5f &&
-            std::abs(collapsed_links->rect.top - closed_links_top) < 0.5f, "quickStartCollapseReclaimsSpace")) return;
-        for (const char* key : {"wifi", "cooldown", "noInternet", "rejected", "vpn", "nonCampus", "dorm", "cleanup", "official"}) {
-            const auto id = std::string("help.faq.") + key;
-            rebuild();
-            if (!require(!sample.find(id + ".answer"), "faqInitiallyClosed") || !invoke(id)) return;
-            rebuild();
-            if (!require(sample.find(id + ".answer") && state.expanded_help_faq.size() == 1, "faqExpanded") || !invoke(id)) return;
-            rebuild();
-            if (!require(!sample.find(id + ".answer") && state.expanded_help_faq.empty(), "faqCollapsed")) return;
-        }
-        if (!invoke("sheet.close") || !require(state.overlays.empty(), "helpClose")) return;
-        state.overlays = {"about"};
-        if (!invoke("sheet.close") || !require(state.overlays.empty(), "aboutClose")) return;
-        state.page = Page::records;
-        if (!invoke("records.failures") || !require(state.failures_only, "filterOn") ||
-            !invoke("records.failures") || !require(!state.failures_only, "filterOff")) return;
-        state.page = Page::connection; state.advanced_network = false;
-        if (!invoke("network.disclosure") || !require(state.advanced_network, "networkExpand") ||
-            !invoke("network.proxyModes.info") ||
-            !require(state.overlays == std::vector<std::string>{"info:proxyModes"}, "proxyModesExplanation")) return;
-        state.overlays.clear();
-        rebuild();
-        if (!require(!sample.find("network.proxyRules") && !sample.find("compat.run") && !sample.find("compat.stop") &&
-            !sample.find("network.technical") && !sample.find("network.technical.summary"), "singleProxyWorkflow") ||
-            !invoke("internet.strategy.heading.info") ||
-            !require(state.overlays == std::vector<std::string>{"info:websiteStrategy"}, "websiteStrategyExplanation")) return;
-        state.overlays.clear();
-        if (!invoke("network.disclosure") || !require(!state.advanced_network, "networkCollapse")) return;
-        rebuild();
-        if (!require(!sample.find("network.environment.access") && !sample.find("network.environment.campusService") &&
-            sample.find("internet.strategy.heading") && sample.find("internet.strategy.scope") && sample.find("internet.strategy.detail") &&
-            sample.find("internet.strategy.0") && sample.find("internet.strategy.1"), "websiteStrategyIndependentOfNetworkDisclosure")) return;
-        if (!invoke("network.disclosure")) return;
-        const auto checked_at = app_->last_checked();
-        const auto report_before_scope = app_->internet_report();
-        const auto system_before_scope = app_->system_connectivity();
-        const int probes_before_scope = app_->runtime_evidence().fake_probe_calls.load();
-        for (const auto& [id, selected] : std::vector<std::pair<std::string, int>>{{"probe.1", 1}, {"network.probe.0", 0}, {"network.probe.1", 1}, {"probe.0", 0}}) {
-            if (!invoke(id)) return;
-            rebuild();
-            const auto* top = sample.find("probe." + std::to_string(selected));
-            const auto* detail = sample.find("network.probe." + std::to_string(selected));
-            const auto after_report = app_->internet_report();
-            const auto after_system = app_->system_connectivity();
-            if (!require(top && detail && top->checked && detail->checked &&
-                app_->last_checked() == checked_at &&
-                app_->runtime_evidence().fake_probe_calls.load() == probes_before_scope &&
-                after_report.has_value() == report_before_scope.has_value() &&
-                (!after_report || after_report->base.mode == report_before_scope->base.mode) &&
-                after_system.has_value() == system_before_scope.has_value(), "probeScopeSelectionPreservesEvidence")) return;
-        }
-        if (!invoke("network.disclosure")) return;
-        // Trust-related hero/banner actions navigate to the single management
-        // section. Navigation itself must never reserve verification or trust.
-        const auto before = app_->snapshot();
-        for (const char* action : {"trust", "remember"}) {
-            state.home_focus.clear(); perform_action(context, action);
-            ++smoke_result_.interaction_checks;
-            const auto after = app_->snapshot();
-            if (!require(state.home_focus == "guard.memory" && after.trusted == before.trusted &&
-                after.remembered == before.remembered && after.busy == before.busy, "trustNavigationOnly")) return;
-        }
-    }
-    if (smoke_capture_stage_ == 0 && !validate_smoke_dpi_matrix()) return;
-    if (smoke_capture_stage_ == 0 || smoke_capture_stage_ == 10) {
-        // Build auxiliary dialogs with fake display data only. They do not create
-        // native fields, mutate the actual scene, or add retained screenshots.
-        const float test_width = 480, test_height = smoke_capture_stage_ == 10 ? 220.0f : 540.0f;
-        for (const std::string name : {"websiteResult", "wifiName", "memoryRename", "memoryForget", "memoryForgetAll", "accountDelete"}) {
-            UiState state = ui_; state.page = Page::settings; state.tutorial_visible = false;
-            state.overlays = {name}; state.network_name_id = "offline-preview";
-            state.network_name_draft = L"Offline preview"; state.network_name_error.clear();
-            WebsiteDetails details;
-            details.check.target = {"offline-preview", "https://example.invalid/offline-check", true};
-            details.check.result.state = "httpStatus"; details.check.result.status = 503;
-            state.website_details = details;
-            Scene sample;
-            ViewContext context{*app_, state, hwnd_, [] {}, [](const std::string&) {},
-                [&state] { state.overlays.clear(); }, [](const std::string&) {}};
-            build_scene(sample, canvas_, context, test_width, test_height);
-            const auto fail = [this, &name](const std::string& reason) { smoke_result_.failure = "auxiliaryDialogLayoutInvalid." + name + "." + reason; };
-            const auto* close = sample.find("sheet.close");
-            const auto* title = sample.find("sheet.title");
-            const Widget* frame = nullptr;
-            for (const auto& widget : sample.widgets) if (widget.layer == 1 && !widget.scrolls &&
-                widget.kind == Kind::panel && widget.border == "borderStrong") frame = &widget;
-            const float ideal_width = name == "websiteResult" ? tokens::kSizeWebsiteDetailsWidth : name == "accountDelete" ? 460.0f : tokens::kSizeNetworkNameDialogWidth;
-            const float expected_width = std::min(ideal_width, test_width - tokens::kSpaceL * 2);
-            if (sample.top_layer() != 1 || !frame || !close || !title || !sample.layers[1].modal ||
-                std::abs(frame->rect.right - frame->rect.left - expected_width) > 0.5f ||
-                frame->rect.left < 0 || frame->rect.right > test_width || frame->rect.top < sample.chrome_height || frame->rect.bottom > test_height ||
-                close->scrolls || close->role != Role::button || !close->focusable || !close->action ||
-                std::abs(close->rect.right - close->rect.left - tokens::kSizeMinTarget) > 0.5f ||
-                std::abs(close->rect.bottom - close->rect.top - tokens::kSizeMinTarget) > 0.5f ||
-                title->scrolls || title->role != Role::heading || title->text.empty() ||
-                title->rect.top < frame->rect.top || title->rect.bottom > sample.layers[1].viewport.top ||
-                close->rect.top < frame->rect.top || close->rect.right > frame->rect.right ||
-                close->rect.left <= title->rect.right || close->rect.bottom > sample.layers[1].viewport.top ||
-                sample.layers[1].viewport.bottom <= sample.layers[1].viewport.top) { fail("header"); return; }
-            std::vector<std::string> ids;
-            for (const auto& widget : sample.widgets) {
-                if (widget.layer != 1) continue;
-                const auto& r = widget.rect;
-                // Caption controls are intentionally drawn above modal layers;
-                // they belong to the shared toolbar, not the auxiliary card.
-                const bool caption_id = widget.id == "frame.minimize" || widget.id == "frame.maximize" ||
-                    widget.id == "frame.close" || widget.id == "frame.edge";
-                const bool caption_glyph = widget.kind == Kind::icon &&
-                    (widget.icon == "minus" || widget.icon == "window-maximize" || widget.icon == "window-restore" || widget.icon == "x") &&
-                    r.left >= test_width - state.caption_width;
-                if (!widget.scrolls && r.top >= 0 && r.bottom <= sample.chrome_height && (caption_id || caption_glyph)) continue;
-                if (!std::isfinite(r.left) || !std::isfinite(r.right) || !std::isfinite(r.top) || !std::isfinite(r.bottom) ||
-                    r.left < frame->rect.left || r.right > frame->rect.right || r.right < r.left || r.bottom < r.top ||
-                    (widget.scrolls && r.top < sample.layers[1].viewport.top)) { fail("geometry." + widget.id); return; }
-                if (!widget.focusable) continue;
-                if (widget.id.empty() || std::find(ids.begin(), ids.end(), widget.id) != ids.end() ||
-                    r.right - r.left + 0.01f < tokens::kSizeMinTarget || r.bottom - r.top + 0.01f < tokens::kSizeMinTarget) {
-                    fail("target." + widget.id + "." + std::to_string(r.right - r.left) + "x" + std::to_string(r.bottom - r.top)); return;
-                }
-                ids.push_back(widget.id);
-            }
-            sample.layers[1].scroll = 1.0e6f; sample.clamp_scroll(1);
-            if ((smoke_capture_stage_ == 10 && sample.layers[1].scroll <= 0) ||
-                sample.visible_rect(*close).top != close->rect.top || sample.visible_rect(*close).bottom != close->rect.bottom) { fail("scroll"); return; }
-            const auto close_action = close->action;
-            if (name == "wifiName" || name == "memoryRename") {
-                const auto* field = sample.find("memory.name");
-                const auto* cancel = sample.find("memory.nameCancel");
-                const auto* save = sample.find("memory.nameSave");
-                if (!field || field->kind != Kind::field || field->role != Role::field || !field->focusable || field->name.empty() ||
-                    !cancel || cancel->role != Role::button || !cancel->action || !save || save->role != Role::button || !save->action ||
-                    cancel->rect.left >= save->rect.left) { fail("fieldActions"); return; }
-                const auto cancel_action = cancel->action; cancel_action();
-                if (!state.overlays.empty()) { fail("cancelAction"); return; }
-                state.overlays = {name};
-            }
-            if (name == "memoryForget" || name == "memoryForgetAll" || name == "accountDelete") {
-                const auto prefix = name == "memoryForget" ? "memory.forget" : name == "memoryForgetAll" ? "memory.forgetAll" : "account.delete";
-                const auto* cancel = sample.find(std::string(prefix) + "Cancel");
-                const auto* confirm = sample.find(std::string(prefix) + "Confirm");
-                const auto before = app_->snapshot();
-                if (!cancel || !confirm || !cancel->action || !confirm->action || !cancel->focusable || !confirm->focusable ||
-                    cancel->rect.left >= confirm->rect.left) { fail("confirmationActions"); return; }
-                if (name == "accountDelete" && (cancel->scrolls != confirm->scrolls ||
-                    (!cancel->scrolls && (cancel->rect.top < sample.layers[1].viewport.bottom || confirm->rect.top < sample.layers[1].viewport.bottom ||
-                    cancel->rect.bottom > frame->rect.bottom || confirm->rect.bottom > frame->rect.bottom ||
-                    sample.visible_rect(*cancel).top != cancel->rect.top || sample.visible_rect(*confirm).top != confirm->rect.top)) ||
-                    (cancel->scrolls && (sample.layers[1].scroll <= 0 ||
-                        sample.visible_rect(*confirm).top < sample.layers[1].viewport.top ||
-                        sample.visible_rect(*confirm).bottom > sample.layers[1].viewport.bottom)))) {
-                    fail("confirmationFooterNotFixed.chrome=" + std::to_string(sample.chrome_height) +
-                        ".caption=" + std::to_string(state.caption_width) +
-                        ".viewport=" + std::to_string(sample.layers[1].viewport.top) + "," + std::to_string(sample.layers[1].viewport.bottom) +
-                        ".confirm=" + std::to_string(sample.visible_rect(*confirm).top) + "," + std::to_string(sample.visible_rect(*confirm).bottom)); return;
-                }
-                const auto cancel_action = cancel->action; cancel_action();
-                if (!state.overlays.empty() || before.has_saved != app_->snapshot().has_saved ||
-                    before.memory_count != app_->snapshot().memory_count) { fail("cancelMutation"); return; }
-                state.overlays = {name};
-            }
-            close_action();
-            if (!state.overlays.empty()) { fail("closeAction"); return; }
-
-            state.overlays = {"about", name};
-            ViewContext nested_context{*app_, state, hwnd_, [] {}, [](const std::string&) {},
-                [&state] { if (!state.overlays.empty()) state.overlays.pop_back(); }, [](const std::string&) {}};
-            const auto before_nested_close = app_->snapshot();
-            for (int expected_layer : {2, 1}) {
-                sample = Scene{};
-                build_scene(sample, canvas_, nested_context, test_width, test_height);
-                const auto* nested_close = sample.find("sheet.close");
-                const auto* nested_title = sample.find("sheet.title");
-                if (sample.top_layer() != expected_layer || !nested_close || !nested_title ||
-                    nested_close->layer != expected_layer || nested_title->layer != expected_layer ||
-                    !nested_close->enabled || !nested_close->action) { fail("nestedCloseLookup"); return; }
-                const auto r = sample.visible_rect(*nested_close);
-                const auto* hit = sample.hit((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-                if (hit != nested_close || sample.find(hit->id) != hit) { fail("nestedCloseHit"); return; }
-                const auto action = nested_close->action;
-                action();
-                if (state.overlays.size() != static_cast<std::size_t>(expected_layer - 1) ||
-                    (expected_layer == 2 && state.overlays.front() != "about")) { fail("nestedCloseStack"); return; }
-                ++smoke_result_.interaction_checks;
-            }
-            if (before_nested_close.has_saved != app_->snapshot().has_saved ||
-                before_nested_close.memory_count != app_->snapshot().memory_count) { fail("nestedCloseMutation"); return; }
-        }
-    }
-    // A resize may synchronously paint; require a fresh paint of the final scrolled scene.
-    smoke_capture_ready_ = false;
-    InvalidateRect(hwnd_, nullptr, FALSE);
-}
-
-bool MainWindow::validate_smoke_scene() {
-    if (!offline_smoke_) return false;
-    const float width = width_dip();
-    const float caption_left = width - ui_.caption_width;
-    const char* caption_ids[]{"frame.minimize", "frame.maximize", "frame.close"};
-    const LRESULT caption_hits[]{HTMINBUTTON, HTMAXBUTTON, HTCLOSE};
-    for (int i = 0; i < 3; ++i) {
-        const auto* target = scene_.find(caption_ids[i]);
-        if (!target || target->focusable || target->action || target->rect.top != 0 ||
-            target->rect.right - target->rect.left < tokens::kSizeMinTarget ||
-            std::abs(target->rect.bottom - (ui_.caption_height - 1)) > 0.1f ||
-            caption_hit((target->rect.left + target->rect.right) / 2, ui_.caption_height / 2) != caption_hits[i]) {
-            smoke_result_.failure = "captionLayoutInvalid"; return false;
-        }
-    }
-    for (const auto& widget : scene_.widgets) if (widget.layer == 0 && !widget.scrolls && widget.focusable && widget.rect.top < ui_.caption_height) {
-        if (widget.rect.right > caption_left - tokens::kSizeWindowsCaptionDragWidth + 0.5f ||
-            std::abs((widget.rect.top + widget.rect.bottom) / 2 - ui_.caption_height / 2) > 0.5f) {
-            smoke_result_.failure = "toolbarCaptionOverlapOrMisalignment"; return false;
-        }
-    }
-    const auto* help_target = scene_.find("nav.help");
-    if (help_target && help_target->rect.top < ui_.caption_height) {
-        if (caption_left - help_target->rect.right < tokens::kSizeWindowsCaptionDragWidth - 0.5f) {
-            smoke_result_.failure = "toolbarDragAreaTooNarrow"; return false;
-        }
-        for (const float offset : {4.0f, 12.0f, 20.0f}) {
-            POINT point{static_cast<LONG>(std::lround((help_target->rect.right + offset) * dpi_ / 96.0f)),
-                static_cast<LONG>(std::lround(ui_.caption_height * dpi_ / 192.0f))};
-            ClientToScreen(hwnd_, &point);
-            if (SendMessageW(hwnd_, WM_NCHITTEST, 0, MAKELPARAM(point.x, point.y)) != HTCAPTION) {
-                smoke_result_.failure = "toolbarDragAreaNotDraggable"; return false;
-            }
-        }
-    }
-    const auto* brand = scene_.find("nav.brand");
-    const auto* brand_icon = scene_.find("nav.brandIcon");
-    const char* nav_ids[]{"nav.connection", "nav.records", "nav.settings"};
-    const char* nav_icons[]{"signal", "records", "settings"};
-    const auto* first_nav = scene_.find(nav_ids[0]);
-    if (!first_nav || !brand || brand_icon) {
-        smoke_result_.failure = "navigationBrandingMissingOrDuplicated"; return false;
-    }
-    const bool icons = !first_nav->icon.empty();
-    const int tier = icons ? 1 : 0;
-    if ((smoke_capture_stage_ >= 4 && smoke_capture_stage_ <= 6 && !icons) ||
-        (smoke_capture_stage_ == 10 && tier != 0)) {
-        smoke_result_.failure = "navigationTierScenarioInvalid"; return false;
-    }
-    for (std::size_t i = 0; i < 3; ++i) {
-        const auto* nav = scene_.find(nav_ids[i]);
-        if (!nav || nav->kind != Kind::nav || nav->role != Role::tab || !nav->focusable || !nav->action || nav->scrolls ||
-            nav->text != T(nav_ids[i]) || nav->name != nav->text || nav->enabled != ui_.overlays.empty() ||
-            nav->icon != (icons ? nav_icons[i] : "") || nav->rect.right - nav->rect.left < tokens::kSizeMinTarget ||
-            nav->rect.bottom - nav->rect.top < tokens::kSizeMinTarget) {
-            smoke_result_.failure = "navigationTabInvalid"; return false;
-        }
-        const float label_width = nav->rect.right - nav->rect.left - (nav->compact ? 4 : tokens::kSizeDesktopNavigationHorizontalPadding) * 2 -
-            (icons ? tokens::kSizeDesktopNavigationIconSize + tokens::kSizeDesktopNavigationIconGap : 0);
-        const auto text = canvas_.measure(nav->text, nav->checked ? TextStyle::body_strong : TextStyle::body, label_width);
-        if (label_width <= 0 || !std::isfinite(text.width) || !std::isfinite(text.height) || text.width > label_width + 0.5f ||
-            text.height + 8 > nav->rect.bottom - nav->rect.top + 0.5f) {
-            smoke_result_.failure = "navigationTextDoesNotFit"; return false;
-        }
-    }
-    const Widget* mark = brand;
-    if (mark->scrolls || mark->layer != 0 || mark->focusable || mark->action || mark->rect.left < 0 ||
-        (first_nav->rect.top < ui_.caption_height && mark->rect.right + 4 > first_nav->rect.left) ||
-        mark->rect.top < 0 || mark->rect.bottom > ui_.caption_height ||
-        brand->kind != Kind::text || brand->style != TextStyle::headline || brand->text != T("app.name")) {
-        smoke_result_.failure = "navigationBrandingLayoutInvalid"; return false;
-    }
-    if (brand) for (const auto& widget : scene_.widgets) {
-        if (widget.layer == 0 && !widget.scrolls && widget.kind == Kind::icon && widget.icon == "appBrand") {
-            smoke_result_.failure = "navigationBrandRetainedHiddenIcon"; return false;
-        }
-    }
-    ++smoke_result_.navigation_tiers_checked[tier];
-    ++smoke_result_.navigation_tiers_checked[2];
-    // Section titles retain 44-DIP information targets while their visual line
-    // stays compact. The target is beside the title and shares its vertical centre.
-    if (ui_.page == Page::connection && smoke_capture_stage_ != 11 && smoke_capture_stage_ < 22) {
-        const auto state = app_->snapshot();
-        int memory_actions = 0;
-        for (const auto& widget : scene_.widgets) {
-            if (widget.layer == 0 && widget.focusable &&
-                (widget.text == T("memory.remember") || widget.text == T("memory.rememberTeaching"))) {
-                ++memory_actions;
-                if (widget.id != "guard.remember") {
-                    smoke_result_.failure = "memoryVerificationHasDuplicateEntry"; return false;
-                }
-            }
-        }
-        if (scene_.find("setup.remember") || !scene_.find("guard.memory.state") ||
-            memory_actions != (state.remembered || state.verifying_memory ? 0 : 1)) {
-            smoke_result_.failure = "memoryVerificationEntryMissingOrDuplicated"; return false;
-        }
-        for (const char* id : {"home.guard", "home.account", "home.websites"}) {
-            const auto* title = scene_.find(id);
-            const auto* info = scene_.find(std::string(id) + ".info");
-            if (!title || !info || title->role != Role::heading || title->style != TextStyle::headline ||
-                !info->focusable || !info->action || info->icon != "info" ||
-                std::abs(info->rect.right - info->rect.left - tokens::kSizeMinTarget) > 0.5f ||
-                std::abs(info->rect.bottom - info->rect.top - tokens::kSizeMinTarget) > 0.5f ||
-                std::abs(title->rect.top + std::min(title->rect.bottom - title->rect.top, canvas_.line_height(title->style)) / 2 -
-                    (info->rect.top + info->rect.bottom) / 2) > 0.5f ||
-                info->rect.left < title->rect.right - tokens::kSpaceXxs - 0.5f ||
-                info->rect.left > title->rect.right + tokens::kSpaceXs + 0.5f) {
-                smoke_result_.failure = "sectionTitleInformationSpacingInvalid." + std::string(id) +
-                    (title && info ? ".title=" + std::to_string(title->rect.top) + "," + std::to_string(title->rect.right) + "," +
-                        std::to_string(title->rect.bottom) + ".info=" + std::to_string(info->rect.left) + "," +
-                        std::to_string(info->rect.top) + "," + std::to_string(info->rect.bottom) : ".missing"); return false;
-            }
-            ++smoke_result_.section_title_spacing_checked;
-        }
-    }
-    for (const Widget& widget : scene_.widgets) {
-        if (!widget.icon.empty() && widget.icon != "appBrand" && icons::path(widget.icon).empty()) {
-            smoke_result_.failure = "missingIcon." + widget.id + "." + widget.icon;
-            return false;
-        }
-        const auto& r = widget.rect;
-        const bool finite = std::isfinite(r.left) && std::isfinite(r.top) && std::isfinite(r.right) && std::isfinite(r.bottom);
-        const bool layer = widget.layer >= 0 && static_cast<std::size_t>(widget.layer) < scene_.layers.size();
-        const bool positive = r.right >= r.left && r.bottom >= r.top &&
-            (!widget.focusable || (r.right > r.left && r.bottom > r.top));
-        // Vertical overflow is intentional scrolling. Interactive horizontal overflow is not.
-        const bool column = !widget.focusable || (r.left >= -0.5f && r.right <= width + 0.5f);
-        if (!finite || !layer || !positive || !column) {
-            const std::string label = smoke_capture_stage_ < kSmokeFrameLabels.size() ? kSmokeFrameLabels[smoke_capture_stage_] : "unknown";
-            smoke_result_.failure = "sceneGeometryInvalid." + label + "." + widget.id;
-            smoke_result_.visual_unavailable = "sceneGeometryInvalid";
-            return false;
-        }
-    }
-    for (std::size_t i = 0; i < scene_.widgets.size(); ++i) {
-        const Widget& a = scene_.widgets[i];
-        if (!a.focusable) continue;
-        for (std::size_t j = i + 1; j < scene_.widgets.size(); ++j) {
-            const Widget& b = scene_.widgets[j];
-            // Panels, text, icons and fixed-vs-scrolled controls can intentionally nest.
-            // Distinct interactive peers in the same coordinate space cannot share targets.
-            if (!b.focusable || a.layer != b.layer || a.scrolls != b.scrolls) continue;
-            const float overlap_x = std::min(a.rect.right, b.rect.right) - std::max(a.rect.left, b.rect.left);
-            const float overlap_y = std::min(a.rect.bottom, b.rect.bottom) - std::max(a.rect.top, b.rect.top);
-            if (overlap_x > 0.5f && overlap_y > 0.5f) {
-                const std::string label = kSmokeFrameLabels[smoke_capture_stage_];
-                smoke_result_.failure = "sceneTargetsOverlap." + label + "." + a.id + "." + b.id;
-                smoke_result_.visual_unavailable = "sceneTargetsOverlap";
-                return false;
-            }
-        }
-    }
-    std::map<std::string, int> selections;
-    for (const auto& widget : scene_.widgets) {
-        if (widget.kind == Kind::radio && !widget.group.empty())
-            selections[std::to_string(widget.layer) + "." + widget.group] += widget.checked ? 1 : 0;
-        if (widget.kind == Kind::nav) selections["navigation"] += widget.checked ? 1 : 0;
-    }
-    for (const auto& [group, count] : selections) if (count != 1) {
-        smoke_result_.failure = "singleChoiceSelectionInvalid." + group; return false;
-    }
-    const bool about_stage = smoke_capture_stage_ >= 12 && smoke_capture_stage_ <= 14;
-    const bool help_stage = smoke_capture_stage_ >= 15 && smoke_capture_stage_ <= 18;
-    const auto contains = [](const D2D1_RECT_F& outer, const D2D1_RECT_F& inner) {
-        return inner.left >= outer.left - 0.5f && inner.right <= outer.right + 0.5f &&
-            inner.top >= outer.top - 0.5f && inner.bottom <= outer.bottom + 0.5f;
-    };
-    const auto valid_link = [this, &contains](const std::string& id, std::string_view url, const std::wstring& label) {
-        const Widget* link = scene_.find(id);
-        const std::wstring canonical = win::widen(url);
-        const auto expected_name = label == canonical ? canonical : label + L" · " + canonical;
-        if (!link || link->layer != scene_.top_layer() || link->kind != Kind::panel ||
-            link->button != ButtonStyle::link || link->role != Role::link || !link->focusable || !link->enabled || !link->action ||
-            link->text != label || link->detail != canonical || link->name != expected_name ||
-            link->rect.right - link->rect.left < tokens::kSizeMinTarget || link->rect.bottom - link->rect.top < tokens::kSizeMinTarget) return false;
-        for (const Widget& text : scene_.widgets) {
-            if (text.layer != link->layer || text.kind != Kind::text || text.text != label || !contains(link->rect, text.rect)) continue;
-            const float available = text.rect.right - text.rect.left;
-            const auto measured = canvas_.measure(text.text, text.style, available);
-            return !text.focusable && !text.action && text.role == Role::none && text.style == TextStyle::callout_strong &&
-                std::isfinite(measured.width) && std::isfinite(measured.height) && measured.width <= available + 0.5f &&
-                measured.height > 0 && measured.height <= text.rect.bottom - text.rect.top + 0.5f;
-        }
-        return false;
-    };
-    if (about_stage || help_stage) {
-        const auto* close = scene_.find("sheet.close");
-        const auto& layer = scene_.layers.back();
-        if (scene_.top_layer() != 1 || !layer.modal || !close || close->scrolls || !close->focusable || !close->action ||
-            close->rect.right - close->rect.left < tokens::kSizeMinTarget || close->rect.bottom - close->rect.top < tokens::kSizeMinTarget ||
-            close->rect.top < scene_.chrome_height || close->rect.bottom > layer.viewport.top ||
-            close->rect.right > width || close->rect.bottom > height_dip() ||
-            scene_.visible_rect(*close).top != close->rect.top || scene_.visible_rect(*close).bottom != close->rect.bottom ||
-            layer.viewport.bottom <= layer.viewport.top ||
-            ((smoke_capture_stage_ == 13 || smoke_capture_stage_ == 17) && layer.scroll <= 0)) {
-            smoke_result_.failure = "fixedSheetHeaderInvalid"; return false;
-        }
-        ++smoke_result_.fixed_sheet_headers_checked;
-    }
-    if (about_stage) {
-        const bool about_modal = ui_.overlays.size() == 1 && ui_.overlays.front() == "about" && scene_.top_layer() == 1;
-        if (!about_modal || !valid_link("about.project", links::kProjectUrl, win::widen(links::kProjectUrl))) {
-            smoke_result_.failure = "aboutCanonicalLinkInvalid.project"; return false;
-        }
-        ++smoke_result_.about_links_checked;
-        const auto* uninstall = scene_.find("about.uninstall");
-        if (!uninstall || uninstall->enabled || !uninstall->focusable || !uninstall->action) {
-            smoke_result_.failure = "uninstallReadOnlyIsolationInvalid"; return false;
-        }
-        UiState state = ui_;
-        state.reset_about_presentation();
-        ViewContext context{*app_, state, hwnd_, [] {}, [](const std::string&) {},
-            [&state] { state.overlays.pop_back(); }, [](const std::string&) {}};
-        Scene sample;
-        build_scene(sample, canvas_, context, 480, 540);
-        const auto* license_group = sample.find("about.licenses.disclosure");
-        const auto expected_license_heading = T("about.licenses.title") + L" · " + F("about.licenses.count", {{"count", std::to_string(license_documents().size())}});
-        if (!sample.find("about.licenses") || !license_group || !license_group->action || license_group->checked ||
-            license_group->text != expected_license_heading || std::any_of(license_documents().begin(), license_documents().end(), [&](const auto& document) {
-                return sample.find(std::string("about.license.") + document.id) != nullptr;
-            })) { smoke_result_.failure = "licenseGroupInvalid.collapsed"; return false; }
-        const auto expand_group = license_group->action; expand_group();
-        sample = {}; build_scene(sample, canvas_, context, 480, 540);
-        std::string licenses;
-        for (const auto& document : license_documents()) {
-            const std::string id = document.id;
-            const auto* disclosure = sample.find("about.license." + id);
-            if (!disclosure || !disclosure->action || disclosure->checked || sample.find("about.license.text." + id)) {
-                smoke_result_.failure = "licenseDisclosureInvalid.collapsed." + id; return false;
-            }
-            const auto expand = disclosure->action; expand();
-            sample = {}; build_scene(sample, canvas_, context, 480, 540);
-            const auto* text = sample.find("about.license.text." + id);
-            const auto* copy = sample.find("about.license.copy." + id);
-            if (!text || text->text != win::widen(document.text) || document.text.empty() || !copy || copy->enabled) {
-                smoke_result_.failure = "licenseDisclosureInvalid.content." + id; return false;
-            }
-            licenses += document.text;
-        }
-        const auto* fixed_close = sample.find("sheet.close");
-        if (!fixed_close || fixed_close->scrolls || !fixed_close->action || state.expanded_licenses.size() != license_documents().size() ||
-            licenses.find("Copyright (c) 2026 SZUConnect contributors") == std::string::npos ||
-            licenses.find("Copyright (c) 2026 ATMLuck") == std::string::npos || licenses.find("Daniel Stenberg") == std::string::npos ||
-            licenses.find("Copyright (c) 2008-2015 Jesse Beder.") == std::string::npos ||
-            licenses.find("THE SOFTWARE IS PROVIDED \"AS IS\"") == std::string::npos) {
-            smoke_result_.failure = "licenseDisclosureInvalid.copyright"; return false;
-        }
-        sample.layers[1].scroll = 1.0e6f; sample.clamp_scroll(1);
-        if (sample.layers[1].scroll <= 0 || sample.visible_rect(*fixed_close).top != fixed_close->rect.top) {
-            smoke_result_.failure = "licenseDisclosureInvalid.scroll"; return false;
-        }
-        const auto close_action = fixed_close->action; close_action();
-        if (!state.overlays.empty()) { smoke_result_.failure = "licenseDisclosureInvalid.close"; return false; }
-        state.overlays = {"about"};
-        const auto collapse = sample.find("about.license.autoszuweb")->action; collapse();
-        sample = {}; build_scene(sample, canvas_, context, 480, 540);
-        if (sample.find("about.license.text.autoszuweb") || !sample.find("about.license.text.project") ||
-            !sample.find("about.license.text.curl") || !sample.find("about.license.text.yamlcpp") ||
-            state.expanded_licenses.size() + 1 != license_documents().size()) {
-            smoke_result_.failure = "licenseDisclosureInvalid.independentCollapse"; return false;
-        }
-    }
-    if (help_stage) {
-        if (ui_.overlays != std::vector<std::string>{"help"} || !scene_.find("help.quickStart")) {
-            smoke_result_.failure = "helpStructureInvalid"; return false;
-        }
-        const auto* quick_start = scene_.find("help.quickStart.disclosure");
-        const auto expected_quick_start_name = T("setup.helpTitle") + L" · " +
-            T(ui_.help_quick_start_expanded ? "disclosure.expanded" : "disclosure.collapsed");
-        const auto focus_order = scene_.focus_order();
-        if (!quick_start || quick_start->role != Role::button || !quick_start->enabled || !quick_start->focusable || !quick_start->action ||
-            quick_start->checked != ui_.help_quick_start_expanded || quick_start->name != expected_quick_start_name ||
-            std::find(focus_order.begin(), focus_order.end(), quick_start) == focus_order.end() ||
-            quick_start->rect.right - quick_start->rect.left < tokens::kSizeMinTarget ||
-            quick_start->rect.bottom - quick_start->rect.top < tokens::kSizeMinTarget ||
-            static_cast<bool>(scene_.find("help.quickStart.intro")) != ui_.help_quick_start_expanded) {
-            smoke_result_.failure = "helpQuickStartDisclosureInvalid"; return false;
-        }
-        for (int index = 0; index < 6; ++index) {
-            const auto prefix = "help.quickStart.step." + std::to_string(index);
-            const auto* title = scene_.find(prefix + ".title");
-            const auto* detail = scene_.find(prefix + ".detail");
-            if (static_cast<bool>(title) != ui_.help_quick_start_expanded || static_cast<bool>(detail) != ui_.help_quick_start_expanded ||
-                (title && (title->role != Role::heading || title->text.empty())) || (detail && detail->text.empty())) {
-                smoke_result_.failure = "helpQuickStartContentInvalid." + std::to_string(index); return false;
-            }
-        }
-        for (const auto* key : {"wifi", "cooldown", "noInternet", "rejected", "vpn", "nonCampus", "dorm", "cleanup", "official"}) {
-            const auto id = std::string("help.faq.") + key;
-            const auto* question = scene_.find(id);
-            const bool expanded = smoke_capture_stage_ == 16 && std::string_view(key) == "wifi";
-            const auto expected_name = T(id + ".q") + L" · " + T(expanded ? "disclosure.expanded" : "disclosure.collapsed");
-            if (!question || question->role != Role::button || !question->focusable || !question->action || question->checked != expanded ||
-                question->name != expected_name || question->rect.right - question->rect.left < tokens::kSizeMinTarget ||
-                question->rect.bottom - question->rect.top < tokens::kSizeMinTarget ||
-                static_cast<bool>(scene_.find(id + ".answer")) != expanded) {
-                smoke_result_.failure = "helpFAQInvalid." + std::string(key) +
-                    (question ? ".size=" + std::to_string(question->rect.right - question->rect.left) + "x" +
-                        std::to_string(question->rect.bottom - question->rect.top) + ".checked=" + std::to_string(question->checked) +
-                        ".name=" + std::to_string(question->name == expected_name) + ".answer=" +
-                        std::to_string(static_cast<bool>(scene_.find(id + ".answer"))) : ".missing"); return false;
-            }
-        }
-        for (const auto& link : kOfficialLinks) {
-            if (!valid_link(std::string("help.link.") + link.key, link.url, T(std::string("link.") + link.key))) {
-                smoke_result_.failure = "helpCanonicalLinkInvalid." + std::string(link.key); return false;
-            }
-        }
-        ++smoke_result_.help_layouts_checked;
-    }
-    if (ui_.page == Page::records) {
-        std::vector<std::string> interactive_ids;
-        int selected_samples = 0, details_panels = 0;
-        for (const auto& widget : scene_.widgets) {
-            if (!widget.focusable) continue;
-            if (widget.id.empty() || std::find(interactive_ids.begin(), interactive_ids.end(), widget.id) != interactive_ids.end()) {
-                smoke_result_.failure = "recordsInteractiveIDNotUnique"; return false;
-            }
-            interactive_ids.push_back(widget.id);
-            if (widget.id.starts_with("records.cell.") && widget.checked) {
-                ++selected_samples;
-                if (widget.id != ui_.selected_sample_key) { smoke_result_.failure = "recordsSelectedTargetMismatch"; return false; }
-            }
-            details_panels += widget.id == "records.detail.close";
-        }
-        const int expected_selection = ui_.selected_sample_key.empty() ? 0 : 1;
-        if (selected_samples != expected_selection || details_panels != expected_selection) {
-            smoke_result_.failure = "recordsSelectedDetailsNotExclusive"; return false;
-        }
-        const auto* filter = scene_.find("records.failures");
-        if (!filter || filter->kind != Kind::toggle || !filter->compact || filter->role != Role::toggle || !filter->focusable || !filter->action ||
-            filter->rect.bottom - filter->rect.top < tokens::kSizeMinTarget) {
-            smoke_result_.failure = "recordsFilterLayoutInvalid"; return false;
-        }
-        const auto outer_card = [this, &contains](const Widget& text) -> const Widget* {
-            const Widget* found = nullptr;
-            for (const auto& card : scene_.widgets) {
-                if (card.kind != Kind::panel || card.layer != text.layer || card.fill != "surface" || card.border != "border" || !contains(card.rect, text.rect)) continue;
-                if (!found || card.rect.bottom - card.rect.top < found->rect.bottom - found->rect.top) found = &card;
-            }
-            return found;
-        };
-        bool checked_row = false;
-        for (const auto& text : scene_.widgets) {
-            if (text.layer || text.kind != Kind::text || text.style != TextStyle::caption) continue;
-            bool is_stamp = false;
-            if (ui_.showing_samples) for (const auto& sample : app_->health().items()) is_stamp |= text.text == win::widen(stamp_text(sample.time));
-            else for (const auto& event : app_->events().items()) is_stamp |= text.text == win::widen(clock_text(event.time, true));
-            if (!is_stamp) continue;
-            const auto* card = outer_card(text);
-            const float expected_inset = tokens::kSpaceS + (ui_.showing_samples ? tokens::kSpaceS : tokens::kSpaceM);
-            if (!card || std::abs(text.rect.left - card->rect.left - expected_inset) > 0.5f) {
-                smoke_result_.failure = "recordsRowPaddingInvalid"; return false;
-            }
-            checked_row = true;
-        }
-        if (!checked_row) { smoke_result_.failure = "recordsFixtureRowsUnavailable"; return false; }
-        if (smoke_capture_stage_ == 21) {
-            const auto* close = scene_.find("records.detail.close");
-            if (ui_.selected_sample_key.empty() || !close || !close->focusable || !close->action ||
-                close->rect.right - close->rect.left < tokens::kSizeMinTarget || close->rect.bottom - close->rect.top < tokens::kSizeMinTarget) {
-                smoke_result_.failure = "recordsDetailLayoutInvalid"; return false;
-            }
-            for (const char* key : {"time", "mode", "result", "apple", "microsoft"}) {
-                const auto label = T(std::string("records.detail.") + key);
-                const auto found = std::find_if(scene_.widgets.begin(), scene_.widgets.end(), [&label](const Widget& widget) {
-                    return widget.layer == 0 && widget.kind == Kind::text && widget.style == TextStyle::caption && widget.text == label;
-                });
-                if (found == scene_.widgets.end() || std::abs(found->rect.right - found->rect.left - 72) > 0.5f) {
-                    smoke_result_.failure = "recordsDetailColumnsInvalid"; return false;
-                }
-            }
-        }
-        ++smoke_result_.records_layouts_checked;
-    }
-    if (ui_.page == Page::connection && smoke_capture_stage_ != 11 && smoke_capture_stage_ < 22 && ui_.overlays.empty()) {
-        const auto* disclosure = scene_.find("network.disclosure");
-        const auto* summary = scene_.find("network.summary");
-        if (!disclosure || !disclosure->focusable || !disclosure->action || disclosure->checked != ui_.advanced_network ||
-            disclosure->rect.bottom - disclosure->rect.top < tokens::kSizeMinTarget || !summary || summary->text.empty() ||
-            static_cast<bool>(scene_.find("network.environment.access")) != ui_.advanced_network ||
-            static_cast<bool>(scene_.find("network.environment.proxy")) != ui_.advanced_network ||
-            static_cast<bool>(scene_.find("network.environment.tunnel")) != ui_.advanced_network ||
-            static_cast<bool>(scene_.find("network.environment.campusService")) != ui_.advanced_network ||
-            static_cast<bool>(scene_.find("network.environment.interfaces")) != (ui_.advanced_network && !app_->network().path.interfaces.empty()) ||
-            static_cast<bool>(scene_.find("network.environment.authenticationTarget")) != (ui_.advanced_network && !app_->authentication_target_name().empty()) ||
-            static_cast<bool>(scene_.find("network.environment.systemPrimary")) != (ui_.advanced_network && !app_->physical_system_primary_name().empty()) ||
-            scene_.find("network.technical") || scene_.find("network.technical.summary") || scene_.find("network.websiteStrategy.info")) {
-            smoke_result_.failure = "networkDisclosureHierarchyInvalid"; return false;
-        }
-        const auto* website_add = scene_.find("internet.add");
-        const Widget* website_card = nullptr;
-        if (website_add) for (const auto& widget : scene_.widgets) {
-            if (widget.layer != 0 || widget.kind != Kind::panel || widget.fill != "surface" || widget.border != "border" ||
-                !contains(widget.rect, website_add->rect)) continue;
-            if (!website_card || widget.rect.bottom - widget.rect.top < website_card->rect.bottom - website_card->rect.top) website_card = &widget;
-        }
-        for (const char* id : {"internet.strategy.heading", "internet.strategy.heading.info", "internet.strategy.0", "internet.strategy.1",
-            "internet.strategy.scope", "internet.strategy.detail"}) {
-            const auto* widget = scene_.find(id);
-            if (!ui_.websites_expanded) {
-                if (widget) { smoke_result_.failure = "collapsedWebsiteControlsVisible"; return false; }
-                continue;
-            }
-            if (!widget || !website_card || !contains(website_card->rect, widget->rect)) {
-                smoke_result_.failure = "websiteStrategyGroupingInvalid." + std::string(id); return false;
-            }
-            if (std::string_view(id) == "internet.strategy.scope" || std::string_view(id) == "internet.strategy.detail") {
-                const auto measured = canvas_.measure(widget->text, widget->style, widget->rect.right - widget->rect.left);
-                if (measured.height > 2 * canvas_.line_height(widget->style) + 0.5f ||
-                    measured.height > widget->rect.bottom - widget->rect.top + 0.5f) {
-                    smoke_result_.failure = "websiteStrategyDescriptionWrapInvalid." + std::string(id); return false;
-                }
-            }
-        }
-        const auto* local_check = scene_.find("network.check");
-        if (static_cast<bool>(local_check) != ui_.advanced_network ||
-            (local_check && (!local_check->focusable || !local_check->action || local_check->icon.empty() ||
-                local_check->rect.bottom - local_check->rect.top < tokens::kSizeMinTarget))) {
-            smoke_result_.failure = "networkLocalCheckInvalid"; return false;
-        }
-        if (ui_.advanced_network) {
-            for (const char* row : {"heading", "apple", "microsoft"}) {
-                const auto* system = scene_.find(std::string("network.comparison.system.") + row);
-                const auto* physical = scene_.find(std::string("network.comparison.physical.") + row);
-                if (!system || !physical || system->rect.right >= physical->rect.left ||
-                    std::abs(system->rect.top - physical->rect.top) > 0.5f ||
-                    system->rect.right - system->rect.left < 56 || physical->rect.right - physical->rect.left < 56) {
-                    smoke_result_.failure = "networkComparisonColumnsInvalid"; return false;
-                }
-            }
-            for (int i : {0, 1}) {
-                const auto* top = scene_.find("probe." + std::to_string(i));
-                const auto* detail = scene_.find("network.probe." + std::to_string(i));
-                if (!top || !detail || top->checked != detail->checked) {
-                    smoke_result_.failure = "networkProbeSelectionOutOfSync"; return false;
-                }
-            }
-        }
-        ++smoke_result_.network_layouts_checked;
-    }
-    if (smoke_capture_stage_ == 22 || smoke_capture_stage_ == 23) {
-        for (const char* id : {"offline.result.long", "offline.result.endpoint"}) {
-            const auto* chip = scene_.find(id);
-            if (!chip || chip->kind != Kind::chip || !chip->compact || chip->name.find(L".example") == std::wstring::npos ||
-                (chip->action && chip->rect.bottom - chip->rect.top + 0.01f < tokens::kSizeMinTarget)) {
-                smoke_result_.failure = "resultChipFixtureInvalid." + std::string(id) +
-                    (chip ? ".height=" + std::to_string(chip->rect.bottom - chip->rect.top) : ".missing"); return false;
-            }
-            const auto layout = result_chip_layout(canvas_, *chip, chip->rect);
-            const float detail_width = canvas_.measure(chip->detail, TextStyle::caption, 10000).width;
-            if (!contains(chip->rect, layout.visual) || !contains(layout.visual, layout.label) || !contains(layout.visual, layout.detail) ||
-                layout.label.right <= layout.label.left || layout.detail.left < layout.label.right ||
-                layout.detail.right - layout.detail.left + 0.5f < detail_width ||
-                layout.visual.bottom - layout.visual.top > std::max(tokens::kSizeChipHeight, canvas_.line_height(TextStyle::caption) + 8) + 0.5f ||
-                (std::string_view(id) == "offline.result.long" &&
-                    canvas_.measure(chip->text, TextStyle::caption_strong, 10000).width <= layout.label.right - layout.label.left)) {
-                smoke_result_.failure = "resultChipStatusOrBoundsInvalid"; return false;
-            }
-            if (chip->action && scene_.hit((chip->rect.left + chip->rect.right) / 2, (chip->rect.top + chip->rect.bottom) / 2) != chip) {
-                smoke_result_.failure = "resultChipHitTargetInvalid"; return false;
-            }
-            ++smoke_result_.result_chip_layouts_checked;
-        }
-        // Footer wrapping is tested with fake labels independently of runtime data.
-        Scene footer;
-        Builder builder(footer, canvas_, 0, 24, 300, 12);
-        builder.selector_row("offline.footer", L"离线布局样本 · .example · 完整检测 12:34:56 · 下次检测 12:35", {L"快速检测", L"完整检测"},
-            0, [](int) {}, L"离线说明", [] {}, true, 190);
-        const Widget* leading = nullptr;
-        for (const auto& widget : footer.widgets)
-            if (widget.kind == Kind::text && (!leading || widget.rect.bottom > leading->rect.bottom)) leading = &widget;
-        const Widget* picker = nullptr;
-        for (const auto& widget : footer.widgets) if (widget.kind == Kind::radio && (!picker || widget.rect.top < picker->rect.top)) picker = &widget;
-        if (!leading || leading->kind != Kind::text || !picker || std::abs(picker->rect.top - leading->rect.bottom - tokens::kSpaceS) > 0.5f) {
-            smoke_result_.failure = "stackedFooterSpacingInvalid"; return false;
-        }
-        ++smoke_result_.stacked_footer_layouts_checked;
-    }
-    ++smoke_result_.checked_layouts;
-    return true;
-}
-
-bool MainWindow::validate_smoke_dpi_matrix() {
-    if (!offline_smoke_ || !app_ || !app_->offline_smoke()) return false;
-    constexpr float height = 500;
-    const float dpis[]{120, 144, 168, 192};
-    for (std::size_t index = 0; index < std::size(dpis); ++index) {
-        const float configured_dpi = dpis[index], scale = configured_dpi / 96;
-        for (float width : {480.0f, 500.0f}) {
-            HWND target = CreateWindowExW(0, L"STATIC", L"SZUConnect isolated DPI rendering", WS_POPUP,
-                0, 0, static_cast<int>(std::ceil(width * scale)), static_cast<int>(std::ceil(height * scale)),
-                nullptr, nullptr, instance_, nullptr);
-            if (!target) { smoke_result_.failure = "configuredDpiWindowUnavailable"; return false; }
-            bool passed = true;
-            {
-                Canvas rendering;
-                passed = rendering.init() && rendering.attach(target, configured_dpi);
-                for (float text_scale : {1.0f, 1.5f}) {
-                    if (!passed) break;
-                    rendering.set_text_scale(text_scale);
-                    // Render the same management view with named-memory states, not
-                    // just the initial unknown-network fixture used by the page frames.
-                    for (int phase : {0, 1, 2, 3, 4, 5}) {
-                        auto snapshot = app_->snapshot();
-                        snapshot.mode = MonitoringMode::recover; snapshot.area = CampusArea::teaching;
-                        snapshot.has_saved = true; snapshot.remembered = phase != 0 && phase != 5;
-                        snapshot.needs_network_memory_update = false;
-                        snapshot.recovery_setup_has_network = snapshot.remembered;
-                        snapshot.needs_selection = false;
-                        snapshot.trusted = false; snapshot.can_trust = true;
-                        if (phase == 5) snapshot.area = CampusArea::automatic;
-                        snapshot.network_available = true; snapshot.sleeping = false;
-                        snapshot.paused = false; snapshot.holds.clear(); snapshot.cooldown_remaining.reset();
-                        snapshot.status = EngineStatus::unconfirmed;
-                        snapshot.can_remember = true; snapshot.can_verify_campus = true;
-                        snapshot.auto_login = AutoLoginState::awaitingProof;
-                        snapshot.online = true;
-                        snapshot.last_discovery.reset();
-                        snapshot.required_campus_confirmed = phase == 4;
-                        snapshot.required_campus_verification = phase == 4 ? Discovery::confirmed :
-                            phase == 3 ? Discovery::unconfirmed : Discovery::notChecked;
-                        if (phase == 3) snapshot.last_discovery = CampusDiscovery{Discovery::unconfirmed, Discovery::unconfirmed};
-                        if (phase == 4) {
-                            snapshot.last_discovery = CampusDiscovery{Discovery::confirmed, Discovery::confirmed};
-                            snapshot.auto_login = AutoLoginState::ready;
-                        }
-                        snapshot.proof_wait = "unconfirmed";
-                        snapshot.verifying_campus = phase == 2; snapshot.verifying_memory = false;
-                        snapshot.busy = phase == 2;
-                        UiState state = ui_; state.tutorial_visible = false; state.overlays.clear();
-                        Scene layout; layout.layers[0].viewport = D2D1::RectF(0, 0, width, height);
-                        ViewContext context{*app_, state, target, [] {}, [](const std::string&) {}, [] {}, [](const std::string&) {}};
-                        Builder builder(layout, rendering, 0, 24, width - 48, 24);
-                        builder.card_begin("surface", "border", tokens::kSpaceL, tokens::kRadiusLarge);
-                        build_inline_guard(builder, context, snapshot);
-                        builder.card_end();
-                        const auto* remember = layout.find("guard.remember");
-                        const auto* verify = layout.find("campus.verify");
-                        if ((phase == 0 && (!remember || verify || remember->text != T("memory.rememberTeaching"))) ||
-                            (phase == 1 && (remember || !verify || !layout.find("guard.forget") ||
-                                !layout.find("guard.campus.hint") || layout.find("guard.banner") || layout.find("guard.memory.state"))) ||
-                            (phase == 2 && (remember || verify || !layout.find("guard.memory.cancel") ||
-                                layout.find("status.campusVerification")->text != T("env.campusVerification.checking"))) ||
-                            ((phase == 3 || phase == 4) && (remember || !verify || !layout.find("guard.campus.hint") ||
-                                layout.find("guard.campus.hint")->text != T(phase == 3 ? "campus.verify.failedHint" : "campus.verify.confirmedHint"))) ||
-                            (phase == 5 && (!remember || verify || !layout.find("guard.once")))) {
-                            smoke_result_.failure = "configuredDpiMemoryManagementState"; passed = false; break;
-                        }
-                        const auto* memory_info = layout.find("guard.memory.info");
-                        const auto* campus_state = layout.find("status.campusVerification");
-                        const auto* mode = layout.find("guard.mode.0");
-                        const auto* companion = layout.find(phase == 5 ? "guard.once" : "guard.forget");
-                        const auto* memory_action = phase == 5 ? remember : verify;
-                        if (!memory_info || !campus_state || !mode || memory_info->rect.top < mode->rect.bottom - 0.5f ||
-                            std::abs(memory_info->rect.top + memory_info->rect.bottom - campus_state->rect.top - campus_state->rect.bottom) > 0.5f ||
-                            (companion && memory_action && std::abs(companion->rect.top - memory_action->rect.top) > 0.5f)) {
-                            smoke_result_.failure = "configuredDpiMemoryActionGrouping"; passed = false; break;
-                        }
-                        for (const auto& widget : layout.widgets) {
-                            if (widget.rect.left < 23.5f || widget.rect.right > width - 23.5f ||
-                                widget.rect.right < widget.rect.left || widget.rect.bottom < widget.rect.top) {
-                                smoke_result_.failure = "configuredDpiMemoryManagementBounds." + widget.id; passed = false; break;
-                            }
-                        }
-                        if (!passed || !rendering.begin()) { passed = false; break; }
-                        paint(rendering, palette_, layout, Interaction{}, width, height, 0);
-                        if (!rendering.end()) { smoke_result_.failure = "configuredDpiMemoryManagementPaint"; passed = false; break; }
-                    }
-                    if (!passed) break;
-                    for (Page page : {Page::connection, Page::records, Page::settings}) {
-                        UiState state = ui_; state.page = page; state.overlays.clear(); state.tutorial_visible = false;
-                        state.advanced_network = page == Page::connection;
-                        state.account_expanded = true; state.websites_expanded = true;
-                        state.caption_width = std::max(138.0f, 3 * std::ceil(46 * scale) / scale);
-                        Scene layout;
-                        ViewContext context{*app_, state, target, [] {}, [](const std::string&) {}, [] {}, [](const std::string&) {}};
-                        build_scene(layout, rendering, context, width, height);
-                        for (const auto& widget : layout.widgets) {
-                            const auto& rect = widget.rect;
-                            if (!std::isfinite(rect.left) || !std::isfinite(rect.right) || !std::isfinite(rect.top) ||
-                                !std::isfinite(rect.bottom) || rect.right < rect.left || rect.bottom < rect.top ||
-                                rect.left < -0.5f || rect.right > width + 0.5f) {
-                                smoke_result_.failure = "configuredDpiHorizontalBounds." + widget.id; passed = false; break;
-                            }
-                            if (widget.layer == 0 && !widget.scrolls && widget.focusable && rect.top < state.caption_height &&
-                                rect.right > width - state.caption_width - tokens::kSizeWindowsCaptionDragWidth + 0.5f) {
-                                smoke_result_.failure = "configuredDpiToolbarOverlap." + widget.id; passed = false; break;
-                            }
-                        }
-                        for (const char* id : {"frame.minimize", "frame.maximize", "frame.close"}) {
-                            const auto* caption = layout.find(id);
-                            if (!caption || std::abs(caption->rect.bottom - (state.caption_height - 1)) > 0.5f) {
-                                smoke_result_.failure = "configuredDpiCaptionEdge"; passed = false; break;
-                            }
-                        }
-                        if (page == Page::connection) {
-                            for (const char* row : {"heading", "apple", "microsoft"}) {
-                                const auto* system = layout.find(std::string("network.comparison.system.") + row);
-                                const auto* physical = layout.find(std::string("network.comparison.physical.") + row);
-                                if (!system || !physical || system->rect.right >= physical->rect.left ||
-                                    std::abs(system->rect.top - physical->rect.top) > 0.5f) {
-                                    smoke_result_.failure = "configuredDpiComparisonColumns"; passed = false; break;
-                                }
-                            }
-                            if (layout.find("network.technical") || layout.find("network.technical.summary") ||
-                                !layout.find("network.environment.access") || !layout.find("network.environment.campusService") ||
-                                !layout.find("network.probe.0") || !layout.find("network.probe.1") ||
-                                !layout.find("internet.strategy.heading") || !layout.find("internet.strategy.heading.info") ||
-                                !layout.find("internet.strategy.0") || !layout.find("internet.strategy.1")) {
-                                smoke_result_.failure = "configuredDpiInlineNetworkDetailsMissing"; passed = false;
-                            }
-                            for (const char* id : {"internet.strategy.scope", "internet.strategy.detail"}) {
-                                const auto* detail = layout.find(id);
-                                if (!detail) { smoke_result_.failure = "configuredDpiWebsiteStrategyDescriptionMissing"; passed = false; break; }
-                                const auto measured = rendering.measure(detail->text, detail->style, detail->rect.right - detail->rect.left);
-                                if (measured.height > 2 * rendering.line_height(detail->style) + 0.5f ||
-                                    measured.height > detail->rect.bottom - detail->rect.top + 0.5f) {
-                                    smoke_result_.failure = "configuredDpiWebsiteStrategyDescriptionWrap." + std::string(id); passed = false; break;
-                                }
-                                if (std::string_view(id) == "internet.strategy.detail") {
-                                    for (const char* key : {"website.strategy.system.detail", "website.strategy.direct.detail"}) {
-                                        const auto description = rendering.measure(T(key), detail->style, detail->rect.right - detail->rect.left);
-                                        if (description.height > 2 * rendering.line_height(detail->style) + 0.5f) {
-                                            smoke_result_.failure = "configuredDpiWebsiteStrategyOptionWrap." + std::string(key); passed = false; break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if (page == Page::settings) {
-                            for (const auto& pair : {std::pair{"settings.launch", "settings.description.settings.launch.detail"},
-                                std::pair{"wifi.autoJoin", "settings.description.wifiRecovery.autoJoinDetail"},
-                                std::pair{"wifi.powerOn", "settings.description.wifiRecovery.powerDetail"}}) {
-                                const auto* control = layout.find(pair.first); const auto* detail = layout.find(pair.second);
-                                if (!control || !detail || std::abs(detail->rect.left - control->rect.left - tokens::kSpaceS) > 0.5f) {
-                                    smoke_result_.failure = "configuredDpiSwitchDescriptionAlignment"; passed = false; break;
-                                }
-                            }
-                        }
-                        const auto info = rendering.text_rendering_info();
-                        if (!passed || std::abs(info.dpi - configured_dpi) > 0.01f || !info.target_opaque ||
-                            !info.custom_parameters || !info.follows_system_policy || !rendering.begin()) { passed = false; break; }
-                        paint(rendering, palette_, layout, Interaction{}, width, height, 0);
-                        if (!rendering.end()) { smoke_result_.failure = "configuredDpiNativePaintFailed"; passed = false; break; }
-                        ++smoke_result_.configured_dpi_layouts_checked[index];
-                    }
-                }
-            }
-            DestroyWindow(target);
-            if (!passed) {
-                if (smoke_result_.failure.empty()) smoke_result_.failure = "configuredDpiRenderTargetUnavailable";
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-void MainWindow::capture_smoke_frame(const std::string& page) {
-    if (!offline_smoke_ || !app_ || !app_->offline_smoke()) return;
-    const int previous_about_links = smoke_result_.about_links_checked;
-    if (smoke_capture_stage_ == 0 && !verify_smoke_window_presentation()) return;
-    if (smoke_capture_stage_ == 1 && !verify_smoke_caption_feedback()) return;
-    if (!validate_smoke_scene()) return;
-    if (smoke_capture_stage_ == 0 && (width_dip() > tokens::kSizeWindowsDefaultClientWidth + 0.5f ||
-        height_dip() > tokens::kSizeWindowsDefaultClientHeight + 0.5f)) {
-        smoke_result_.failure = "initialWindowNotCompact"; return;
-    }
-    auto unavailable = [this](const char* reason) {
-        if (smoke_result_.visual_unavailable.empty()) smoke_result_.visual_unavailable = reason;
-    };
-    RECT client{};
-    if (!GetClientRect(hwnd_, &client)) { unavailable("clientRectUnavailable"); return; }
-    const LONG width = client.right - client.left, height = client.bottom - client.top;
-    if (width < 64 || height < 64 || width > 2048 || height > 2048) { unavailable("captureDimensionsUnavailable"); return; }
-    const auto pixels_size = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4;
-    std::size_t total = 0;
-    for (const auto& frame : smoke_result_.visual_frames) total += frame.bmp.size();
-    if (smoke_result_.visual_frames.size() >= kSmokeFrameLabels.size() || total + pixels_size + kSmokeBitmapHeaderBytes > kSmokeBitmapBudgetBytes) {
-        unavailable("captureBudgetExceeded"); return;
-    }
-    HDC source = GetDC(hwnd_);
-    if (!source) { unavailable("captureDCUnavailable"); return; }
-    HDC destination = CreateCompatibleDC(source);
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = width; info.bmiHeader.biHeight = -height;
-    info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32; info.bmiHeader.biCompression = BI_RGB;
-    void* raw_pixels = nullptr;
-    HBITMAP bitmap = destination ? CreateDIBSection(source, &info, DIB_RGB_COLORS, &raw_pixels, nullptr, 0) : nullptr;
-    if (!destination || !bitmap || !raw_pixels) {
-        if (bitmap) DeleteObject(bitmap);
-        if (destination) DeleteDC(destination);
-        ReleaseDC(hwnd_, source); unavailable("captureBitmapUnavailable"); return;
-    }
-    HGDIOBJ previous = SelectObject(destination, bitmap);
-    if (!previous || previous == reinterpret_cast<HGDIOBJ>(static_cast<LONG_PTR>(-1))) {
-        DeleteObject(bitmap); DeleteDC(destination); ReleaseDC(hwnd_, source); unavailable("captureSelectUnavailable"); return;
-    }
-    std::memset(raw_pixels, 0, pixels_size);
-    // Runs only after EndPaint on a separate posted message. Never sends WM_PAINT/WM_PRINT recursively.
-    DwmFlush();
-    const bool copied = BitBlt(destination, 0, 0, width, height, source, 0, 0, SRCCOPY) != FALSE;
-    GdiFlush();
-    const auto* pixels = static_cast<const std::uint8_t*>(raw_pixels);
-    std::size_t varied = 0, visible = 0;
-    if (copied) for (std::size_t offset = 0; offset < pixels_size; offset += 4) {
-        visible += pixels[offset] > 8 || pixels[offset + 1] > 8 || pixels[offset + 2] > 8;
-        varied += pixels[offset] != pixels[0] || pixels[offset + 1] != pixels[1] || pixels[offset + 2] != pixels[2];
-    }
-    // Verify the painted selection fill independently of checked state and layout.
-    int selection_samples = 0;
-    bool selections_painted = true;
-    // Help and About have no choices. Their background navigation is covered by the modal;
-    // report zero samples for those hidden pixels.
-    const bool about_label = page == "about" || page == "about-detail" || page == "about-text150";
-    const bool help_label = page == "help" || page == "help-expanded" || page == "help-detail" || page == "help-text150";
-    const bool selection_not_applicable = (about_label || help_label) && scene_.top_layer() == 1 &&
-        ui_.overlays.size() == 1 && (ui_.overlays.front() == "about" || ui_.overlays.front() == "help") &&
-        std::none_of(scene_.widgets.begin(), scene_.widgets.end(), [this](const Widget& widget) {
-            return widget.layer == scene_.top_layer() && (widget.kind == Kind::nav || widget.kind == Kind::radio);
-        });
-    if (copied) for (const auto& widget : scene_.widgets) {
-        if (!widget.checked || (widget.kind != Kind::nav && !(widget.kind == Kind::radio && widget.compact))) continue;
-        if (widget.layer != scene_.top_layer()) continue;
-        const auto rect = scene_.visible_rect(widget);
-        const float sample_x = (rect.left + rect.right) / 2;
-        const float visual_height = widget.kind == Kind::nav ? tokens::kSizeDesktopNavigationVisualHeight : tokens::kSizeDesktopPickerVisualHeight;
-        const float sample_y = rect.top + (rect.bottom - rect.top - visual_height) / 2 + 3.0f;
-        const auto& viewport = scene_.layers[static_cast<std::size_t>(widget.layer)].viewport;
-        if (widget.scrolls && (sample_y < viewport.top || sample_y >= viewport.bottom)) continue;
-        const int px = static_cast<int>(sample_x * dpi_ / 96.0f), py = static_cast<int>(sample_y * dpi_ / 96.0f);
-        if (px < 0 || py < 0 || px >= width || py >= height) continue;
-        const std::size_t offset = (static_cast<std::size_t>(py) * static_cast<std::size_t>(width) + static_cast<std::size_t>(px)) * 4;
-        const COLORREF expected = to_colorref(widget.kind == Kind::nav ? palette_.surface : palette_.selection_fill);
-        if (std::abs(static_cast<int>(pixels[offset]) - static_cast<int>(GetBValue(expected))) > 4 ||
-            std::abs(static_cast<int>(pixels[offset + 1]) - static_cast<int>(GetGValue(expected))) > 4 ||
-            std::abs(static_cast<int>(pixels[offset + 2]) - static_cast<int>(GetRValue(expected))) > 4) {
-            selections_painted = false;
-            smoke_result_.failure = "selectionHighlightMissing." + page + "." + widget.id;
-            unavailable("selectionHighlightMissing"); break;
-        }
-        ++selection_samples;
-    }
-    if (selection_samples == 0 && !selection_not_applicable && smoke_result_.failure.empty()) {
-        selections_painted = false; smoke_result_.failure = "selectionHighlightNotSampled." + page;
-    }
-    // Compare real pixels across the shared bottom edge, including all three caption zones.
-    int edge_samples = 0;
-    bool edge_painted = copied;
-    const int edge_y = static_cast<int>((ui_.toolbar_height - 1) * dpi_ / 96.0f);
-    const int ref_x = static_cast<int>(6 * dpi_ / 96.0f);
-    if (edge_y < 4 || edge_y >= height || ref_x >= width) edge_painted = false;
-    if (edge_painted) {
-        const auto ref = (static_cast<std::size_t>(edge_y) * width + ref_x) * 4;
-        const auto above = (static_cast<std::size_t>(edge_y - 4) * width + ref_x) * 4;
-        bool distinct = false;
-        for (int channel = 0; channel < 3; ++channel) distinct |= std::abs(static_cast<int>(pixels[ref + channel]) - pixels[above + channel]) > 4;
-        edge_painted = distinct;
-        for (int i = 0; i < 9 && edge_painted; ++i) {
-            const float caption_left = width_dip() - ui_.caption_width;
-            const float sample_x = i < 6 ? caption_left * (i + 1.0f) / 7.0f : caption_left + ui_.caption_width * (i - 6 + 0.5f) / 3.0f;
-            const int x = static_cast<int>(sample_x * dpi_ / 96.0f);
-            const auto sample = (static_cast<std::size_t>(edge_y) * width + x) * 4;
-            for (int channel = 0; channel < 3; ++channel)
-                if (std::abs(static_cast<int>(pixels[ref + channel]) - pixels[sample + channel]) > 2) edge_painted = false;
-            if (edge_painted) ++edge_samples;
-        }
-    }
-    if (!edge_painted) { smoke_result_.failure = "toolbarBottomEdgeMissing." + page; unavailable("toolbarBottomEdgeMissing"); }
-    // The four-character product name remains visible at every window width.
-    const auto* branding = scene_.find("nav.brand");
-    const bool text_brand = branding != nullptr;
-    int branding_samples = 0;
-    if (copied && branding) {
-        const float scale = dpi_ / 96.0f;
-        const int left = std::clamp(static_cast<int>(std::floor(branding->rect.left * scale)), 0, static_cast<int>(width));
-        const int right = std::clamp(static_cast<int>(std::ceil(branding->rect.right * scale)), 0, static_cast<int>(width));
-        const int top = std::clamp(static_cast<int>(std::floor(branding->rect.top * scale)), 0, static_cast<int>(height));
-        const int bottom = std::clamp(static_cast<int>(std::ceil(branding->rect.bottom * scale)), 0, static_cast<int>(height));
-        const COLORREF background = to_colorref(palette_.surface);
-        for (int y = top; y < bottom; ++y) for (int x = left; x < right; ++x) {
-            const auto offset = (static_cast<std::size_t>(y) * width + x) * 4;
-            if (std::abs(static_cast<int>(pixels[offset]) - static_cast<int>(GetBValue(background))) > 24 ||
-                std::abs(static_cast<int>(pixels[offset + 1]) - static_cast<int>(GetGValue(background))) > 24 ||
-                std::abs(static_cast<int>(pixels[offset + 2]) - static_cast<int>(GetRValue(background))) > 24) ++branding_samples;
-        }
-    }
-    const bool branding_painted = branding_samples >= 12 && text_brand;
-    if (!branding_painted) { smoke_result_.failure = "navigationBrandingNotPainted." + page; unavailable("navigationBrandingNotPainted"); }
-    const auto count = pixels_size / 4;
-    if (copied && selections_painted && edge_painted && branding_painted && visible > count / 20 && varied > count / 200) {
-        SmokeFrame frame; frame.page = page; frame.width = static_cast<unsigned>(width); frame.height = static_cast<unsigned>(height);
-        frame.client_width_dip = width_dip(); frame.client_height_dip = height_dip();
-        frame.text_scale = smoke_text_scale_; frame.dark = smoke_dark_;
-        frame.text_rendering = canvas_.text_rendering_info();
-        frame.app_icon_painted = canvas_.app_icon_painted();
-        frame.navigation_tier = "brand";
-        frame.branding_pixel_samples = branding_samples;
-        frame.selection_samples = selection_samples;
-        frame.selection_check_applicable = !selection_not_applicable;
-        frame.about_links_checked = smoke_result_.about_links_checked - previous_about_links;
-        frame.header_edge_samples = edge_samples;
-        frame.bmp.reserve(pixels_size + 54);
-        auto put16 = [&frame](std::uint16_t value) { frame.bmp.push_back(static_cast<std::uint8_t>(value)); frame.bmp.push_back(static_cast<std::uint8_t>(value >> 8)); };
-        auto put32 = [&frame](std::uint32_t value) { for (unsigned shift = 0; shift < 32; shift += 8) frame.bmp.push_back(static_cast<std::uint8_t>(value >> shift)); };
-        put16(0x4D42); put32(static_cast<std::uint32_t>(pixels_size + 54)); put16(0); put16(0); put32(54);
-        put32(40); put32(frame.width); put32(static_cast<std::uint32_t>(-static_cast<std::int32_t>(height)));
-        put16(1); put16(32); put32(0); put32(static_cast<std::uint32_t>(pixels_size)); put32(0); put32(0); put32(0); put32(0);
-        frame.bmp.insert(frame.bmp.end(), pixels, pixels + pixels_size);
-        smoke_result_.visual_frames.push_back(std::move(frame));
-    } else unavailable(copied ? "captureBlankOrUniform" : "captureCopyUnavailable");
-    if (previous) SelectObject(destination, previous);
-    DeleteObject(bitmap); DeleteDC(destination); ReleaseDC(hwnd_, source);
 }
 
 float MainWindow::width_dip() const {
@@ -1415,63 +315,125 @@ void MainWindow::request_rebuild() {
 }
 
 void MainWindow::rebuild(bool prepare_hidden) {
-    if (!app_ || !ctx_) return;
+    const auto copy_notice = std::exchange(ui_.copy_notice, UiState::CopyNotice::none);
+    if (!app_ || !ctx_ || popup_drawing_ || (owner_ && hiding_)) return;
     scene_dirty_ = true;
-    if (!prepare_hidden && !scene_.widgets.empty() && (!IsWindowVisible(hwnd_) || IsIconic(hwnd_))) {
+    pending_activations_.clear();
+    if (ui_.website_details && std::find(ui_.overlays.begin(), ui_.overlays.end(), "websiteResult") == ui_.overlays.end())
+        ui_.clear_website_details();
+    if (!ui_.auto_login_prompt && ui_.home_area_baseline && ui_.home_form_area == app_->settings().area)
+        ui_.finish_home_area();
+    if (observed_draft_revision_ != app_->draft_revision()) {
+        clear_account_edits();
+        observed_draft_revision_ = app_->draft_revision();
+    }
+    if (!prepare_hidden && !scene_.widgets.empty() && (visuals_paused() || !IsWindowVisible(hwnd_) || IsIconic(hwnd_))) {
+        if (tray_guide() && !visuals_paused() && !IsWindowVisible(hwnd_)) refresh_tutorial();
         // Controller messages and tray updates still run. Defer only the hidden
         // scene; present_window prepares its latest layout before showing it.
         update_visual_timers();
         return;
     }
-    if (offline_smoke_) { smoke_capture_ready_ = false; ++smoke_scene_builds_; } // A changed scene must paint before its pixels are sampled.
+    if (!ui_.overlays.empty() || ui_.tutorial_visible) compact_window_.stop_animation(hwnd_);
+    if (resize_for_page()) return;
+    if (offline_smoke_ && exercise_controls_ && !smoke_open_.ready) smoke_open_.fitted = motion_clock();
+    if (offline_smoke_) ++smoke_scene_builds_;
     if (!theme_applied_ || app_->settings().appearance != applied_appearance_) apply_theme();
-    update_visual_timers();
     const float w = width_dip(), h = height_dip();
-    RECT caption{};
-    const float scale = dpi_ / 96.0f;
-    ui_.caption_width = SUCCEEDED(DwmGetWindowAttribute(hwnd_, DWMWA_CAPTION_BUTTON_BOUNDS, &caption, sizeof caption)) && caption.right > caption.left
-        ? std::clamp((caption.right - caption.left) / scale, 3 * tokens::kSizeMinTarget, 192.0f)
-        : 3 * tokens::kSizeWindowsCaptionButtonWidth;
-    ui_.maximized = IsZoomed(hwnd_) != FALSE;
+    ui_.maximized = IsZoomed(hwnd_) != FALSE || (!owner_ && !ui_.anchored && w >= CompactWindow::split_width &&
+        w > static_cast<float>(compact_window_.panel_width()) + 1.f);
     if (w <= 1 || h <= 1) return;
+    ui_.home_reduced_motion = reduce_motion_ || palette_.high_contrast || limit_motion();
+    const auto search = edits_.find("records.search");
+    if (ui_.history_searching && ui_.home_focus.empty() && search != edits_.end() &&
+        GetFocus() == search->second && ui_.overlays.empty() && !ui_.auto_login_prompt) {
+        // Preserve a focused native edit when the header becomes scrollable.
+        ui_.home_focus = "records.search";
+    }
+    const bool opening_search = ui_.home_focus == "records.search";
+    const auto guide_focus = ui_.tutorial_visible ? ui_.home_focus : std::string{};
+    if (opening_search) history_focus_pending_ = true;
+    if (ui_.home_focus == "records.openSearch") restore_focus_ = ui_.home_focus;
+    const auto opening_record = keyboard_cues_ && ui_.home_focus.starts_with("records.row.") ? ui_.home_focus : std::string{};
+    bool same_page = false;
+    if (station_motion_.selected() != ui_.detail_station && ui_.advanced_network && control_motion_allowed()) {
+        // 旧组只留只读文字做淡出。按钮、操作、辅助节点随旧场景一起失效。
+        std::erase_if(closing_facts_, [&](const Widget& old) { return old.anchor.back() - '0' == ui_.detail_station; });
+        for (const auto& item : scene_.widgets) {
+            if (item.kind != Kind::text || item.secret || !item.anchor.starts_with("station.body.")) continue;
+            auto& ghost = closing_facts_.emplace_back(item);
+            ghost.role = Role::none;
+            ghost.id.clear();
+            ghost.action = {};
+            ghost.step = {};
+            ghost.focusable = ghost.live = false;
+        }
+    }
     build_scene(scene_, canvas_, *ctx_, w, h);
+    {
+        fit_compact_window();
+        const float next = height_dip();
+        const float next_width = width_dip();
+        // A detached caption uses space that used to belong to the footer.
+        // Lay it out again at the fitted height before releasing capture.
+        const bool detached_resize = compact_window_.dragging() && !ui_.anchored && std::abs(next - h) > .01f;
+        if (detached_resize || (ui_.tutorial_visible && std::abs(next - h) > .01f) || std::abs(next_width - w) > 0.01f ||
+            scene_.crosses_header_boundary(h, next)) {
+            if (opening_search) ui_.home_focus = "records.search";
+            if (!guide_focus.empty()) ui_.home_focus = guide_focus;
+            build_scene(scene_, canvas_, *ctx_, next_width, next);
+            fit_compact_window();
+        }
+        const auto snap = app_->snapshot();
+        const CompactRevision revision{snap.epoch, app_->report_revision(), app_->system_probe_display().revision,
+                                       app_->context_revision(), snap.discovery_revision, app_->wifi_revision(),
+                                       snap.generation.value_or(0), app_->active_check(), snap.trust_revision};
+        auto navigation = std::to_string(static_cast<int>(ui_.page)) + ":" + std::to_string(ui_.settings_tab) +
+            (ui_.settings_edit_account ? ":editingAccount" : "") + ":" + std::to_string(ui_.detail_station) +
+            ":" + std::to_string(ui_.proxy_assistant_client) +
+            (ui_.advanced_network ? ":details" : "") + (ui_.auto_login_prompt ? ":form" : "") +
+            (ui_.history_searching ? ":search" : "") + (ui_.settings_guard_expanded ? ":guard" : "") +
+            (scene_.right_pane ? ":split" : "") + (ui_.tutorial_visible ? ":guide" + std::to_string(ui_.tutorial_step) : "") +
+            ":" + std::to_string(ui_.history_revision) + ":" + std::to_string(app_->draft_revision()) +
+            ":" + std::to_string(local_edit_revision_) +
+            ":" + std::to_string(static_cast<int>(ui_.home_form_area)) + ":" + std::to_string(ui_.home_form_generation) +
+            (app_->account_area_review_required() ? ":review" : "") +
+            (ctx_->pending_area(snap) ? ":areaDraft" : "") +
+            (ui_.show_password ? ":visible" : ":concealed") + ":" + std::to_string(app_->diagnostics_export_revision()) +
+            ":" + ui_.records_feedback + (ui_.copied == "network.more" ? ":copied" :
+                ui_.copied == "network.copy.failed" ? ":copyFailed" : "") +
+            (ui_.update_checking ? ":checking" : "") + (ui_.update_dismissed ? ":dismissed" : "") +
+            (ui_.update_available ? ":available" : "") + ":" + win::narrow(ui_.update_version) +
+            (ui_.update_installing ? ":installing" : "") + (ui_.update_can_install ? ":installable" : "") +
+            ":" + std::to_string(ui_.update_offer_id) +
+            (ui_.overlays.empty() ? "" : ":" + ui_.overlays.back() + ":" + std::to_string(ui_.confirmation_serial));
+        const bool same_targets = previous_network_selection_ == ui_.settings_network_selection &&
+            previous_website_selection_ == ui_.settings_website_selection;
+        if (previous_revision_ != revision) closing_facts_.clear();
+        same_page = same_targets && previous_revision_ && previous_revision_->credentials == revision.credentials &&
+            previous_navigation_ == navigation;
+        if (!same_targets || previous_revision_ != revision || previous_navigation_ != navigation) {
+            if (previous_revision_) {
+                cancel_press();
+                cancel_signal();
+                access_->invalidate_nodes();
+            }
+            ++content_generation_;
+            previous_revision_ = revision;
+            previous_network_selection_ = ui_.settings_network_selection;
+            previous_website_selection_ = ui_.settings_website_selection;
+            previous_navigation_ = std::move(navigation);
+        }
+    }
+    if (!restore_focus_.empty()) {
+        if (const auto* target = scene_.find(restore_focus_); target && target->layer == scene_.top_layer() &&
+            target->enabled && target->focusable) interaction_.focused = restore_focus_;
+        restore_focus_.clear();
+    }
+    if (offline_smoke_ && exercise_controls_ && !smoke_open_.ready) smoke_open_.scene = motion_clock();
+    update_popup_backdrop();
+    if (offline_smoke_ && exercise_controls_ && !smoke_open_.ready) smoke_open_.backdrop = motion_clock();
     update_frame_margins();
-    if (offline_smoke_ && smoke_capture_stage_ == 11) {
-        // An internal, fake-data-only glyph specimen. Keep the real header so
-        // brand painting and selected navigation are verified in the same frame.
-        std::erase_if(scene_.widgets, [](const Widget& widget) { return widget.scrolls; });
-        Builder sample(scene_, canvas_, 0, 24, w - 48, 84, false);
-        sample.heading(L"文字可读性样本");
-        sample.text(L"字体：" + canvas_.text_rendering_info().font_family, TextStyle::caption);
-        sample.gap(16);
-        const std::wstring glyphs = L"十 土 士 干 千 王 三 田 目 日 口 中";
-        sample.text(L"12 DIP · 小字", TextStyle::caption);
-        sample.text(glyphs, TextStyle::caption, "textPrimary");
-        sample.gap(16);
-        sample.text(L"14 DIP · 正文", TextStyle::caption);
-        sample.text(glyphs, TextStyle::body, "textPrimary");
-        sample.text(L"深大随连  快速检测  校园网络  Wi-Fi 0123456789", TextStyle::body, "textPrimary");
-        sample.gap(16);
-        sample.text(L"14 DIP · 强调", TextStyle::caption);
-        sample.text(glyphs, TextStyle::body_strong, "textPrimary");
-        sample.gap(16);
-        sample.text(L"18 DIP · 标题", TextStyle::caption);
-        sample.text(glyphs, TextStyle::title, "textPrimary");
-    }
-    if (offline_smoke_ && (smoke_capture_stage_ == 22 || smoke_capture_stage_ == 23)) {
-        // Long hostnames are display fixtures only. No URL is handed to a service.
-        std::erase_if(scene_.widgets, [](const Widget& widget) { return widget.scrolls; });
-        Builder sample(scene_, canvas_, 0, 24, w - 48, ui_.toolbar_height + 12, false);
-        sample.card_begin("surface", "border", tokens::kSpaceM, tokens::kRadiusLarge);
-        sample.text(L"离线布局样本 · .example 测试数据", TextStyle::caption, "textSecondary");
-        sample.gap(tokens::kSpaceS);
-        const std::wstring host = L"a-very-long-offline-layout-sample-with-a-long-name-and-no-network-requests.example";
-        std::vector<ChipSpec> chips{
-            {host + L" 访问受限", "warning", "alertTriangle", host + L"：访问受限", "offline.result.long", [] {}, host},
-            {L"sample.example 检测中…", "busy", "loader", L"sample.example：检测中…", "offline.result.endpoint", {}, L"sample.example"}};
-        sample.chips(std::move(chips));
-        sample.card_end();
-    }
     const Widget* focused = scene_.find(interaction_.focused);
     if (!focused || !focused->enabled || !focused->focusable || focused->layer != scene_.top_layer()) {
         interaction_.focused.clear();
@@ -1480,43 +442,494 @@ void MainWindow::rebuild(bool prepare_hidden) {
             if (!order.empty()) interaction_.focused = order.front()->id;
         }
     }
+    std::set<std::string> fields;
+    for (const auto& item : scene_.widgets)
+        if (item.kind == Kind::field && item.layer == scene_.top_layer()) fields.insert(item.id);
+    settle_control_motion(fields != visible_edits_);
     layout_edits();
     scene_dirty_ = false;
-    if (const Widget* headline = scene_.find("status.headline"); headline && headline->text != last_headline_) {
-        last_headline_ = headline->text;
-        access_->live_region("status.headline");
+    if (popup_.ready() && tray_transition_.opening()) {
+        const auto layout = compact_window_.tray_layout(hwnd_);
+        bool keep = same_page && layout && can_animate_popup();
+        if (keep) {
+            popup_drawing_ = true;
+            keep = popup_.refresh(hwnd_, *layout, scene_, palette_, taskbar_dark_, dpi_,
+                                  canvas_.text_rendering_info().text_scale, spin_, tray_transition_.progress(), &canvas_);
+            popup_drawing_ = false;
+        }
+        if (keep) popup_generation_ = content_generation_;
+        else finish_popup(ui_.anchored);
+    } else if (!owner_ && ui_.anchored && !restore_attached_ && !popup_.ready() && IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) {
+        if (const auto layout = compact_window_.tray_layout(hwnd_)) {
+            tray_edge_ = static_cast<UINT>(layout->edge);
+            tray_.set_collapse(1., tray_edge_, true);
+        }
+    }
+    update_visual_timers();
+    focus_history_search();
+    if (!opening_record.empty() && IsWindowVisible(hwnd_)) set_focus(opening_record, true);
+    rebuild_tooltips();
+    for (auto& item : scene_.widgets) {
+        if ((owner_ && (item.id == "about.update.result" || item.id == "settings.updates.status")) ||
+            item.id == "records.feedback" || item.id == "network.copy.feedback" ||
+            item.id == "settings.export.feedback") item.live = true;
+    }
+    const bool record_copy = current_record_copy(*ctx_);
+    if (host_interactive()) {
+        const auto announce = [&](const char* id, std::wstring* last) {
+            auto* item = scene_.find(id);
+            if (!item || !item->live || item->text.empty() || item->layer != scene_.top_layer()) return;
+            if (last) {
+                if (item->text == *last) return;
+                *last = item->text;
+            } else if (offline_smoke_) ++smoke_copy_announcements_;
+            access_->live_region(id);
+        };
+        announce("status.headline", &last_headline_);
+        if (copy_notice == UiState::CopyNotice::network) announce("network.copy.feedback", nullptr);
+        if (record_copy) {
+            if (copy_notice == UiState::CopyNotice::records) announce("records.feedback", nullptr);
+        } else if (!app_->diagnostics_export_feedback().empty()) {
+            auto& announced = (owner_ ? owner_ : this)->last_export_announcement_;
+            const auto revision = app_->diagnostics_export_revision();
+            const auto* item = scene_.find(owner_ ? "settings.export.feedback" : "records.feedback");
+            if (announced != revision && item && item->live && !item->text.empty() && item->layer == scene_.top_layer()) {
+                announced = revision;
+                if (offline_smoke_) ++smoke_export_announcements_;
+                access_->live_region(item->id);
+            }
+        }
+        if (ui_.update_checking) last_update_result_.clear();
+        else if (owner_ && !ui_.update_background_checking)
+            announce(ui_.tool == "about" ? "about.update.result" : "settings.updates.status", &last_update_result_);
     }
     access_->structure_changed();
     refresh_info();
+    refresh_tutorial();
     InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::watch_visibility() {
+    if (owner_ || offline_smoke_) return;
+    display_watch_ = RegisterPowerSettingNotification(hwnd_, &GUID_SESSION_DISPLAY_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE);
+    session_watch_ = WTSRegisterSessionNotification(hwnd_, NOTIFY_FOR_THIS_SESSION) != FALSE;
+}
+
+void MainWindow::unwatch_visibility() {
+    if (session_watch_) WTSUnRegisterSessionNotification(hwnd_);
+    if (display_watch_) UnregisterPowerSettingNotification(display_watch_);
+    session_watch_ = false;
+    display_watch_ = nullptr;
+}
+
+void MainWindow::set_visual_pause(VisualPause::Reason reason, bool active) {
+    if (owner_ || offline_smoke_ || !visual_pause_.set(reason, active)) return;
+    const auto refresh = [active](MainWindow& window) {
+        if (!window.hwnd_ || !IsWindow(window.hwnd_)) return;
+        if (active) {
+            if (window.tutorial_) window.tutorial_->hide();
+            if (window.owner_ && window.hiding_) window.finish_tool_exit();
+            window.finish_popup(window.ui_.anchored && IsWindowVisible(window.hwnd_));
+            window.cancel_signal();
+            if (window.compact_window_.dragging())
+                window.compact_window_.end_pull(window.hwnd_, !window.ui_.anchored);
+            if (window.ui_.show_password) {
+                window.ui_.show_password = false;
+                const auto password = window.edits_.find("account.password");
+                if (password != window.edits_.end()) SendMessageW(password->second, EM_SETPASSWORDCHAR, 0x25CF, 0);
+            }
+            window.pending_activations_.clear();
+            window.cancel_press();
+            if (window.access_) window.access_->invalidate_nodes();
+            window.stop_visual_timers();
+            window.compact_window_.stop_animation(window.hwnd_);
+        } else {
+            window.rebuild();
+        }
+    };
+    refresh(*this);
+    for (auto& [name, tool] : tools_) if (tool) refresh(*tool);
+    if (active) tray_.suspend_motion();
+    else update_tray();
+}
+
+void MainWindow::stop_visual_timers() {
+    if (history_deadline_) {
+        KillTimer(hwnd_, kTimerHistory);
+        history_deadline_.reset();
+    }
+    occlusion_stopped_signal_ = false;
+    stop_control_motion();
+    stop_signal_timer();
+    canvas_.update_motion(scene_, false, true);
+    if (spin_timer_armed_) KillTimer(hwnd_, kTimerSpin);
+    if (clock_timer_armed_) KillTimer(hwnd_, kTimerUiClock);
+    if (paint_retry_ms_) KillTimer(hwnd_, kTimerPaintRetry);
+    paint_retry_ms_ = 0;
+    spin_timer_armed_ = clock_timer_armed_ = false;
+    spin_damage_ = {};
+    spin_ = 0;
+}
+
+bool MainWindow::start_popup_clock() {
+    if (offline_smoke_ && !exercise_controls_) return SetTimer(hwnd_, TrayPopup::timer, motion::frame_interval_ms, nullptr) != 0;
+    return compact_window_.start_track(hwnd_, CompactWindow::Track::popup);
+}
+
+void MainWindow::stop_popup_clock() {
+    if (offline_smoke_ && !exercise_controls_) KillTimer(hwnd_, TrayPopup::timer);
+    else compact_window_.stop_track(CompactWindow::Track::popup);
+}
+
+bool MainWindow::control_motion_allowed() const {
+    return (!offline_smoke_ || exercise_controls_) && !visuals_paused() && !reduce_motion_ && !palette_.high_contrast &&
+           !limit_motion() && !tray_transition_.live();
+}
+
+bool MainWindow::sample_sheet(Scene& scene, double now, bool animate) {
+    const auto sheet = scene.top_layer() > 0 && !ui_.overlays.empty() ?
+        ui_.overlays.back() + std::to_string(ui_.confirmation_serial) : std::string{};
+    if (sheet != control_sheet_) {
+        control_sheet_ = sheet;
+        sheet_since_ = now;
+    }
+    if (sheet_exit_) {
+        const double left = sheet_exit_->until - now;
+        if (animate && left > 0 && sheet.empty() && sheet_exit_->tab == ui_.settings_tab && !ui_.tutorial_visible) {
+            auto& image = sheet_exit_->image;
+            image.dialog_in = static_cast<float>(eased(Ease::out, left / design::time::dialog));
+            image.smoke_in = static_cast<float>(std::min(1., left / design::time::fast));
+            scene.dialog_in = scene.smoke_in = 1;
+            sheet_since_ = -1;
+            return true;
+        }
+        sheet_exit_.reset();
+    }
+    if (!animate || sheet.empty() || sheet_since_ < 0 || now - sheet_since_ >= design::time::dialog) {
+        sheet_elapsed_ = design::time::dialog;
+        sheet_since_ = -1;
+        scene.dialog_in = scene.smoke_in = 1;
+        return false;
+    }
+    const double elapsed = sheet_elapsed_ = std::max(0., now - sheet_since_);
+    scene.dialog_in = static_cast<float>(eased(Ease::out, elapsed / design::time::dialog));
+    scene.smoke_in = static_cast<float>(std::min(1., elapsed / design::time::fast));
+    return true;
+}
+
+// 每次绘制前算一遍：悬停、按下、选中、滑动、换页和刷新箭头都从这里取数值。
+// 有动画在走就让帧时钟继续，走完就停，空闲时不占用处理器。
+void MainWindow::update_looks(Scene& scene, const Interaction& shown) {
+    const bool animate = control_motion_allowed();
+    control_motion_.begin(motion_clock(), animate);
+    const auto* menu = animate && detach_menu_.moving(control_motion_.now()) ? scene.find("compact.more") : nullptr;
+    const bool dropping = menu && scene.find("compact.close");
+    const float drop = dropping ? static_cast<float>(detach_menu_.at(control_motion_.now())) : 1.f;
+    if (dropping) control_motion_.keep();
+    else detach_menu_ = {};
+    if (station_motion_.sample(control_motion_.now(), scene.layers.front().scroll, animate)) control_motion_.keep();
+    else closing_facts_.clear();
+    const int top = scene.top_layer();
+    bool arrow = false;
+    for (auto& w : scene.widgets) {
+        WidgetLook look;
+        const bool hot = w.enabled && w.layer == top && !w.id.empty() && w.id == shown.hovered;
+        const bool station_name = w.id.starts_with("home.station.");
+        const bool selectable = w.kind == Kind::toggle || w.kind == Kind::radio || w.control == CompactControl::tab ||
+            w.control == CompactControl::list_row || w.tone == "disclosureChevron" ||
+            (w.control == CompactControl::row_button && w.tone == "down");
+        if (w.kind == Kind::field && w.compact && !w.id.empty())
+            control_motion_.field(w.id, w.enabled && w.layer == top && w.id == shown.focused, look);
+        else if (w.control != CompactControl::none && !w.id.empty())
+            control_motion_.feel(w.id, hot, hot && w.id == shown.pressed,
+                                 station_name ? double(w.color == "textPrimary") : selectable ? double(w.checked) : -1., look,
+                                 w.control == CompactControl::checkbox, w.kind == Kind::toggle);
+        if (w.anchor.starts_with("station.")) station_motion_.follow(w.anchor, w.rect.bottom, look, w.tone == "stationChevron");
+        else control_motion_.follow(w.anchor, look, w.control == CompactControl::card);
+        if (w.layer == 0 && w.scrolls) control_motion_.page(look);
+        if (w.control == CompactControl::pill) {
+            float left = 0, right = 0;
+            control_motion_.pill(w.rect.left, w.rect.right - w.rect.left, left, right);
+            look.dx = left - w.rect.left;
+            look.grow = (right - left) - (w.rect.right - w.rect.left);
+        }
+        if (w.id == "home.refresh" || w.id == "home.cancel") {
+            look.turn = control_motion_.spin(w.kind == Kind::spinner);
+            arrow = true;
+        }
+        if (dropping) {
+            if (w.id == "compact.more" || w.group == "moreBadge")
+                look.dy += (design::size::more_top - menu->rect.top) * (1.f - drop);
+            else if (w.group == "caption")
+                look.alpha *= std::clamp((drop - .54f) / .46f, 0.f, 1.f);
+        }
+        w.look = look;
+    }
+    if (!arrow) control_motion_.stop_spin();
+    if (sample_sheet(scene, control_motion_.now(), animate)) control_motion_.keep();
+    if (animate && scroll_.moving(control_motion_.now())) control_motion_.keep();
+    const bool more = control_motion_.end();
+    const auto track = CompactWindow::Track::controls;
+    if (more && !compact_window_.tracking(track)) {
+        if (!compact_window_.start_track(hwnd_, track)) {        // 帧时钟起不来就直接到位，不留半截
+            control_motion_.reset();
+            detach_menu_ = {};
+            station_motion_ = {};
+            closing_facts_.clear();
+            sample_sheet(scene, control_motion_.now(), false);
+            for (auto& w : scene.widgets) w.look = {};
+        }
+    } else if (!more && compact_window_.tracking(track)) compact_window_.stop_track(track);
+    if (!sheet_exit_ && edits_waiting_ && scene.dialog_in >= 1 && !control_motion_.turning() && !compact_window_.revealing_tool())
+        PostMessageW(hwnd_, CompactWindow::edits_message, 0, 0);
+}
+
+// 按布局准备过渡文字，动画帧只绘制。被对话框遮住的编辑框已清空，密码只取掩码长度。
+void MainWindow::prepare_field_previews() {
+    const int top = scene_.top_layer();
+    scene_.paint_fields = edits_waiting_ || top > 0;
+    std::wstring account;
+    int dots = -1;
+    for (auto& w : scene_.widgets) {
+        if (w.kind != Kind::field) continue;
+        w.text.clear();
+        if (w.layer == top && !edits_waiting_) continue;
+        if (w.id == "account.account" || w.id == "account.password") {
+            const bool secret = w.id == "account.password";
+            w.detail = win::widen(copy::text(secret ? "account.passwordLabel" : "dashboard.accountPlaceholder"));
+            if (w.layer == top) {
+                const auto edit = edits_.find(w.id);
+                if (edit == edits_.end()) continue;
+                if (secret) w.text.assign(std::clamp(GetWindowTextLengthW(edit->second), 0, 40), L'\u25CF');
+                else w.text = window_text(edit->second);
+            } else {
+                if (dots < 0) {
+                    auto draft = app_->draft();
+                    dots = draft.password.empty() ? 0 : MultiByteToWideChar(CP_UTF8, 0, draft.password.data(),
+                                               static_cast<int>(draft.password.size()), nullptr, 0);
+                    win::wipe(draft.password);
+                    account = win::widen(draft.account);
+                }
+                if (secret) w.text.assign(std::clamp(dots, 0, 40), L'\u25CF');
+                else w.text = account;
+            }
+        } else if (w.id == "internet.url") {
+            w.text = ui_.internet_url;
+            w.detail = win::widen(copy::text("internet.addPlaceholder"));
+        } else if (w.id == "memory.name") {
+            w.text = ui_.network_name_draft;
+            w.detail = win::widen(copy::text(!ui_.overlays.empty() && ui_.overlays.back() == "wifiName" ?
+                        "wifiRecovery.windows.manualSSID.placeholder" : "memory.namePlaceholder"));
+        } else if (w.id == "help.search") w.text = ui_.help_search;
+        else if (w.id == "records.search") w.text = ui_.search;
+    }
+}
+
+void MainWindow::stop_control_motion() {
+    if (compact_window_.tracking(CompactWindow::Track::controls)) compact_window_.stop_track(CompactWindow::Track::controls);
+    control_motion_.reset();
+    detach_menu_ = {};
+    sample_sheet(scene_, 0, false);
+    station_motion_ = {};
+    closing_facts_.clear();
+    scroll_ = {};
+    for (auto& w : scene_.widgets) w.look = {};
+}
+
+// 页面重建后：同一页里的行从旧位置滑到新位置，新出现的行淡入；换了选项卡就整页从那一侧滑进来。
+void MainWindow::settle_control_motion(bool fields_changed) {
+    // 面板贴着托盘往上长，行的位置跟着窗口走，这时不再另外滑动；工具窗左上角不动，边长高边换页互不影响
+    const bool animate = control_motion_allowed() && IsWindowVisible(hwnd_) && (owner_ || !compact_window_.resizing());
+    const auto now = motion_clock();
+    sample_sheet(scene_, now, animate);
+    const auto view = std::to_string(static_cast<int>(ui_.page)) + ":" + ui_.tool + ":" + std::to_string(ui_.settings_tab) + ":" +
+        (ui_.overlays.empty() ? "" : ui_.overlays.back()) + (ui_.anchored ? ":tray" : ":window") +
+        (scene_.right_pane ? ":split" : "") + (ui_.advanced_network ? ":details" : "");
+    const bool same = view == control_view_;
+    if (!same && ui_.page == Page::settings && ui_.overlays.empty() && control_tab_ >= 0 && control_tab_ != ui_.settings_tab) {
+        control_motion_.turn_page(now, ui_.settings_tab > control_tab_ ? 1 : -1, animate, control_tab_, ui_.settings_tab);
+    }
+    if (!same) scroll_ = {};
+    control_tab_ = ui_.page == Page::settings ? ui_.settings_tab : -1;
+    control_view_ = view;
+    std::map<std::string, std::pair<float, float>> spots;
+    StationMotion::Tops tops{};
+    unsigned rows = 0;
+    for (const auto& w : scene_.widgets) {
+        if (w.anchor.empty()) continue;
+        if (w.anchor.starts_with("station.")) {
+            if (w.anchor.starts_with("station.row.")) {
+                const auto i = static_cast<std::size_t>(w.anchor.back() - '0');
+                if (i < tops.size() && !(rows & (1u << i))) {
+                    tops[i] = w.rect.top;
+                    rows |= 1u << i;
+                }
+            }
+            continue;
+        }
+        auto [it, fresh] = spots.try_emplace(w.anchor, w.rect.top, w.rect.bottom);
+        if (!fresh) it->second = {std::min(it->second.first, w.rect.top), std::max(it->second.second, w.rect.bottom)};
+    }
+    for (const auto& [key, spot] : spots) control_motion_.place(key, spot.first, spot.second);
+    // 系统 EDIT 与底框必须同时就位。原生编辑行改位时仍用原有的直接布局。
+    const bool edit_moved = !fields_changed && !visible_edits_.empty() &&
+        std::any_of(scene_.widgets.begin(), scene_.widgets.end(), [&](const Widget& w) {
+            return w.kind == Kind::field && control_motion_.relocated(w.anchor);
+        });
+    control_motion_.settle(now, animate && !fields_changed && !edit_moved, same);
+    // 重建和首次 WM_PAINT 之间也可能收到鼠标或辅助调用，先同步初始可见范围。
+    for (auto& w : scene_.widgets) {
+        if (w.anchor.starts_with("station.")) continue;
+        control_motion_.follow(w.anchor, w.look, w.control == CompactControl::card);
+        if (w.layer == 0 && w.scrolls) control_motion_.page(w.look);
+    }
+    if (rows == 15 && ui_.overlays.empty()) {
+        const bool transition = same && !fields_changed && control_motion_allowed() && IsWindowVisible(hwnd_) && !IsIconic(hwnd_);
+        if (station_motion_.selected() != ui_.detail_station) scroll_ = {};
+        for (auto& old : closing_facts_) {
+            const auto i = static_cast<std::size_t>(old.anchor.back() - '0');
+            const float dy = tops[i] - station_motion_.tops()[i];
+            old.rect.top += dy;
+            old.rect.bottom += dy;
+        }
+        station_motion_.layout(tops, ui_.detail_station, scene_.layers.front().scroll, now, transition);
+        for (auto& w : scene_.widgets)
+            station_motion_.follow(w.anchor, w.rect.bottom, w.look, w.tone == "stationChevron");
+    } else station_motion_ = {};
+    if (!station_motion_.moving()) closing_facts_.clear();
+    else scene_.widgets.reserve(scene_.widgets.size() + closing_facts_.size());
+}
+
+void MainWindow::update_signal_timer() {
+    const bool visible = (!offline_smoke_ || (exercise_controls_ && ui_.advanced_network)) &&
+                         !visuals_paused() && !tray_transition_.live() &&
+                         IsWindowVisible(hwnd_) && !IsIconic(hwnd_);
+    const auto interval = canvas_.update_motion(scene_, visible, reduce_motion_ || palette_.high_contrast);
+    if (!interval) stop_signal_timer();
+    else if (!signal_timer_armed_) {
+        if (++signal_timer_ > 0xefff) signal_timer_ = 0x6000;
+        signal_timer_armed_ = compact_window_.start_track(hwnd_, CompactWindow::Track::signal);
+        if (!signal_timer_armed_) {
+            canvas_.update_motion(scene_, false, true);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    }
+}
+
+namespace {
+D2D1_RECT_F visible_part(const Scene& scene, const Widget& item) {
+    if (item.layer != scene.top_layer()) return {};
+    auto r = scene.visible_rect(item);
+    if (item.scrolls) {
+        const auto v = scene.viewport(item);
+        r.left = std::max(r.left, v.left);
+        r.top = std::max(r.top, v.top);
+        r.right = std::min(r.right, v.right);
+        r.bottom = std::min(r.bottom, v.bottom);
+    }
+    return r.right > r.left && r.bottom > r.top ? r : D2D1_RECT_F{};
+}
+}
+
+RECT MainWindow::spinner_bounds() const {
+    RECT client{}, dirty{};
+    GetClientRect(hwnd_, &client);
+    const auto scale = host_scale();
+    for (const auto& w : scene_.widgets) {
+        if (w.kind != Kind::spinner) continue;
+        const auto r = visible_part(scene_, w);
+        if (r.right <= r.left || r.bottom <= r.top) continue;
+        const RECT icon{static_cast<LONG>(std::floor(r.left * scale)) - 2, static_cast<LONG>(std::floor(r.top * scale)) - 2,
+                        static_cast<LONG>(std::ceil(r.right * scale)) + 2, static_cast<LONG>(std::ceil(r.bottom * scale)) + 2};
+        UnionRect(&dirty, &dirty, &icon);
+    }
+    IntersectRect(&dirty, &dirty, &client);
+    return dirty;
+}
+
+bool MainWindow::shows_countdown() const {
+    for (const auto id : {"network.environment.authorization", "guard.cooldown"}) {
+        const auto* w = scene_.find(id);
+        if (!w) continue;
+        const auto r = visible_part(scene_, *w);
+        if (r.bottom > r.top && r.top < height_dip() && r.bottom > 0) return true;
+    }
+    return false;
 }
 
 void MainWindow::update_visual_timers() {
     if (!app_) return;
-    const bool visible = IsWindowVisible(hwnd_) && !IsIconic(hwnd_);
+    if (tray_transition_.live() || visuals_paused() || !IsWindowVisible(hwnd_) || IsIconic(hwnd_)) return stop_visual_timers();
     const auto snap = app_->snapshot();
-    if (visible && (snap.busy || app_->system_connectivity_running()) && !reduce_motion_)
-        SetTimer(hwnd_, kTimerSpin, 50, nullptr);
-    else { KillTimer(hwnd_, kTimerSpin); spin_ = 0; }
-    // Cooldown text must advance even when Wi-Fi recovery has no work to do.
-    // The final tick also rebuilds once after expiration to refresh enabled actions.
-    if (visible && !snap.online && snap.cooldown_remaining)
-        SetTimer(hwnd_, kTimerUiClock, 1000, nullptr);
-    else KillTimer(hwnd_, kTimerUiClock);
+    if (snap.sleeping) return stop_visual_timers();
+    update_signal_timer();
+    const bool reduced = reduce_motion_ || palette_.high_contrast || limit_motion();
+    spin_damage_ = (snap.busy || app_->system_connectivity_running()) && !reduced ? spinner_bounds() : RECT{};
+    const bool spin = !IsRectEmpty(&spin_damage_) && !control_motion_allowed();   // 能用帧时钟就不用 50 毫秒的定时器
+    if (spin && !spin_timer_armed_) spin_timer_armed_ = SetTimer(hwnd_, kTimerSpin, 50, nullptr) != 0;
+    if (!spin && spin_timer_armed_) {
+        KillTimer(hwnd_, kTimerSpin);
+        spin_timer_armed_ = false;
+        spin_ = 0;
+    }
+    if (ui_.was_showing_history && !offline_smoke_ && !owner_ && ui_.overlays.empty()) {
+        const auto now = AppController::wall_now();
+        const auto due = next_history_change(ui_, now);
+        if (due && due != history_deadline_) {
+            const auto interval = static_cast<UINT>(std::clamp(std::ceil((*due - now) * 1000), 30., 90000000.));
+            if (SetTimer(hwnd_, kTimerHistory, interval, nullptr)) history_deadline_ = due;
+        }
+    } else if (history_deadline_) {
+        KillTimer(hwnd_, kTimerHistory);
+        history_deadline_.reset();
+    }
+    if (snap.cooldown_remaining && shows_countdown()) {
+        if (!clock_timer_armed_) clock_timer_armed_ = SetTimer(hwnd_, kTimerUiClock, 1000, nullptr) != 0;
+    } else if (clock_timer_armed_) {
+        KillTimer(hwnd_, kTimerUiClock);
+        clock_timer_armed_ = false;
+    }
 }
 
 // ---------------- native text fields ----------------
 HWND MainWindow::ensure_edit(const std::string& id, bool secret) {
     const auto found = edits_.find(id);
-    if (found != edits_.end()) return found->second;
-    DWORD style = WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL;
-    if (secret) style |= ES_PASSWORD;
-    HWND edit = CreateWindowExW(0, L"EDIT", L"", style, 0, 0, 10, 10, hwnd_, nullptr, instance_, nullptr);
-    SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(edit_font_), TRUE);
-    const WPARAM limit = id == "account.password" ? 1024 : id == "account.account" ? 256 : id == "memory.name" ? 160 : 2048;
-    SendMessageW(edit, EM_SETLIMITTEXT, limit, 0);
-    if (id == "internet.url" || id == "records.search") {
-        const std::wstring cue = win::widen(copy::text(id == "internet.url" ? "internet.addPlaceholder" : "records.search"));
+    HWND edit = found == edits_.end() ? nullptr : found->second;
+    const Widget* field = scene_.find(id);
+    const std::wstring label = field ? field->name : L"";
+    const std::string role = id == "memory.name" && !ui_.overlays.empty() ? ui_.overlays.back() : "";
+    if (edit && edit_labels_[id] == label && (id != "memory.name" || network_edit_role_ == role)) return edit;
+    if (!edit) {
+        DWORD style = WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL;
+        if (secret || id == "account.password") style |= ES_PASSWORD;
+        // GDI's EDIT draws zero-alpha text and caret pixels. Keep its native
+        // surface opaque even when the parent uses premultiplied glass.
+        edit = CreateWindowExW(WS_EX_LAYERED, L"EDIT", L"", style, 0, 0, 10, 10, hwnd_, nullptr, instance_, nullptr);
+        if (edit && !SetLayeredWindowAttributes(edit, 0, 255, LWA_ALPHA)) {
+            DestroyWindow(edit);
+            edit = nullptr;
+        }
+        if (!edit) {
+            native_edit_fallback_ = true;
+            edit = CreateWindowExW(0, L"EDIT", L"", style, 0, 0, 10, 10, hwnd_, nullptr, instance_, nullptr);
+            update_popup_backdrop();
+        }
+        if (!edit) return nullptr;
+        SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(edit_font_), TRUE);
+        const WPARAM limit = id == "account.password" ? 1024 : id == "account.account" ? 256 :
+            id == "memory.name" ? 160 : id == "help.search" || id == "records.search" ? 100 : 2048;
+        SendMessageW(edit, EM_SETLIMITTEXT, limit, 0);
+        SetWindowSubclass(edit, &MainWindow::edit_proc, 1, reinterpret_cast<DWORD_PTR>(this));
+        edits_[id] = edit;
+    }
+    edit_labels_[id] = label;
+    if (id == "memory.name") {
+        network_edit_role_ = role;
+        visible_edits_.erase(id);
+    }
+    if (id == "internet.url" || id == "records.search" || id == "help.search") {
+        const auto cue = T(id == "internet.url" ? "internet.addPlaceholder" :
+                           id == "help.search" ? "help.search" : "compact.history.searchHint");
         SendMessageW(edit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue.c_str()));
     } else if (id == "account.account" || id == "account.password") {
         const auto cue = win::widen(copy::text(id == "account.account" ? "dashboard.accountPlaceholder" : "account.passwordLabel"));
@@ -1527,13 +940,11 @@ HWND MainWindow::ensure_edit(const std::string& id, bool secret) {
         SendMessageW(edit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue.c_str()));
     }
     // Accessible name for the native control (dynamic annotation).
-    if (const Widget* field = scene_.find(id)) {
+    if (field) {
         Microsoft::WRL::ComPtr<IAccPropServices> props;
         if (SUCCEEDED(CoCreateInstance(CLSID_AccPropServices, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(props.GetAddressOf()))))
             props->SetHwndPropStr(edit, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, PROPID_ACC_NAME, field->name.c_str());
     }
-    SetWindowSubclass(edit, &MainWindow::edit_proc, 1, reinterpret_cast<DWORD_PTR>(this));
-    edits_[id] = edit;
     return edit;
 }
 
@@ -1545,25 +956,54 @@ std::string MainWindow::edit_id(HWND edit) const {
 
 void MainWindow::load_edit_text(const std::string& id, HWND edit) {
     std::wstring text;
-    if (id == "account.account") {
-        text = win::widen(app_->draft().account);
-    } else if (id == "account.password") {
-        std::string password = app_->draft().password;
-        text = win::widen(password);
-        win::wipe(password);
+    if (id == "account.account" || id == "account.password") {
+        auto draft = app_->draft();
+        text = win::widen(id == "account.account" ? draft.account : draft.password);
+        win::wipe(draft.password);
     } else if (id == "internet.url") {
         text = ui_.internet_url;
     } else if (id == "memory.name") {
         text = ui_.network_name_draft;
     } else if (id == "records.search") {
         text = ui_.search;
+    } else if (id == "help.search") {
+        text = ui_.help_search;
     }
     SetWindowTextW(edit, text.c_str());
     win::wipe(text);
 }
 
+void MainWindow::clear_edit(const std::string& id) {
+    const auto edit = edits_.find(id);
+    if (edit == edits_.end()) return;
+    const bool was_syncing = std::exchange(syncing_edits_, true);
+    if (id == "account.password") SendMessageW(edit->second, EM_SETPASSWORDCHAR, 0x25CF, 0);
+    SetWindowTextW(edit->second, L"");
+    SendMessageW(edit->second, EM_EMPTYUNDOBUFFER, 0, 0);
+    syncing_edits_ = was_syncing;
+}
+
+void MainWindow::clear_account_edits() {
+    ui_.show_password = false;
+    ui_.reload_account_inputs = true;
+    for (auto& item : scene_.widgets)
+        if (item.kind == Kind::field && (item.id == "account.account" || item.id == "account.password"))
+            win::wipe(item.text);
+    clear_edit("account.account");
+    clear_edit("account.password");
+}
+
+void MainWindow::finish_tool_reveal() {
+    if (!compact_window_.revealing_tool()) return;
+    compact_window_.finish_reveal(hwnd_);
+    // 等待下一次 WM_PAINT 会漏掉请求焦点或键盘输入的第一条消息。
+    if (edits_waiting_ && !syncing_edits_) layout_edits();
+}
+
 void MainWindow::layout_edits() {
+    if (owner_ && hiding_) return;
     syncing_edits_ = true;
+    edits_waiting_ = false;
     const float s = dpi_ / 96.0f;
     const int top = scene_.top_layer();
     const bool reload_account = ui_.reload_account_inputs;
@@ -1572,69 +1012,173 @@ void MainWindow::layout_edits() {
         if (w.kind != Kind::field || w.layer != top) continue;
         present.insert(w.id);
         HWND edit = ensure_edit(w.id, w.secret);
+        if (!edit) {
+            present.erase(w.id);
+            continue;
+        }
         if (!visible_edits_.count(w.id) || (reload_account && (w.id == "account.account" || w.id == "account.password"))) load_edit_text(w.id, edit);
         if (w.id == "internet.url" && ui_.clear_internet_input) {
             SetWindowTextW(edit, L""); ui_.clear_internet_input = false;
         }
-        const WPARAM mask = w.secret ? 0x25CF : 0;
+        const D2D1_RECT_F r = scene_.visible_rect(w);
+        const auto viewport = scene_.viewport(w);
+        const bool waiting = (sheet_exit_ || control_motion_.turning() || compact_window_.revealing_tool() ||
+                              (top > 0 && scene_.dialog_in < 1)) && GetFocus() != edit;
+        edits_waiting_ |= waiting;
+        const bool visible = !waiting && (!w.scrolls || (r.top >= viewport.top && r.bottom <= viewport.bottom));
+        const bool password = w.id == "account.password";
+        if (password && !visible && ui_.show_password) {
+            ui_.show_password = false;
+            std::erase(pending_activations_, "account.show");
+            if (access_) access_->invalidate_nodes();
+            PostMessageW(hwnd_, kRemaskPassword, presentation_, 0);
+        }
+        const WPARAM mask = (w.secret || (password && !ui_.show_password)) ? 0x25CF : 0;
         if (static_cast<WPARAM>(SendMessageW(edit, EM_GETPASSWORDCHAR, 0, 0)) != mask) {
             SendMessageW(edit, EM_SETPASSWORDCHAR, mask, 0);
             InvalidateRect(edit, nullptr, TRUE);
         }
-        const D2D1_RECT_F r = scene_.visible_rect(w);
-        const Layer& layer = scene_.layers[static_cast<std::size_t>(top)];
-        const bool visible = r.top >= layer.viewport.top && r.bottom <= layer.viewport.bottom;
         const float line = canvas_.line_height(TextStyle::body);
-        EnableWindow(edit, !app_->read_only() || w.id == "records.search");
-        SetWindowPos(edit, HWND_TOP, static_cast<int>((r.left + 12) * s), static_cast<int>((r.top + (r.bottom - r.top - line) / 2) * s),
-                     static_cast<int>((r.right - r.left - 24) * s), static_cast<int>(line * s),
+        const bool enabled = w.enabled && (!app_->read_only() || w.id == "records.search" || w.id == "help.search");
+        if ((!visible || !enabled) && GetFocus() == edit) SetFocus(hwnd_);
+        EnableWindow(edit, enabled);
+        const float inset = w.compact ? design::size::field_pad : 12.f;
+        const float padding = inset + scene_.field_right_inset(w);
+        SetWindowPos(edit, HWND_TOP, static_cast<int>((r.left + inset) * s), static_cast<int>((r.top + (r.bottom - r.top - line) / 2) * s),
+                     static_cast<int>(std::max(1.f, (r.right - r.left - padding) * s)), static_cast<int>(line * s),
                      SWP_NOACTIVATE | (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
     }
     for (const auto& [id, edit] : edits_) {
         if (present.count(id)) continue;
         if (GetFocus() == edit) SetFocus(hwnd_);
         ShowWindow(edit, SW_HIDE);
-        if (id == "account.password") SetWindowTextW(edit, L"");  // the password never lingers in a hidden control
+        if (visible_edits_.count(id)) clear_edit(id);
     }
-    visible_edits_ = present;
+    visible_edits_ = std::move(present);
+    prepare_field_previews();
+    if (!visible_edits_.empty() && !compact_window_.revealing_tool()) compact_window_.finish_reveal(hwnd_);
     ui_.reload_account_inputs = false;
     syncing_edits_ = false;
+    if (ui_.tutorial_visible && !scene_dirty_) refresh_tutorial(true);
 }
 
 void MainWindow::on_edit_changed(HWND edit) {
     if (syncing_edits_ || !host_interactive() || !IsWindowVisible(edit)) return;
     const std::string id = edit_id(edit);
     if (id == "account.account" || id == "account.password") {
+        if (observed_draft_revision_ != app_->draft_revision()) {
+            request_rebuild();
+            return;
+        }
         const auto account_edit = edits_.find("account.account");
         const auto password_edit = edits_.find("account.password");
         const std::wstring account = account_edit != edits_.end() ? window_text(account_edit->second) : L"";
         std::wstring password = password_edit != edits_.end() ? window_text(password_edit->second) : L"";
         std::string password_utf8 = win::narrow(password);
         app_->set_draft(win::narrow(account), password_utf8);
+        observed_draft_revision_ = app_->draft_revision();
         win::wipe(password);
         win::wipe(password_utf8);
         ui_.account_feedback.clear();
     } else if (id == "internet.url") {
+        ++local_edit_revision_;
         ui_.internet_url = window_text(edit);
         ui_.internet_error.clear();
     } else if (id == "memory.name") {
+        ++local_edit_revision_;
         ui_.network_name_draft = window_text(edit);
         ui_.network_name_error.clear();
     } else if (id == "records.search") {
-        ui_.search = window_text(edit);
+        auto query = window_text(edit);
+        if (query != ui_.search && scene_.compact_history_bar.height > 0) {
+            if (!scroll_right_) scroll_ = {};
+            scene_.layers.front().scroll = 0;
+        }
+        ui_.edit_history_search(std::move(query), scene_.layers.front());
+    } else if (id == "help.search") {
+        ui_.help_search = window_text(edit);
+        ui_.collapsed_help_matches.clear();
+        scene_.layers[0].scroll = 0;
     }
     request_rebuild();
 }
 
 LRESULT CALLBACK MainWindow::edit_proc(HWND edit, UINT message, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR ref) {
     auto* self = reinterpret_cast<MainWindow*>(ref);
+    if (message == WM_IME_ENDCOMPOSITION || message == WM_KILLFOCUS) self->composing_ = false;
+    if (self->space_focus_edit_ == edit) {
+        if (message == WM_KILLFOCUS || message == WM_NCDESTROY || (message == WM_KEYUP && wparam == VK_SPACE) ||
+            (message == WM_KEYDOWN && wparam == VK_SPACE && !(lparam & (1LL << 30))))
+            self->space_focus_edit_ = nullptr;
+        else if ((message == WM_KEYDOWN || message == WM_CHAR) && wparam == VK_SPACE && (lparam & (1LL << 30)))
+            return 0;
+    }
     if (!self->syncing_edits_ && (!self->host_interactive() || !IsWindowVisible(edit)) &&
         (message == WM_SETTEXT || message == EM_REPLACESEL || message == WM_PASTE || message == WM_CUT ||
          message == WM_CLEAR || message == WM_UNDO || message == EM_UNDO || message == WM_CHAR ||
-         message == WM_KEYDOWN || message == WM_SETFOCUS)) return 0;
-    if (self->pressed_caption_ && message == WM_KEYDOWN && wparam == VK_ESCAPE) {
-        self->cancel_caption_press(true);
-        return 0;
+         message == WM_KEYDOWN || message == WM_SETFOCUS || message == WM_IME_STARTCOMPOSITION ||
+         message == WM_IME_CHAR || message == WM_IME_COMPOSITION || message == WM_SYSCHAR)) return 0;
+    if (message == WM_IME_STARTCOMPOSITION) self->composing_ = true;
+    if (message == WM_IME_STARTCOMPOSITION || message == WM_IME_ENDCOMPOSITION) InvalidateRect(edit, nullptr, FALSE);
+    if (message == WM_PAINT && !self->palette_.high_contrast && !self->composing_ &&
+        self->edit_font_ && IsWindowEnabled(edit) && !GetWindowTextLengthW(edit)) {
+        wchar_t cue[256]{};
+        if (SendMessageW(edit, EM_GETCUEBANNER, reinterpret_cast<WPARAM>(cue), 256) && cue[0]) {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(edit, &ps);
+            if (dc) {
+                RECT box{};
+                GetClientRect(edit, &box);
+                // GDI glyphs can clear alpha on glass. Composite the empty hint on its field first.
+                BITMAPINFO info{};
+                info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                info.bmiHeader.biWidth = box.right;
+                info.bmiHeader.biHeight = -box.bottom;
+                info.bmiHeader.biPlanes = 1;
+                info.bmiHeader.biBitCount = 32;
+                void* pixels = nullptr;
+                HDC scratch = CreateCompatibleDC(dc);
+                HBITMAP image = scratch ? CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0) : nullptr;
+                auto saved = image ? SelectObject(scratch, image) : nullptr;
+                HDC paint = saved ? scratch : dc;
+                const auto brush = reinterpret_cast<HBRUSH>(SendMessageW(self->hwnd_, WM_CTLCOLOREDIT,
+                    reinterpret_cast<WPARAM>(paint), reinterpret_cast<LPARAM>(edit)));
+                FillRect(paint, &box, brush);
+                auto font = SelectObject(paint, self->edit_font_);
+                const auto& colors = self->palette_.dark ? design::kDark : design::kLight;
+                const auto background = GetBkColor(paint);
+                const auto face = (unsigned(GetRValue(background)) << 24) | (unsigned(GetGValue(background)) << 16) |
+                                  (unsigned(GetBValue(background)) << 8) | 255u;
+                const auto ink = self->canvas_.has_backdrop() ? self->palette_.glass_secondary : colors.text2;
+                const auto cue_color = design::blend(face, ink | 0xffu, (ink & 255u) / 255.);
+                SetTextColor(paint, RGB(cue_color >> 24, cue_color >> 16, cue_color >> 8));
+                SetBkMode(paint, TRANSPARENT);
+                DrawTextW(paint, cue, -1, &box, DT_LEFT | DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                SelectObject(paint, font);
+                if (saved) {
+                    GdiFlush();
+                    auto* argb = static_cast<DWORD*>(pixels);
+                    const auto count = static_cast<size_t>(box.right) * box.bottom;
+                    for (size_t i = 0; i < count; ++i) argb[i] |= 0xff000000u;
+                    BitBlt(dc, 0, 0, box.right, box.bottom, paint, 0, 0, SRCCOPY);
+                    SelectObject(scratch, saved);
+                }
+                if (image) DeleteObject(image);
+                if (scratch) DeleteDC(scratch);
+            }
+            EndPaint(edit, &ps);
+            return 0;
+        }
+    }
+    if (message == WM_KEYDOWN && (self->composing_ || wparam == VK_PROCESSKEY))
+        return DefSubclassProc(edit, message, wparam, lparam);
+    if (message == WM_KEYDOWN) {
+        const bool command = wparam == VK_RETURN || wparam == VK_ESCAPE || wparam == VK_F5 || compact_shortcut(wparam);
+        if (command && (lparam & (1LL << 30))) return 0;
+        if ((command || wparam == VK_TAB) && (self->signal_down_ || !self->interaction_.pressed.empty())) {
+            self->on_key(wparam);
+            return 0;
+        }
     }
     switch (message) {
         case WM_LBUTTONDOWN:
@@ -1645,13 +1189,22 @@ LRESULT CALLBACK MainWindow::edit_proc(HWND edit, UINT message, WPARAM wparam, L
         case WM_KEYDOWN:
             if (wparam == VK_RETURN) {
                 const std::string id = self->edit_id(edit);
-                if (id == "memory.name") self->activate("memory.nameSave");
-                else if (id == "internet.url") self->activate("internet.add");
-                else if (id == "account.account" || id == "account.password") self->activate("account.save");
+                if (id == "memory.name") self->activate("memory.nameSave", true);
+                else if (id == "internet.url") self->activate("internet.add", true);
+                else if (id == "account.account") self->set_focus("account.password", true);
+                else if (id == "account.password") {
+                    for (auto target : {"account.save", "account.enable", "account.loginOnce"}) {
+                        const auto* button = self->scene_.find(target);
+                        if (!button || !button->enabled || !button->focusable ||
+                            button->layer != self->scene_.top_layer()) continue;
+                        self->set_focus(target, true);
+                        break;
+                    }
+                }
+                else if (id == "account.account" || id == "account.password") self->activate("account.save", true);
                 return 0;
             }
-            if (wparam == VK_TAB || wparam == VK_ESCAPE || wparam == VK_F5 ||
-                (GetKeyState(VK_CONTROL) < 0 && (wparam == 'Q' || wparam == 'R' || (wparam >= '1' && wparam <= '3')))) {
+            if (wparam == VK_TAB || wparam == VK_ESCAPE || wparam == VK_F5 || wparam == VK_F6 || compact_shortcut(wparam)) {
                 self->keyboard_cues_ = true;
                 self->on_key(wparam);
                 return 0;
@@ -1659,10 +1212,15 @@ LRESULT CALLBACK MainWindow::edit_proc(HWND edit, UINT message, WPARAM wparam, L
             break;
         case WM_CHAR:
             if (wparam == L'\t' || wparam == L'\r' || wparam == 27) return 0;  // suppress the default beep
-            if (GetKeyState(VK_CONTROL) < 0 && (wparam == 17 || wparam == 18 || (wparam >= '1' && wparam <= '3'))) return 0;
+            if (GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_MENU) >= 0 &&
+                (wparam == 6 || wparam == 12 || wparam == 17 || wparam == 18 || wparam == 23 ||
+                 wparam == 25 || wparam == ',' || (wparam >= '1' && wparam <= '3'))) return 0;
             break;
         case WM_SETFOCUS:
             self->interaction_.focused = self->edit_id(edit);
+            [[fallthrough]];
+        case WM_KILLFOCUS:
+            InvalidateRect(edit, nullptr, TRUE);
             InvalidateRect(self->hwnd_, nullptr, FALSE);
             break;
         case WM_NCDESTROY:
@@ -1677,20 +1235,21 @@ LRESULT CALLBACK MainWindow::edit_proc(HWND edit, UINT message, WPARAM wparam, L
 void MainWindow::apply_theme() {
     // Fake appearance applies solely to the isolated visual fixtures; no system setting is written.
     win::SystemAppearance sys = offline_smoke_ ? win::SystemAppearance{} : win::read_appearance();
-    if (offline_smoke_) { sys.apps_dark = smoke_dark_; sys.text_scale = smoke_text_scale_; }
+    if (offline_smoke_) { sys.apps_dark = false; sys.text_scale = 1; }
     const Appearance preference = app_ ? app_->settings().appearance : Appearance::system;
-    const bool dark = offline_smoke_ ? smoke_dark_ : preference == Appearance::system ? sys.apps_dark : preference == Appearance::dark;
+    const bool dark = preference == Appearance::system ? sys.apps_dark : preference == Appearance::dark;
     palette_ = make_palette(dark, sys.high_contrast);
     applied_appearance_ = preference;
     theme_applied_ = true;
+    ++content_generation_;
     reduce_motion_ = sys.reduce_motion;
+    refresh_transparency();
     taskbar_dark_ = sys.taskbar_dark;
     canvas_.set_text_scale(sys.text_scale);
+    if (!owner_) compact_window_.set_text_scale(sys.text_scale);
+    set_menu_style({palette_.dark, palette_.high_contrast, transparency_allowed_, !reduce_motion_, sys.text_scale});
     canvas_.refresh_text_rendering();
-    BOOL immersive = dark ? TRUE : FALSE;
-    DwmSetWindowAttribute(hwnd_, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &immersive, sizeof immersive);
-    if (edit_brush_) DeleteObject(edit_brush_);
-    edit_brush_ = CreateSolidBrush(to_colorref(palette_.surface));
+    apply_window_frame(hwnd_, palette_);
     HFONT previous = edit_font_;
     const int height = -static_cast<int>(tokens::kFontBodySize * sys.text_scale * dpi_ / 96.0f + 0.5f);
     const auto edit_family = canvas_.text_rendering_info().font_family;
@@ -1704,62 +1263,181 @@ void MainWindow::apply_theme() {
 }
 
 // ---------------- interaction ----------------
-void MainWindow::host_activate(const std::string& id) {
-    if (!host_interactive()) return;
-    pending_activations_.push_back(id);
-    PostMessageW(hwnd_, kMsgActivateWidget, 0, 0);
+std::string MainWindow::host_focus() const {
+    GUITHREADINFO info{};
+    info.cbSize = sizeof info;
+    if (!host_interactive() || !GetGUIThreadInfo(0, &info) || !info.hwndFocus) return {};
+    if (info.hwndFocus != hwnd_) return IsChild(hwnd_, info.hwndFocus) ? edit_id(info.hwndFocus) : std::string{};
+    const auto* w = scene_.find(interaction_.focused);
+    return w && w->kind != Kind::field ? w->id : std::string{};
 }
 
-void MainWindow::activate(const std::string& id) {
+void MainWindow::host_activate(const std::string& id) {
     if (!host_interactive()) return;
-    if (offline_smoke_ && id != "offline.retained.action") return; // Only the finite, side-effect-free retained-node specimen is externally invokable.
+    finish_tool_reveal();
+    if (popup_.ready() && tray_transition_.opening()) finish_popup(true);
+    pending_activations_.push_back(id);
+    PostMessageW(hwnd_, kMsgActivateWidget, presentation_, 0);
+}
+
+bool MainWindow::action_target_ready(const Widget& item) {
+    if (!item.enabled || !item.focusable || item.layer != scene_.top_layer()) return false;
+    if (item.layer > 0 && scene_.sheet_opacity() < .8f) return false;
+    if (!item.look.readable(item.rect.bottom)) return false;
+    const auto client = D2D1::RectF(0, 0, width_dip(), height_dip());
+    const auto visible = [&](const Widget& w) {
+        auto bounds = scene_.visible_rect(w);
+        bounds.left += w.look.dx;
+        bounds.right += w.look.dx;
+        bounds.top += w.look.dy;
+        bounds.bottom += w.look.dy;
+        const auto pane = w.scrolls ? scene_.viewport(w) : client;
+        const auto fits = [](float a, float b, float start, float end) {
+            return end > start && b > a &&
+                std::min(b, end) - std::max(a, start) + 0.01f >= std::min(b - a, end - start);
+        };
+        return fits(bounds.top, bounds.bottom, std::max(client.top, pane.top), std::min(client.bottom, pane.bottom)) &&
+               fits(bounds.left, bounds.right, std::max(client.left, pane.left), std::min(client.right, pane.right));
+    };
+    if (item.id == "account.show") {
+        const auto* field = scene_.find("account.password");
+        const auto edit = edits_.find("account.password");
+        if (!field || field->layer != item.layer || edit == edits_.end()) return false;
+        if (!visible(*field) || !IsWindowVisible(edit->second) || !IsWindowEnabled(edit->second)) {
+            scroll_into_view(*field);
+            set_focus(item.id, true);
+            return false;
+        }
+    }
+    if (item.kind == Kind::field || !visible(item)) {
+        set_focus(item.id, true);
+        return false;
+    }
+    return true;
+}
+
+void MainWindow::activate(const std::string& id, bool from_keyboard) {
+    if (!host_interactive()) return;
     const Widget* w = scene_.find(id);
     if (!w || !w->enabled || w->layer != scene_.top_layer()) return;
+    if (!w->look.readable(w->rect.bottom)) return;
+    const bool revealing = id == "account.show" && !ui_.show_password;
+    const bool install = id == "settings.updates.install";
+    if ((from_keyboard || revealing || install) && !action_target_ready(*w)) {
+        if (revealing || install) std::erase(pending_activations_, id);
+        return;
+    }
+    if (offline_smoke_ && id != "offline.retained.action" &&
+        !(owner_ && ui_.tool == "settings" && id == "account.show" && app_ && app_->offline_smoke() &&
+          ctx_ && &ctx_->app == app_.get())) return;
     if (w->kind == Kind::field) {
         set_focus(id, true);
         return;
     }
     if (!w->action) return;
+    // Check before setting in_action_. The installer's later exit request runs the same guard again.
+    if (install) {
+        std::erase(pending_activations_, id);
+        if (!owner_ || !ctx_ || !ctx_->install_update) return;
+        if (!owner_->can_exit_for_maintenance()) {
+            ctx_->copied(owner_->has_unsaved_input() || app_->proxy_config_preview().ready ?
+                         "update.installUnsaved" : "update.installBusy");
+            request_rebuild();
+            return;
+        }
+    }
     if (w->icon == "info") scroll_into_view(*w);
     const std::function<void()> action = w->action;  // the scene may be rebuilt while it runs
+    const bool settings = owner_ && ui_.tool == "settings";
+    const bool edit_account = settings && id == "account.change";
+    const bool edit_site = settings && id == "internet.add";
     activation_id_ = id;
-    if (info_ && info_->visible() && id != info_anchor_) dismiss_info();
+    if (info_ && info_->visible() && id != info_anchor_) info_->dismiss();
     in_action_ = true;
-    action();
+    {
+        // 动作里若打开菜单，菜单就贴着这个控件出现
+        auto place = scene_.visible_rect(*w);
+        place.left += w->look.dx;
+        place.right += w->look.dx;
+        place.top += w->look.dy;
+        place.bottom += w->look.dy;
+        const float scale = host_scale();
+        RECT screen{std::lround(place.left * scale), std::lround(place.top * scale), std::lround(place.right * scale), std::lround(place.bottom * scale)};
+        MapWindowPoints(hwnd_, nullptr, reinterpret_cast<POINT*>(&screen), 2);
+        const bool leading = id == "compact.more" && place.right < width_dip() / 2;
+        const MenuAnchor anchor(hwnd_, screen, w->control == CompactControl::combo, from_keyboard, leading);
+        action();
+    }
     in_action_ = false;
     activation_id_.clear();
     if (rebuild_requested_) {
         rebuild_requested_ = false;
         rebuild();
     }
+    if ((edit_account || edit_site) && ui_.overlays.empty() && GetForegroundWindow() == hwnd_) {
+        if (edit_account && ui_.settings_edit_account) set_focus("account.account", from_keyboard);
+        if (edit_site) set_focus("internet.url", from_keyboard);
+    }
     update_tray();
+}
+
+void MainWindow::focus_history_search() {
+    if (!history_focus_pending_) return;
+    if (!ui_.history_searching || !ui_.was_showing_history || !ui_.overlays.empty() || ui_.auto_login_prompt) {
+        history_focus_pending_ = false;
+        return;
+    }
+    if (!host_interactive() || compact_window_.resizing()) return;
+    if (!offline_smoke_ && GetForegroundWindow() != hwnd_) return;
+    const auto* field = scene_.find("records.search");
+    if (!field || field->layer != scene_.top_layer()) return;
+    scroll_into_view(*field);
+    const auto edit = edits_.find(field->id);
+    if (edit == edits_.end() || !IsWindowVisible(edit->second) || !IsWindowEnabled(edit->second)) return;
+    history_focus_pending_ = false;
+    set_focus(field->id, true);
 }
 
 void MainWindow::set_focus(const std::string& id, bool keyboard) {
     if (!host_interactive()) return;
-    if (info_ && info_->visible() && id != info_anchor_) dismiss_info();
+    if (info_ && info_->visible() && id != info_anchor_) info_->dismiss();
     const Widget* w = scene_.find(id);
-    if (!w) return;
+    if (!w || w->layer != scene_.top_layer() || !w->enabled || !w->focusable) return;
+    if (w->kind == Kind::field && sheet_exit_) {
+        sheet_exit_.reset();
+        layout_edits();
+    }
+    if (w->kind == Kind::field) finish_tool_reveal();
     interaction_.focused = id;
     if (keyboard) keyboard_cues_ = true;
+    if (w->kind == Kind::field && control_motion_.turning()) {
+        control_motion_.finish_page();
+        if (!w->scrolls) layout_edits();
+    }
+    if (w->kind == Kind::field && w->layer > 0 && scene_.dialog_in < 1) {
+        sample_sheet(scene_, 0, false);
+        layout_edits();
+    }
+    scroll_into_view(*w);
     if (w->kind == Kind::field) {
-        if (const auto edit = edits_.find(id); edit != edits_.end()) SetFocus(edit->second);
+        if (const auto edit = edits_.find(id); edit != edits_.end() &&
+            IsWindowVisible(edit->second) && IsWindowEnabled(edit->second)) SetFocus(edit->second);
     } else if (GetFocus() != hwnd_) {
         SetFocus(hwnd_);
     }
-    scroll_into_view(*w);
     InvalidateRect(hwnd_, nullptr, FALSE);
     if (w->kind != Kind::field) access_->focus_changed(id);
 }
 
 void MainWindow::move_focus(int delta) {
     std::vector<const Widget*> order;
-    for (const Widget* w : scene_.focus_order()) {
+    const auto available = scene_.focus_order();
+    for (const Widget* w : available) {
         // One tab stop per radio group: the selected option (arrow keys move inside the group).
-        if (w->role == Role::radio && !w->checked) {
+        if ((w->role == Role::radio || w->role == Role::tab) && !w->group.empty() && !w->checked) {
             bool group_has_checked = false;
-            for (const Widget* other : scene_.focus_order())
-                if (other->group == w->group && other->checked) group_has_checked = true;
+            for (const Widget* other : available)
+                if (other->group == w->group && other->checked) { group_has_checked = true; break; }
             if (group_has_checked) continue;
         }
         order.push_back(w);
@@ -1769,42 +1447,95 @@ void MainWindow::move_focus(int delta) {
     for (std::size_t i = 0; i < order.size(); ++i)
         if (order[i]->id == interaction_.focused) index = static_cast<int>(i);
     const int count = static_cast<int>(order.size());
+    if (index >= 0 && (index + delta < 0 || index + delta >= count) && tutorial_ && tutorial_->host_interactive())
+        return tutorial_->focus_next();
     const int next = index < 0 ? (delta > 0 ? 0 : count - 1) : (index + delta + count) % count;
     set_focus(order[static_cast<std::size_t>(next)]->id, true);
 }
 
 void MainWindow::scroll_into_view(const Widget& w) {
+    scroll_ = {};
     if (!w.scrolls) return;
-    Layer& l = scene_.layers[static_cast<std::size_t>(w.layer)];
+    Layer& l = scene_.pane(w);
+    const float previous = l.scroll;
     const float top = w.rect.top - l.scroll, bottom = w.rect.bottom - l.scroll;
-    const float margin = 16;
+    const float margin = focus_scroll_margin(w, l);
     if (top < l.viewport.top + margin) l.scroll -= (l.viewport.top + margin) - top;
     else if (bottom > l.viewport.bottom - margin) l.scroll += bottom - (l.viewport.bottom - margin);
     scene_.clamp_scroll(w.layer);
+    const bool moved = previous != l.scroll;
     layout_edits();
+    update_visual_timers();
+    if (moved) rebuild_tooltips();
 }
 
-void MainWindow::scroll_by(float dy) {
+void MainWindow::scroll_by(float dy, std::optional<float> x) {
     dismiss_info();
     const int top = scene_.top_layer();
-    scene_.layers[static_cast<std::size_t>(top)].scroll += dy;
+    const auto* focused = scene_.find(interaction_.focused);
+    const bool right = !top && scene_.right_pane &&
+        (x ? *x >= scene_.right_pane->viewport.left : focused && focused->right_pane);
+    auto& pane = right ? *scene_.right_pane : scene_.layers[static_cast<std::size_t>(top)];
+    if (control_motion_allowed() && IsWindowVisible(hwnd_) && std::abs(dy) < 1000.f) {
+        const double now = motion_clock();
+        const float limit = std::max(0.f, pane.content_height - (pane.viewport.bottom - pane.viewport.top));
+        const bool same = scroll_.moving(now) && scroll_right_ == right;
+        const double goal = std::clamp<double>((same ? scroll_.to : pane.scroll) + dy, 0., limit);
+        if (!same) scroll_.jump(pane.scroll);
+        scroll_right_ = right;
+        scroll_.go(goal, now, 0.180);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    scroll_ = {};
+    pane.scroll += dy;
     scene_.clamp_scroll(top);
     layout_edits();
+    update_visual_timers();
+    rebuild_tooltips();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-bool MainWindow::on_key(WPARAM key) {
-    if (pressed_caption_) {
-        if (key == VK_ESCAPE) cancel_caption_press(true);
+void MainWindow::advance_scroll() {
+    const double now = motion_clock();
+    const int top = scene_.top_layer();
+    auto& pane = scroll_right_ && !top && scene_.right_pane ? *scene_.right_pane : scene_.layers[static_cast<std::size_t>(top)];
+    pane.scroll = static_cast<float>(scroll_.at(now));
+    scene_.clamp_scroll(top);
+    layout_edits();
+    if (scroll_.moving(now)) return;
+    scroll_ = {};
+    update_visual_timers();
+    rebuild_tooltips();
+}
+
+bool MainWindow::on_key(WPARAM key, bool repeated) {
+    if (signal_down_) {
+        if (key == VK_ESCAPE) {
+            const bool hovered = ui_.history_hover.has_value();
+            cancel_signal();
+            if (hovered) request_rebuild();
+            else update_signal_timer();
+        }
+        return true;
+    }
+    if (!interaction_.pressed.empty()) {
+        if (key == VK_ESCAPE) cancel_press();
         return true;
     }
     if (info_ && info_->visible()) {
-        if (key == VK_ESCAPE) { info_->hide(true); return true; }
+        if (key == VK_ESCAPE) { info_->dismiss(true); return true; }
         if (key == VK_TAB) { info_->focus_close(); return true; }
+    }
+    if (key == VK_F6 && tutorial_ && tutorial_->host_interactive()) {
+        tutorial_->focus_next();
+        return true;
     }
     const bool shift = GetKeyState(VK_SHIFT) < 0;
     const bool ctrl = GetKeyState(VK_CONTROL) < 0;
-    const Layer& layer = scene_.layers[static_cast<std::size_t>(scene_.top_layer())];
+    const Widget* active = scene_.find(interaction_.focused);
+    const auto top = scene_.top_layer();
+    const Layer& layer = active && active->layer == top ? scene_.pane(*active) : scene_.layers[static_cast<std::size_t>(top)];
     const float page = (layer.viewport.bottom - layer.viewport.top) * 0.85f;
     switch (key) {
         case VK_TAB:
@@ -1814,19 +1545,48 @@ bool MainWindow::on_key(WPARAM key) {
         case VK_SPACE:
             if (interaction_.focused.empty()) return false;
             keyboard_cues_ = true;
-            activate(interaction_.focused);
+            if (!repeated) {
+                const auto id = interaction_.focused;
+                activate(id, true);
+                if (key == VK_SPACE) {
+                    const HWND edit = GetFocus();
+                    if (edit && IsChild(hwnd_, edit)) space_focus_edit_ = edit;
+                }
+            }
             return true;
         case VK_ESCAPE:
-            if (ui_.overlays.empty() && !ui_.tutorial_visible) return false;
-            close_overlay();
-            return true;
+            return back_compact();
         case VK_LEFT:
         case VK_UP:
         case VK_RIGHT:
         case VK_DOWN: {
             const int delta = key == VK_LEFT || key == VK_UP ? -1 : 1;
             const Widget* w = scene_.find(interaction_.focused);
+            if (w && (key == VK_UP || key == VK_DOWN) && !ctrl && !shift && ui_.overlays.empty()) {
+                const auto prefix = w->id.starts_with("records.row.") ? "records.row." :
+                    w->id.starts_with("network.station.") ? "network.station." : "";
+                if (*prefix) {
+                    std::vector<std::string> rows;
+                    for (const auto* item : scene_.focus_order())
+                        if (item->id.starts_with(prefix)) rows.push_back(item->id);
+                    const auto here = std::find(rows.begin(), rows.end(), w->id);
+                    if (here != rows.end() && (delta < 0 ? here != rows.begin() : here + 1 != rows.end()))
+                        set_focus(*(here + delta), true);
+                    return true;
+                }
+            }
+            if (w && w->enabled && w->step && w->group.empty() && w->control == CompactControl::combo) {
+                if (repeated || !action_target_ready(*w)) return true;
+                const auto step = w->step;
+                in_action_ = true;
+                step(delta);
+                in_action_ = false;
+                rebuild_requested_ = false;
+                rebuild();
+                return true;
+            }
             if (w && w->enabled && w->step && !w->group.empty()) {
+                if (repeated || !action_target_ready(*w)) return true;
                 const std::string group = w->group;
                 const auto dot = w->id.rfind('.');
                 const int index = std::atoi(w->id.c_str() + dot + 1);
@@ -1839,7 +1599,8 @@ bool MainWindow::on_key(WPARAM key) {
                 in_action_ = false;
                 rebuild_requested_ = false;
                 rebuild();
-                if (count > 0) set_focus(group + "." + std::to_string((index + delta + count) % count), true);
+                if (count > 0 && ui_.overlays.empty())
+                    set_focus(group + "." + std::to_string((index + delta + count) % count), true);
                 return true;
             }
             if (key == VK_UP || key == VK_DOWN) {
@@ -1858,12 +1619,38 @@ bool MainWindow::on_key(WPARAM key) {
             if (!ctrl) return false;
             scroll_by(1.0e6f);
             return true;
-        case VK_F5:
-            app_->check();
+        case 'W':
+            if (!ctrl || composing_) return false;
+            if (!ui_.overlays.empty() || ui_.tutorial_visible) return back_compact();
+            if (owner_) SendMessageW(hwnd_, WM_CLOSE, 0, 0);
+            else hide_to_tray();
+            return true;
+        case 'L':
+        case 'I':
+        case 'Y':
+        case VK_OEM_COMMA: {
+            if (!ctrl || !ui_.overlays.empty() || composing_ || GetKeyState(VK_MENU) < 0)
+                return false;
+            if (key == 'L') {
+                auto& main = owner_ ? *owner_ : *this;
+                if (owner_ && !app_->snapshot().unsaved_changes && !ui_.settings_edit_account)
+                    main.show_and_focus();
+                if (!owner_ || (!app_->snapshot().unsaved_changes && !ui_.settings_edit_account))
+                    main.menu_login(AppController::LoginOrigin::panel);
+                else open_tool("settings", "account");
+            } else navigate_compact(key == 'Y' ? "records" : key == 'I' ? "network" : "settings");
+            return true;
+        }
+        case 'F':
+            if (!ctrl || !ui_.overlays.empty()) return false;
+            if (ui_.tool == "help") set_focus("help.search", true);
+            else navigate_compact("search");
             return true;
         case 'R':
             if (!ctrl) return false;
-            app_->check();
+            [[fallthrough]];
+        case VK_F5:
+            refresh_shortcuts();
             return true;
         case 'Q':
             if (!ctrl || offline_smoke_) return false;
@@ -1873,14 +1660,7 @@ bool MainWindow::on_key(WPARAM key) {
         case '2':
         case '3':
             if (!ctrl || !ui_.overlays.empty()) return false;
-            dismiss_info();
-            ui_.show_password = false;
-            ui_.page = key == '1' ? Page::connection : key == '2' ? Page::records : Page::settings;
-            if (ui_.page != Page::connection) {
-                app_->cancel_compat(); ui_.proxy_rules_expanded = false;
-            }
-            scene_.layers[0].scroll = 0;
-            rebuild();
+            navigate_compact(key == '1' ? "home" : key == '2' ? "showRecords" : "settings");
             return true;
         default: return false;
     }
@@ -1893,8 +1673,12 @@ void MainWindow::dismiss_info() {
 
 void MainWindow::open_info(const std::string& topic) {
     const Widget* anchor = scene_.find(activation_id_.empty() ? interaction_.focused : activation_id_);
-    if (!anchor || anchor->icon != "info" || anchor->layer != scene_.top_layer()) return;
-    if (info_ && info_->visible() && info_anchor_ == anchor->id && info_topic_ == topic) { dismiss_info(); return; }
+    if (!anchor || !anchor->enabled || anchor->layer != scene_.top_layer()) return;
+    if (anchor->icon != "info") {
+        if (!compact_menu_info_anchor(anchor->id, topic)) return;
+        scroll_into_view(*anchor);
+    }
+    if (info_ && info_->visible() && info_anchor_ == anchor->id && info_topic_ == topic) { info_->dismiss(); return; }
     if (!info_) info_ = std::make_unique<InfoPopover>(hwnd_);
     info_anchor_ = anchor->id; info_topic_ = topic;
     interaction_.focused = anchor->id;
@@ -1909,7 +1693,9 @@ void MainWindow::refresh_info(bool keyboard, bool opening) {
         dismiss_info(); return;
     }
     const auto r = scene_.visible_rect(*anchor);
-    const auto viewport = scene_.layers[static_cast<std::size_t>(anchor->layer)].viewport;
+    auto viewport = scene_.viewport(*anchor);
+    if (!anchor->scrolls && !anchor->right_pane && !anchor->layer)
+        viewport.top -= scene_.compact_history_bar.height;
     if (anchor->scrolls && (r.top < viewport.top || r.bottom > viewport.bottom)) { dismiss_info(); return; }
     D2D1_RECT_F context{r.left, r.top, r.right, r.bottom};
     float area = 1e30f;
@@ -1943,127 +1729,528 @@ void MainWindow::refresh_info(bool keyboard, bool opening) {
     };
     const auto title = win::widen(copy::text("info." + info_topic_ + ".title"));
     const auto body = win::widen(copy::text("info." + info_topic_ + ".body"));
-    if (!info_->show(title, body, screen_rect(r), screen_rect(context), palette_, dpi_, canvas_.text_rendering_info().text_scale, keyboard)) dismiss_info();
+    if (!info_->show(title, body, screen_rect(r), screen_rect(context), palette_, dpi_, canvas_.text_rendering_info().text_scale, keyboard, transparency_allowed_)) dismiss_info();
 }
 
 void MainWindow::open_overlay(const std::string& name) {
+    if (name == "closeWindow") {
+        if (host_interactive()) PostMessageW(hwnd_, kClosePresentation, presentation_, 0);
+        return;
+    }
     if (name.rfind("info:", 0) == 0) { open_info(name.substr(5)); return; }
     dismiss_info();
+    if (name == "account" || name == "settings" || name == "guard" || name == "network" ||
+        name == "network.0" || name == "network.1" || name == "network.2" || name == "proxyAssistant" ||
+        name == "settingsTab.1" || name == "settingsTab.2" || name == "saveAccountEdits" || name == "discardAccountEdits" ||
+        name == "taskbarSettings" || name == "wirelessSettings" || name == "locationSettings" ||
+        name == "minimizeWindow" || name == "maximizeWindow" ||
+        name == "website" || name == "wifi" || name == "memory" || name == "help" || name == "about" ||
+        name == "reviewAutomaticArea" || name == "reviewPanelArea" ||
+        name == "more" || name == "records" || name == "back" || name == "clearHelpSearch" ||
+        name == "checkUpdates" || name == "testUpdateNotice" || name == "toggleUpdates" || name == "toggleNotifications" ||
+        name == "updates" || name == "releasePage" || name == "dismissUpdate" || (owner_ && name == "tutorial")) {
+        navigate_compact(name);
+        return;
+    }
     if (name == "tutorial") {
+        if (!ui_.overlays.empty()) return;
+        initial_guide_ = false;
+        if (auto* current = current_tutorial()) return current->show_and_focus();
+        if (const auto it = tools_.find("settings"); it != tools_.end() && it->second && IsWindowVisible(it->second->hwnd_)) {
+            auto& settings = *it->second;
+            if (!settings.ui_.overlays.empty() || settings.composing_ || !IsWindowEnabled(settings.hwnd_)) {
+                if (IsWindowEnabled(settings.hwnd_)) settings.show_and_focus();
+                return;
+            }
+            settings.close_tool();
+        }
+        if (ui_.anchored || popup_.ready()) {
+            finish_popup(false);
+            ui_.anchored = false;
+            compact_window_.reset(hwnd_);
+            set_tray_frame(hwnd_, false, palette_.high_contrast);
+        }
+        ui_.show_password = ui_.auto_login_prompt = false;
         interaction_ = {};
+        ui_.clear_website_details();
         ui_.overlays.clear(); ui_.tutorial_visible = true; ui_.tutorial_step = 1;
         ui_.tutorial_entered_at = AppController::wall_now();
         focus_tutorial(*ctx_); return;
     }
-    if (name == "account" || name == "guard" || name == "website" || name == "network") {
-        ui_.overlays.clear();
-        ui_.page = Page::connection;
-        ui_.home_focus = name == "website" ? "home.websites" : "home." + name;
-        if (name == "account") ui_.account_expanded = true;
-        if (name == "website") ui_.websites_expanded = true;
-        if (name == "network") { ui_.advanced_network = true; ui_.proxy_rules_expanded = false; }
-        ui_.show_password = false;
-        interaction_ = {};
-        request_rebuild();
-        return;
-    }
 
     if (!ui_.overlays.empty() && ui_.overlays.back() == name) return;
     if (std::find(ui_.overlays.begin(), ui_.overlays.end(), name) != ui_.overlays.end()) return;
+    overlay_focus_.push_back(interaction_.focused);
+    ui_.show_password = false;
+    ui_.begin_confirmation();
     ui_.overlays.push_back(name);
+    if (name == "settingsDirty") restore_focus_ = "settings.dirty.cancel";
+    else if (name == "accountDelete") restore_focus_ = "account.deleteCancel";
+    else if (name == "proxyRestore") restore_focus_ = "proxy.restoreCancel";
+    else if (name == "proxyDiscard") restore_focus_ = "proxy.discardCancel";
     if (name == "help") ui_.expanded_help_faq.clear();
     if (name == "about") ui_.reset_about_presentation();
-    if (name == "account") {
-        ui_.account_feedback.clear();
-        ui_.show_password = false;
-    }
+    if (name == "account") ui_.account_feedback.clear();
     interaction_ = {};
     request_rebuild();
 }
 
 void MainWindow::close_overlay() {
     if (ui_.overlays.empty()) {
-        if (ui_.tutorial_visible) {
-            interaction_ = {};
-            ui_.tutorial_visible = false;
-            if (app_->settings().tutorial == "none") app_->set_tutorial("skipped");
-            request_rebuild();
-        }
+        if (ui_.tutorial_visible) finish_tutorial();
         return;
     }
     const std::string top = ui_.overlays.back();
+    // 先释放真实弹层。退场只绘制装饰和标签，不保留输入、命令或辅助节点。
+    if (owner_ && !hiding_ && control_motion_allowed() && IsWindowVisible(hwnd_) &&
+        !IsIconic(hwnd_) && scene_.top_layer() == 1 && ui_.overlays.size() == 1 && sheet_elapsed_ > 0) {
+        sheet_exit_.emplace(SheetExit{{}, motion_clock() + sheet_elapsed_, ui_.settings_tab});
+        auto& image = sheet_exit_->image;
+        image.layers.push_back(scene_.layers.back());
+        for (const auto& item : scene_.widgets) {
+            if (item.layer != 1 || item.secret) continue;
+            auto& shape = image.widgets.emplace_back(item);
+            shape.action = {};
+            shape.step = {};
+            shape.name.clear();
+            shape.id.clear();
+            shape.focusable = shape.live = false;
+            shape.role = Role::none;
+            if (shape.kind == Kind::field) { shape.text.clear(); shape.detail.clear(); }
+        }
+    }
+    if (top == "settingsDirty") account_change_.reset();
     if (top == "account") ui_.show_password = false;
+    if (top == "websiteResult") ui_.clear_website_details();
+    if (top == "wifiName" || top == "memoryRename") ui_.clear_network_edit();
     if (top == "network") app_->cancel_compat();
     if (top == "proxyAssistant") { app_->close_proxy_assistant(); app_->cancel_compat(); }
     ui_.overlays.pop_back();
+    if (!overlay_focus_.empty()) {
+        restore_focus_ = overlay_focus_.back();
+        overlay_focus_.pop_back();
+    }
     interaction_ = {};
     request_rebuild();
 }
 
-void MainWindow::update_tray() {
+void MainWindow::menu_login(AppController::LoginOrigin origin) {
+    if (owner_ || !app_ || !ctx_ || quitting_ || exit_prompt_ || !IsWindowEnabled(hwnd_)) return;
+    if (offline_smoke_ && (!app_->offline_smoke() || &ctx_->app != app_.get())) return;
+    if (origin == AppController::LoginOrigin::panel && !host_interactive()) return;
+    if (!ui_.overlays.empty() || ui_.auto_login_prompt || ui_.tutorial_visible) { show_and_focus(); return; }
+    const auto state = menu_state(*app_);
+    if (Tray::login(state) == Tray::Login::unavailable) { update_tray(); return; }
+    if (ctx_->pending_area(state) || app_->account_area_review_required()) return navigate_compact("reviewPanelArea");
+    const auto shown = compact_status(*app_, state, status::present(status::input_from(state)),
+                                      AppController::wall_now(), ui_.declined_prompt(state, *app_));
+    if (shown.offers("loginRemember")) show_and_focus();
+    else if (shown.offers("loginForm")) { show_and_focus(); compact_login(*ctx_); }
+    else if (shown.offers("login")) compact_login(*ctx_, origin);
+    else if (!state.has_saved || state.unsaved_changes) open_tool("settings", "account");
+    else show_and_focus();
+}
+
+void MainWindow::observe_panel_feedback(const EngineSnapshot& snap, double now) {
+    if (owner_) return;
+    const auto& path = app_->network().path;
+    if (app_->observing_network() && path.usable && path.identity && !path.identity->empty()) {
+        if (last_panel_network_ && last_panel_network_ != path.identity && recovery_.epoch != snap.epoch) {
+            ui_.home_changed_epoch = snap.epoch;
+            ui_.home_changed_until = now + 5;
+        }
+        last_panel_network_ = path.identity;
+    }
+    if (ui_.home_feedback_epoch != snap.epoch || ui_.home_feedback_until <= now ||
+        (ui_.home_recovery_id && (!recovery_.current(snap, now) || *ui_.home_recovery_id != snap.completed_automatic_id))) {
+        ui_.home_recovery_id.reset();
+        ui_.home_feedback_until = 0;
+        ui_.home_feedback.clear();
+    }
+    recovery_.observe(snap, now, !IsWindowVisible(hwnd_) || IsIconic(hwnd_));
+}
+
+// A positive quick probe is enough for monitoring, but not for a recovery receipt.
+static bool confirmed_recovery(const EngineSnapshot& snap, double now) {
+    return snap.automatic_recovery_verified && !snap.busy && !snap.sleeping && snap.mode == MonitoringMode::recover &&
+        snap.status == EngineStatus::online && snap.online && !snap.submission_pending &&
+        snap.current_attempt_at && snap.last_attempt && snap.last_attempt->credential_submission_started &&
+        snap.last_attempt->outcome == Outcome::success && snap.last_report &&
+        snap.last_report->complete_base_passed() && !snap.last_report->apple.authentication_required &&
+        !snap.last_report->microsoft.authentication_required && compact_fresh(snap.checked_at, now) &&
+        *snap.checked_at >= *snap.current_attempt_at;
+}
+
+void MainWindow::RecoveryObservation::observe(const EngineSnapshot& snap, double now, bool hidden) {
+    const bool eligible = !snap.sleeping && snap.mode == MonitoringMode::recover &&
+                          snap.busy_kind != OperationKind::manual;
+    if (!eligible || epoch != snap.epoch || generation != snap.generation) {
+        *this = {};
+        epoch = snap.epoch;
+        generation = snap.generation;
+        prior_attempt = snap.current_attempt_at;
+        completed = snap.completed_automatic_id;
+    }
+    if (!eligible) return;
+    if (restored && (completed != snap.completed_automatic_id || !confirmed_recovery(snap, now)))
+        restored.reset();
+    const auto& report = snap.last_report;
+    const bool lost = report && report->apple.state != EndpointState::cancelled &&
+        report->microsoft.state != EndpointState::cancelled && (report->apple.state != EndpointState::notCompleted ||
+        report->microsoft.state != EndpointState::notCompleted) &&
+        (!report->online() || report->apple.authentication_required || report->microsoft.authentication_required);
+    if (lost && compact_fresh(snap.checked_at, now)) {
+        if (!offline_since) offline_since = snap.checked_at;
+        restored.reset();
+    }
+    if (snap.busy_kind == OperationKind::automatic) automatic = true;
+    if (snap.busy) return;
+    if (hidden && automatic && offline_since && snap.completed_automatic_id > completed &&
+        snap.current_attempt_at && prior_attempt != snap.current_attempt_at &&
+        *snap.current_attempt_at >= *offline_since && confirmed_recovery(snap, now)) {
+        restored = offline_since;
+    }
+    if (!lost && snap.online) offline_since.reset();
+    completed = snap.completed_automatic_id;
+    prior_attempt = snap.current_attempt_at;
+    automatic = false;
+}
+
+bool MainWindow::RecoveryObservation::current(const EngineSnapshot& snap, double now) const {
+    return snap.epoch == epoch && snap.generation == generation && completed == snap.completed_automatic_id &&
+        prior_attempt == snap.current_attempt_at && confirmed_recovery(snap, now);
+}
+
+std::optional<double> MainWindow::RecoveryObservation::take(const EngineSnapshot& snap,
+                                                           const CompactStatus& state, double now) {
+    if (!restored) return {};
+    if (!current(snap, now)) {
+        restored.reset();
+        return {};
+    }
+    if (state.headline != "compact.state.online" || state.asking || state.dual || state.system_only || state.protected_online ||
+        state.auto_paused || state.subtitle != state.network) return {};
+    return std::exchange(restored, std::nullopt);
+}
+
+void MainWindow::show_recovery_feedback() {
+    if (owner_ || !app_ || !recovery_.restored || ui_.auto_login_prompt || !ui_.overlays.empty()) return;
+    const auto snap = app_->snapshot();
+    const auto now = AppController::wall_now();
+    if (now < ui_.home_feedback_until) return;
+    const auto state = compact_status(*app_, snap, status::present(status::input_from(snap)), now, ui_.declined_prompt(snap, *app_));
+    const auto loss = recovery_.take(snap, state, now);
+    if (!loss) return;
+    ui_.home_feedback = F("compact.panel.restored", {{"time", clock_text(*loss)}});
+    ui_.home_feedback_until = now + 5;
+    ui_.home_recovery_id = snap.completed_automatic_id;
+    ui_.home_feedback_epoch = snap.epoch;
+}
+
+void MainWindow::update_tray(bool prepare_only) {
     if (!app_) return;
+    if (owner_) { owner_->refresh_windows(); return; }
     const EngineSnapshot snap = app_->snapshot();
-    std::string state = Tray::state_for(snap);
-    const std::string key = state == "paused" ? "attention" : state;
-    std::string status_text(copy::text("tray.state." + key));
-    if (!snap.busy && !(snap.paused && snap.mode == MonitoringMode::recover) && snap.network_available && !snap.sleeping) {
-        if (const auto report = app_->internet_report()) {
-            const auto verdict = report->verdict();
-            status_text = std::string(copy::text("internet." + std::string(to_string(verdict)) + ".title"));
-            state = verdict == InternetVerdict::allPassed || verdict == InternetVerdict::basicPassed ? "online" : "attention";
-        } else if (snap.online) {
-            status_text = std::string(copy::text("internet.pending.title")); state = "idle";
+    const auto status = compact_status(*app_, snap, status::present(status::input_from(snap)),
+                                       AppController::wall_now(), ui_.declined_prompt(snap, *app_));
+    auto message = U(status.headline);
+    if (status.headline == "compact.state.online" && !status.auto_paused && !status.network.empty())
+        message += "，" + win::narrow(status.network);
+    else if (!status.subtitle.empty()) message += "，" + win::narrow(status.subtitle);
+    if (read_only_) message = U("settings.readOnlyMode") + "：" + message;
+    tray_.set_update_version(ui_.update_available ? win::narrow(ui_.update_version) : std::string{});
+    tray_.update(status.tray_state, taskbar_dark_, F("tray.panelTooltip", {{"status", message}}),
+                 reduce_motion_ || palette_.high_contrast || visuals_paused() || limit_motion());
+    if (prepare_only) return;
+    KillTimer(hwnd_, kTimerExpiry);
+    const auto now = AppController::wall_now();
+    observe_panel_feedback(snap, now);
+    auto due = compact_next_expiry(*app_, now);
+    if (host_interactive()) {
+        const auto minute = status.subtitle_refresh ? status.subtitle_refresh : compact_minute_boundary(status.checked_at, now);
+        if (minute && (!due || *minute < *due)) due = minute;
+        for (const auto end : {ui_.home_feedback_until, ui_.home_changed_until})
+            if (end > now && (!due || end < *due)) due = end;
+    }
+    if (snap.cooldown_remaining && (!due || now + *snap.cooldown_remaining < *due))
+        due = now + *snap.cooldown_remaining;
+    if (due)
+        SetTimer(hwnd_, kTimerExpiry, static_cast<UINT>(std::clamp(std::ceil((*due - now) * 1000), 30., 300000.)), nullptr);
+    schedule_updates();
+    update_notices(snap, status);
+}
+
+void MainWindow::schedule_dismissal(bool enable) {
+    KillTimer(hwnd_, CompactWindow::dismissal_timer);
+    dismiss_presentation_ = 0;
+    dismiss_after_ = 0;
+    if (enable && !owner_ && !ui_.tutorial_visible && (!offline_smoke_ || exercise_popup_) && !hiding_ && !quitting_ && ui_.anchored &&
+        IsWindowVisible(hwnd_) && SetTimer(hwnd_, CompactWindow::dismissal_timer, 120, nullptr)) {
+        dismiss_presentation_ = presentation_;
+        dismiss_after_ = GetTickCount64() + 120;
+    }
+}
+
+void MainWindow::dismiss_if_outside(ULONGLONG now, bool button_down, HWND foreground) {
+    if (!dismiss_presentation_ || dismiss_presentation_ != presentation_ || now < dismiss_after_ || button_down) return;
+    schedule_dismissal(false);
+    if (!owner_ && ui_.anchored && !needs_wide_page(ui_) && !quitting_ && !in_action_ &&
+        !compact_window_.dragging() && !tray_.menu_open() && IsWindowVisible(hwnd_) &&
+        IsWindowEnabled(hwnd_) && !CompactWindow::same_app(foreground) &&
+        !CompactWindow::has_visible_owner_popup(hwnd_)) hide_to_tray();
+}
+
+void MainWindow::end_presentation() {
+    if (!owner_ && ui_.compact) ++ui_.confirmation_serial;
+    history_focus_pending_ = false;
+    if (!++presentation_) ++presentation_;
+    schedule_dismissal(false);
+    pending_activations_.clear();
+    cancel_press();
+    cancel_signal();
+    if (access_) access_->invalidate_nodes();
+}
+
+bool MainWindow::locate_tray_icon(WPARAM pos, UINT event, bool reanchor) {
+    RECT icon{};
+    SIZE size{};
+    POINT center{};
+    if (offline_smoke_) {
+        if (!event && !exercise_popup_) return false;
+        MONITORINFO monitor{};
+        monitor.cbSize = sizeof monitor;
+        if (!GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
+        const auto& work = monitor.rcWork;
+        const int icon_px = std::max(1, GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(hwnd_)));
+        // Keep the synthetic icon on this monitor even with an auto-hidden taskbar.
+        center = {work.left + (work.right - work.left) / 2,
+                  std::min(monitor.rcMonitor.bottom - 1, work.bottom + icon_px / 2)};
+        if (exercise_popup_) size = {icon_px, icon_px};
+    }
+    else if (tray_.icon_rect(icon) && !IsRectEmpty(&icon)) {
+        center = {(icon.left + icon.right) / 2, (icon.top + icon.bottom) / 2};
+        size = {icon.right - icon.left, icon.bottom - icon.top};
+    } else if (reanchor) {
+        const auto prior = compact_window_.tray_layout(hwnd_);
+        if (!prior) return false;
+        center = {static_cast<LONG>(prior->origin.x), static_cast<LONG>(prior->origin.y)};
+        if (!MonitorFromPoint(center, MONITOR_DEFAULTTONULL)) {
+            MONITORINFO display{sizeof display};
+            if (!GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &display)) return false;
+            center = {display.rcWork.right, display.rcWork.bottom};
+        }
+    } else if (event) center = tray_fallback(tray_, pos, event);
+    else return false;
+    if (reanchor) compact_window_.reanchor(center, size);
+    else compact_window_.anchor(center, size);
+    return true;
+}
+
+void MainWindow::show_from_shell(bool focus, WPARAM pos, UINT event) {
+    if (!owner_ && app_) {
+        if (initial_guide_) return open_overlay("tutorial");
+        if (auto* current = current_tutorial()) return current->show_and_focus();
+    }
+    const bool profile = offline_smoke_ && exercise_controls_ && !owner_;
+    if (profile) smoke_open_ = {motion_clock()};
+    const bool entering = !owner_ && app_ && (!IsWindowVisible(hwnd_) || IsIconic(hwnd_));
+    if (entering && (event == NIN_SELECT || event == WM_LBUTTONUP)) keyboard_cues_ = false;
+    if (!owner_ && app_ && !IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) {
+        // A launch or shortcut has no pointer anchor. Keep setup and drafts in
+        // a persistent window, and never attach to an arbitrary cursor position.
+        const auto snap = app_->snapshot();
+        const bool configured = snap.has_saved && !snap.unsaved_changes && !app_->credential_read_failed() &&
+            !ui_.auto_login_prompt && !needs_wide_page(ui_) && !ui_.network_edit_pending();
+        ui_.anchored = (event || configured) && locate_tray_icon(pos, event);
+        if (ui_.anchored && popup_.ready() && !tray_transition_.opening()) {
+            ui_.page = closing_page_;
+            ui_.advanced_network = closing_details_;
         }
     }
-    const auto system = app_->system_connectivity();
-    if (status::system_path_can_lead(snap) && system && system->online() && !snap.online) {
-        status_text = std::string(copy::text("env.systemOnline.title")); state = "online";
-    }
-    if (read_only_) status_text = std::string(copy::text("settings.readOnlyMode")) + " · " + status_text;
-    tray_.update(state, taskbar_dark_, win::widen(copy::format("tray.tooltip", {{"status", status_text}})));
+    if (profile) smoke_open_.anchor = motion_clock();
+    present_window(focus);
+    if (profile) smoke_open_.ready = motion_clock();
 }
 
 void MainWindow::present_window(bool focus) {
     const bool minimized = IsIconic(hwnd_) != FALSE;
-    if (!IsWindowVisible(hwnd_) && !minimized) {
+    schedule_dismissal(false);
+    if (!IsWindowVisible(hwnd_) || minimized) end_presentation();
+    if (owner_ && hiding_) {
+        KillTimer(hwnd_, tool_exit_timer);
+        hiding_ = false;
+        compact_window_.reverse_tool_exit();
+        if (ui_.settings_edit_account || ui_.tutorial_visible || !ui_.overlays.empty())
+            compact_window_.finish_reveal(hwnd_);
         rebuild(true);
-        // Supply the opaque client frame before DWM makes a hidden window visible.
-        // A lost target gets one immediate retry; WM_PAINT retains its normal retry.
-        if (!paint_frame(false)) paint_frame(false);
     }
+    const bool fresh = !IsWindowVisible(hwnd_) && !minimized;
+    const bool from_icon = fresh && !owner_ && !tray_transition_.live() && !tray_transition_.opening();
+    const auto launch = from_icon && ui_.anchored ? std::optional<double>{popup_clock()} : std::nullopt;
+    if (fresh || minimized) show_recovery_feedback();
+    if (fresh) {
+        rebuild(true);
+        // 直接跳到账号编辑的入口要立即接收按键。普通工具窗先画掩码和
+        // 提示，位置固定的原生输入框等缩放结束再接手。
+        const bool allow = !ui_.anchored && !visuals_paused() && !reduce_motion_ &&
+            !palette_.high_contrast && ui_.overlays.empty() && !ui_.tutorial_visible &&
+            (owner_ ? ((!offline_smoke_ || exercise_controls_ || owner_->exercise_popup_) &&
+                !ui_.settings_edit_account && !composing_ && edit_id(GetFocus()).empty()) :
+                (!offline_smoke_ && visible_edits_.empty()));
+        if (compact_window_.begin_reveal(hwnd_, ui_.anchored, allow, owner_ != nullptr) &&
+            compact_window_.revealing_tool() && !visible_edits_.empty()) layout_edits();
+        // Prepare the signal before the first present.
+        if (!offline_smoke_ && !visuals_paused())
+            canvas_.update_motion(scene_, true, reduce_motion_ || palette_.high_contrast);
+        if (offline_smoke_ && exercise_controls_) smoke_open_.rebuilt = motion_clock();
+        if (ui_.anchored || popup_.ready()) start_popup(true, launch);
+        // Only direct presentation needs a painted client under ShowWindow.
+        if (!popup_.covered() && !paint_frame(false)) paint_frame(false);
+    }
+    // Continue from the submitted mark through host activation.
+    const bool flying = from_icon && ui_.anchored && popup_.covered();
+    const auto presented = flying ? popup_clock() : 0.;
     ShowWindow(hwnd_, minimized ? SW_RESTORE : focus ? SW_SHOW : SW_SHOWNORMAL);
-    rebuild();
-    // ShowWindow can return before the low-priority WM_PAINT. Present the complete
-    // parent and native EDIT controls before returning from a tray activation.
-    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
-    if (focus) SetForegroundWindow(hwnd_);
+    if (offline_smoke_ && exercise_controls_) smoke_open_.shown = motion_clock();
+    if (!popup_.ready() || !tray_transition_.opening() || scene_dirty_) rebuild();
+    // The projection has already cleared and covered the host. Direct windows
+    // and native edits still need synchronous painting before activation.
+    if (!popup_.covered() || !visible_edits_.empty())
+        RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    if (fresh && owner_) compact_window_.tool_presented();
+    if (!offline_smoke_) (owner_ ? owner_ : this)->tray_.clear_issue();
+    if (focus && !offline_smoke_ && GetForegroundWindow() != hwnd_) SetForegroundWindow(hwnd_);
+    if (fresh && ui_.anchored && !popup_.align_opening()) finish_popup(true);
+    if (offline_smoke_ && exercise_controls_) smoke_open_.aligned = motion_clock();
+    if (!owner_ && (fresh || minimized)) update_tray();
+    if (flying && ui_.anchored && popup_.covered() && tray_transition_.opening() &&
+        IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) {
+        const auto now = popup_clock();
+        if (now > presented) {
+            advance_popup(now);
+            if (offline_smoke_ && exercise_controls_ && !smoke_open_.moving && tray_transition_.progress().expand > 0)
+                smoke_open_.moving = motion_clock();
+        }
+    }
 }
 
-void MainWindow::show_and_focus() { present_window(true); }
+void MainWindow::show_and_focus() {
+    if (tray_guide()) return show_tray_guide(true);
+    present_window(true);
+}
 
 void MainWindow::hide_to_tray() {
     dismiss_info();
+    if (owner_) { close_tool(); return; }
+    if (ui_.tutorial_visible) finish_tutorial();
+    if (!quitting_ && app_) app_->cancel_pending_panel_login();
+    if (!offline_smoke_ && !tray_.ready()) {
+        tray_.add(hwnd_, instance_);
+        update_tray();
+        if (!tray_.ready()) { ShowWindow(hwnd_, SW_MINIMIZE); return; }
+    }
+    if (!IsWindowVisible(hwnd_) && popup_.ready() && !tray_transition_.opening()) return;
+    hiding_ = true;
+    restore_attached_ = false;
+    end_presentation();
+    closing_page_ = ui_.page;
+    closing_details_ = ui_.advanced_network;
+    if (ui_.anchored && IsWindowVisible(hwnd_)) start_popup(false);
+    else finish_popup(false);
     ShowWindow(hwnd_, SW_HIDE);
+    popup_drawing_ = true;
+    popup_.reveal();
+    popup_drawing_ = false;
+    hiding_ = false;
+    compact_window_.reset(hwnd_);
+    if (std::find(ui_.overlays.begin(), ui_.overlays.end(), "proxyAssistant") != ui_.overlays.end()) {
+        app_->close_proxy_assistant();
+        app_->cancel_compat();
+    }
+    ui_.show_password = ui_.auto_login_prompt = ui_.tutorial_visible = false;
+    ui_.advanced_network = ui_.return_network = ui_.anchored = false;
+    set_tray_frame(hwnd_, false, palette_.high_contrast);
+    ui_.page = ui_.return_page = Page::connection;
+    ui_.return_scroll = 0;
+    ui_.home_focus.clear();
+    ui_.return_focus.clear();
+    if (ui_.network_edit_pending()) ++ui_.confirmation_serial;
+    else {
+        ui_.overlays.clear();
+        overlay_focus_.clear();
+        ui_.clear_network_edit();
+    }
+    if (ui_.history_searching || !ui_.search.empty()) {
+        ui_.search.clear();
+        ui_.history_searching = false;
+        ui_.history_selection.reset();
+        ui_.history_offset = 0;
+        ui_.history_limit = 8;
+        ui_.history_scroll = 0;
+    }
+    clear_edit("records.search");
+    ui_.clear_website_details();
+    restore_focus_.clear();
+    interaction_ = {};
+    if (!scene_.layers.empty()) scene_.layers.front().scroll = 0;
+    clear_account_edits();
+    scene_dirty_ = true;
+    schedule_renderer();
+}
+
+void MainWindow::schedule_renderer() {
+    if (!quitting_ && !offline_smoke_ && !read_only_ && !owner_ && popup_.needs_warm_up() && popup_motion_allowed())
+        SetTimer(hwnd_, kTimerRenderer, 240, nullptr);
 }
 
 bool MainWindow::paint_frame(bool smoke_progress) {
-    if (!app_ || !canvas_.begin()) return false;
-    Interaction shown = interaction_;
-    if (!keyboard_cues_) {
-        const Widget* focused = scene_.find(shown.focused);
-        if (!focused || focused->kind != Kind::field) shown.focused.clear();
+    if (!app_ || !canvas_.begin(compact_window_.alpha())) return false;
+    if (popup_.covered()) {
+        canvas_.clear({});
+        return canvas_.end();
     }
-    paint(canvas_, palette_, scene_, shown, width_dip(), height_dip(), spin_);
+    Interaction shown = interaction_;
+    const auto active_edit = edit_id(GetFocus());
+    const Widget* focused = scene_.find(shown.focused);
+    if (!active_edit.empty()) shown.focused = active_edit;
+    else if (!keyboard_cues_ || (focused && focused->kind == Kind::field) ||
+             (info_ && info_->visible() && GetFocus() == info_->host_window())) shown.focused.clear();
+    scene_.resizing = compact_window_.resizing();
+    const auto live_count = scene_.widgets.size();
+    for (auto& old : closing_facts_) scene_.widgets.push_back(std::move(old));
+    if (!owner_ || !hiding_) update_looks(scene_, shown);
+    if (closing_facts_.empty()) scene_.widgets.resize(live_count);
+    const bool entering = compact_window_.revealing_tool();
+    const float width = width_dip(), height = height_dip();
+    auto background = scene_.backdrop(palette_, canvas_.has_backdrop());
+    if (entering) {
+        canvas_.set_zoom(compact_window_.tool_scale(), D2D1::Point2F(width / 2, height / 2));
+        if (background.a < 1) background.a *= compact_window_.alpha();
+    }
+    paint(canvas_, palette_, scene_, shown, width, height, spin_, background);
+    if (sheet_exit_)
+        paint(canvas_, palette_, sheet_exit_->image, {}, width, height, spin_, background, true);
+    for (std::size_t i = 0; i < closing_facts_.size(); ++i)
+        closing_facts_[i] = std::move(scene_.widgets[live_count + i]);
+    scene_.widgets.resize(live_count);
+    if (entering) {
+        canvas_.set_zoom(1, {});
+        canvas_.set_scroll(0);
+    }
+    if (compact_window_.alpha() < 1) canvas_.reveal(background, compact_window_.alpha());
     if (!canvas_.end()) return false;
+    if (popup_drawing_ && popup_.handed_off()) popup_.native_painted();
     if (offline_smoke_) {
         ++smoke_result_.render_frames;
         if (!IsWindowVisible(hwnd_)) ++smoke_result_.hidden_frames_prepared;
         smoke_result_.scene_widgets = std::max(smoke_result_.scene_widgets, static_cast<int>(scene_.widgets.size()));
-        const std::string page = ui_.page == Page::connection ? "connection" : ui_.page == Page::records ? "records" : "settings";
-        auto& pages = smoke_result_.native_painted_pages;
+        auto& totals = owner_ ? owner_->smoke_result_ : smoke_result_;
+        if (owner_) ++totals.render_frames;
+        const std::string page = owner_ ? (ui_.tool == "proxyAssistant" ? "settings" : ui_.tool) :
+            ui_.page == Page::records ? "records" : "connection";
+        auto& pages = totals.native_painted_pages;
         if (std::find(pages.begin(), pages.end(), page) == pages.end()) pages.push_back(page);
-        if (smoke_progress) {
-            if (app_->fake_auth_passed() && !app_->snapshot().busy) smoke_capture_ready_ = true;
+        if (smoke_progress && !owner_ && !smoke_started_) {
             PostMessageW(hwnd_, WM_APP + 10, 0, 0);
         }
     }
@@ -2073,7 +2260,7 @@ bool MainWindow::paint_frame(bool smoke_progress) {
 bool MainWindow::verify_smoke_window_presentation() {
     if (!offline_smoke_ || smoke_result_.window_presentations_checked) return true;
     RECT normal{};
-    GetWindowRect(hwnd_, &normal);
+    GetClientRect(hwnd_, &normal);
     const int submissions = app_->runtime_evidence().fake_auth_submissions.load();
     Microsoft::WRL::ComPtr<IRawElementProviderFragment> retained;
     Microsoft::WRL::ComPtr<IInvokeProvider> retained_invoke;
@@ -2118,7 +2305,14 @@ bool MainWindow::verify_smoke_window_presentation() {
         }
         const auto focused = interaction_.focused;
         const auto search = ui_.search;
-        const bool queue_cleared = pending_activations_.empty();
+        if (!hidden_access_locked(retained.Get(), *access_, "offline.retained.action")) {
+            smoke_result_.failure = "hiddenProviderReopened";
+            return false;
+        }
+        SendMessageW(hwnd_, WM_KEYDOWN, VK_F5, 0);
+        SendMessageW(hwnd_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(1, 1));
+        SendMessageW(hwnd_, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), 0);
+        const bool queue_cleared = pending_activations_.empty() && GetCapture() != hwnd_;
         const bool invoke_denied = retained_invoke && FAILED(retained_invoke->Invoke());
         const bool focus_denied = retained && FAILED(retained->SetFocus());
         Microsoft::WRL::ComPtr<IRawElementProviderFragmentRoot> retained_root;
@@ -2130,7 +2324,7 @@ bool MainWindow::verify_smoke_window_presentation() {
         const bool entrance_denied = pending_activations_.empty();
         // Independently exercise dispatch after a request has crossed admission.
         pending_activations_.push_back("offline.retained.action");
-        SendMessageW(hwnd_, kMsgActivateWidget, 0, 0);
+        SendMessageW(hwnd_, kMsgActivateWidget, presentation_, 0);
         const auto edit = edits_.find("records.search");
         if (edit != edits_.end()) {
             SendMessageW(edit->second, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"unaccepted hidden edit"));
@@ -2139,7 +2333,9 @@ bool MainWindow::verify_smoke_window_presentation() {
             SendMessageW(edit->second, EM_UNDO, 0, 0);
             on_edit_changed(edit->second);
         }
-        const bool edit_denied = edit != edits_.end() && window_text(edit->second) == L"fixture hidden edit" && ui_.search == search;
+        const bool edit_denied = edit != edits_.end() && ui_.search == search &&
+            (IsIconic(hwnd_) ? window_text(edit->second) == L"fixture hidden edit" :
+             GetWindowTextLengthW(edit->second) == 0 && !SendMessageW(edit->second, EM_CANUNDO, 0, 0));
         smoke_result_.background_change_rebuilds += smoke_scene_builds_ - builds;
         if (smoke_scene_builds_ != builds || smoke_result_.render_frames != frames || !scene_dirty_ ||
             app_->settings().probe != next_mode || app_->health().items().size() <= samples ||
@@ -2154,10 +2350,11 @@ bool MainWindow::verify_smoke_window_presentation() {
         ++smoke_result_.background_model_updates;
         return true;
     };
-    const auto fresh_invocation = [this, &retained_specimen, &retained_invoke] {
+    const auto fresh_invocation = [this, &retained_specimen, &retained_invoke, &retained] {
+        if (!restored_access_renewed(retained.Get())) return false;
         const int before = smoke_result_.background_uia_visible_invocations;
         if (!retained_specimen(false) || FAILED(retained_invoke->Invoke())) return false;
-        SendMessageW(hwnd_, kMsgActivateWidget, 0, 0);
+        SendMessageW(hwnd_, kMsgActivateWidget, presentation_, 0);
         const bool invoked = smoke_result_.background_uia_visible_invocations == before + 1 && pending_activations_.empty();
         std::erase_if(scene_.widgets, [](const Widget& widget) { return widget.id == "offline.retained.action"; });
         ShowWindow(edits_.at("records.search"), SW_HIDE);
@@ -2165,11 +2362,12 @@ bool MainWindow::verify_smoke_window_presentation() {
     };
     const auto restored = [this, &normal](int frames, bool maximized) {
         RECT current{};
-        GetWindowRect(hwnd_, &current);
-        const auto* selected = scene_.find(app_->settings().probe == ProbeMode::quick ? "probe.0" : "probe.1");
+        GetClientRect(hwnd_, &current);
+        const auto* signal = scene_.find("home.signal");
         return IsWindowVisible(hwnd_) && !IsIconic(hwnd_) && (IsZoomed(hwnd_) != FALSE) == maximized &&
-            (maximized || EqualRect(&normal, &current)) && smoke_result_.render_frames > frames &&
-            !scene_dirty_ && selected && selected->checked && !GetUpdateRect(hwnd_, nullptr, FALSE);
+            (maximized || std::abs((normal.right - normal.left) - (current.right - current.left)) <= 1) &&
+            smoke_result_.render_frames > frames && !scene_dirty_ && signal && ui_.home_presentation &&
+            ui_.home_presentation->revision.report == app_->report_revision() && !GetUpdateRect(hwnd_, nullptr, FALSE);
     };
     for (int cycle = 0; cycle < 3; ++cycle) {
         if (!retained_specimen(true)) { smoke_result_.failure = "retainedProviderFixtureUnavailable"; return false; }
@@ -2189,11 +2387,14 @@ bool MainWindow::verify_smoke_window_presentation() {
     SendMessageW(hwnd_, win::SingleInstance::activation_message(), 0, 0);
     if (!restored(frames, false)) { smoke_result_.failure = "visibleActivationPresentationIncomplete"; return false; }
     ++smoke_result_.window_presentations_checked;
+    hide_to_tray();
+    show_and_focus();
+    if (ui_.anchored) { smoke_result_.failure = "detachedActivationInvalid"; return false; }
     ShowWindow(hwnd_, SW_MAXIMIZE);
     hide_to_tray();
     frames = smoke_result_.render_frames;
-    SendMessageW(hwnd_, kMsgTray, 0, WM_LBUTTONUP);
-    if (!restored(frames, true)) { smoke_result_.failure = "maximizedTrayRestoreChangedPlacement"; return false; }
+    SendMessageW(hwnd_, kMsgTray, 0, NIN_KEYSELECT);
+    if (!ui_.anchored || !restored(frames, false)) { smoke_result_.failure = "maximizedTrayReturnNotCompact"; return false; }
     ++smoke_result_.window_presentations_checked;
     ShowWindow(hwnd_, SW_RESTORE);
     if (!retained_specimen(true)) { smoke_result_.failure = "retainedProviderFixtureUnavailable"; return false; }
@@ -2214,268 +2415,481 @@ bool MainWindow::verify_smoke_window_presentation() {
     return true;
 }
 
-bool MainWindow::verify_smoke_caption_feedback() {
-    if (!offline_smoke_ || smoke_result_.caption_feedback_checks) return true;
-    const auto previous_scroll = scene_.layers[0].scroll;
-    if (const auto* field = scene_.find("records.search")) scroll_into_view(*field);
-    const auto input = edits_.find("records.search");
-    if (input == edits_.end() || !IsWindowVisible(input->second) || !IsWindowEnabled(input->second)) {
-        smoke_result_.failure = "captionInputFixtureUnavailable"; return false;
-    }
-    const HWND edit = input->second;
-    const HWND previous_focus = GetFocus();
-    const auto previous_text = window_text(edit);
-    const auto previous_interaction = interaction_;
-    const bool previous_cues = keyboard_cues_;
-    SetWindowTextW(edit, L"fixture caption focus");
-    SetFocus(edit);
-    SendMessageW(edit, EM_SETSEL, 2, 7);
-    RECT input_rect{}; GetWindowRect(edit, &input_rect);
-    const auto widget_count = scene_.widgets.size();
-    const auto builds = smoke_scene_builds_;
-    const auto thread_cpu_ticks = []() -> std::optional<std::uint64_t> {
-        FILETIME created{}, exited{}, kernel{}, user{};
-        if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) return std::nullopt;
-        return ((static_cast<std::uint64_t>(kernel.dwHighDateTime) << 32) | kernel.dwLowDateTime) +
-            ((static_cast<std::uint64_t>(user.dwHighDateTime) << 32) | user.dwLowDateTime);
-    };
-    const auto cpu_started = thread_cpu_ticks();
-    const auto started = std::chrono::steady_clock::now();
-    const WPARAM hits[]{HTMINBUTTON, HTMAXBUTTON, HTCLOSE};
-    const char* ids[]{"frame.minimize", "frame.maximize", "frame.close"};
-    for (int cycle = 0; cycle < 200; ++cycle) {
-        const int index = cycle % 3;
-        const WPARAM hit = hits[index];
-        const char* id = ids[index];
-        SetFocus(edit);
-        SendMessageW(hwnd_, WM_NCMOUSEMOVE, hit, 0);
-        const auto feedback_is = [this, id, hit](bool pressed) {
-            const auto* panel = scene_.find(id);
-            const auto* glyph = scene_.find(std::string(id) + ".glyph");
-            return panel && glyph && panel->fill == (hit == HTCLOSE ? "danger" : pressed ? "surfacePressed" : "surfaceMuted") &&
-                glyph->color == (hit == HTCLOSE ? "onAccent" : "textSecondary") && ui_.hovered_caption == hit;
-        };
-        if (!feedback_is(false)) { smoke_result_.failure = "captionHoverFeedbackMissing"; break; }
-        SendMessageW(hwnd_, WM_NCLBUTTONDOWN, hit, 0);
-        if (!feedback_is(true) || pressed_caption_ != hit || GetCapture() != hwnd_) {
-            smoke_result_.failure = "captionPressFeedbackMissing"; break;
-        }
-        const int cancellation = cycle % 4;
-        if (cancellation == 0) SendMessageW(hwnd_, WM_KEYDOWN, VK_ESCAPE, 0);
-        else if (cancellation == 1) SendMessageW(hwnd_, WM_LBUTTONUP, 0, MAKELPARAM(1, 1));
-        else if (cancellation == 2) SendMessageW(hwnd_, WM_CANCELMODE, 0, 0);
-        else SendMessageW(hwnd_, WM_CAPTURECHANGED, 0, 0);
-        RECT current{}; GetWindowRect(edit, &current);
-        DWORD selection_start = 0, selection_end = 0;
-        SendMessageW(edit, EM_GETSEL, reinterpret_cast<WPARAM>(&selection_start), reinterpret_cast<LPARAM>(&selection_end));
-        const bool focus_restored = cancellation > 1 || GetForegroundWindow() != hwnd_ || GetFocus() == edit;
-        bool reset = !pressed_caption_ && !ui_.pressed_caption && !ui_.hovered_caption && GetCapture() != hwnd_;
-        for (const char* button : ids) {
-            const auto* panel = scene_.find(button);
-            const auto* glyph = scene_.find(std::string(button) + ".glyph");
-            reset = reset && panel && glyph && panel->fill == "surface" && glyph->color == "textSecondary";
-        }
-        if (!reset || !focus_restored || window_text(edit) != L"fixture caption focus" || selection_start != 2 || selection_end != 7 ||
-            !EqualRect(&input_rect, &current) || scene_.widgets.size() != widget_count) {
-            smoke_result_.failure = "captionCancellationChangedInputOrLayout"; break;
-        }
-        ++smoke_result_.caption_feedback_checks;
-    }
-    smoke_result_.caption_feedback_microseconds = std::chrono::duration<double, std::micro>(
-        std::chrono::steady_clock::now() - started).count();
-    const auto cpu_finished = thread_cpu_ticks();
-    if (cpu_started && cpu_finished && *cpu_finished >= *cpu_started)
-        smoke_result_.caption_feedback_cpu_microseconds = static_cast<double>(*cpu_finished - *cpu_started) / 10.0;
-    else if (smoke_result_.failure.empty()) smoke_result_.failure = "captionPerformanceCounterUnavailable";
-    smoke_result_.caption_feedback_rebuilds = smoke_scene_builds_ - builds;
-    std::printf("Caption feedback: %d cycles, %u scene builds, %.0f us elapsed, %.0f us thread CPU\n", smoke_result_.caption_feedback_checks,
-        smoke_result_.caption_feedback_rebuilds, smoke_result_.caption_feedback_microseconds, smoke_result_.caption_feedback_cpu_microseconds);
-    if (smoke_result_.failure.empty() && smoke_result_.caption_feedback_rebuilds != 0)
-        smoke_result_.failure = "captionFeedbackRebuiltScene";
-    SetWindowTextW(edit, previous_text.c_str());
-    interaction_ = previous_interaction;
-    keyboard_cues_ = previous_cues;
-    scene_.layers[0].scroll = previous_scroll;
-    layout_edits();
-    if (previous_focus && IsWindow(previous_focus) && IsWindowVisible(previous_focus)) SetFocus(previous_focus);
-    if (smoke_result_.failure.empty()) {
-        RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
-        if (GetUpdateRect(hwnd_, nullptr, FALSE)) smoke_result_.failure = "captionFeedbackNotPainted";
-    }
-    return smoke_result_.failure.empty();
-}
-
 // ---------------- message handling ----------------
-LRESULT MainWindow::caption_hit(float x, float y) const {
-    const float left = width_dip() - ui_.caption_width;
-    if (x < left || x >= width_dip() || y < 0 || y >= ui_.caption_height - 1) return HTCLIENT;
-    const LRESULT hits[]{HTMINBUTTON, HTMAXBUTTON, HTCLOSE};
-    return hits[std::clamp(static_cast<int>((x - left) / (ui_.caption_width / 3)), 0, 2)];
-}
-
-void MainWindow::cancel_caption_press(bool restore_focus) {
-    const HWND previous_focus = caption_focus_;
-    caption_focus_ = nullptr;
-    pressed_caption_ = 0; ui_.pressed_caption = 0; ui_.hovered_caption = 0;
+void MainWindow::cancel_press() {
+    pending_network_rename_ = {};
+    if (interaction_.pressed.empty()) return;
+    interaction_.pressed.clear();
     if (GetCapture() == hwnd_) ReleaseCapture();
-    // A release/Escape restores the original input and selection. Never steal focus
-    // back after deactivation, another window taking capture, or the input disappearing.
-    if (restore_focus && previous_focus && GetFocus() == hwnd_ && GetForegroundWindow() == hwnd_ && IsWindowVisible(hwnd_) &&
-        IsChild(hwnd_, previous_focus) && IsWindowVisible(previous_focus) && IsWindowEnabled(previous_focus)) SetFocus(previous_focus);
-    repaint_caption();
-}
-
-void MainWindow::repaint_caption() {
-    if (!app_) return;
-    update_caption_feedback(scene_, ui_);
-    const float scale = dpi_ / 96.0f;
-    RECT dirty{static_cast<LONG>(std::floor((width_dip() - ui_.caption_width) * scale)), 0,
-        static_cast<LONG>(std::ceil(width_dip() * scale)), static_cast<LONG>(std::ceil(ui_.caption_height * scale))};
-    InvalidateRect(hwnd_, &dirty, FALSE);
+    InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void MainWindow::update_frame_margins() {
-    const int height = static_cast<int>(std::ceil(ui_.toolbar_height * dpi_ / 96.0f));
+    const int height = canvas_.has_backdrop() ? -1 : 1;
     if (height == frame_height_px_) return;
-    const MARGINS margins{0, 0, height, 0};
-    DwmExtendFrameIntoClientArea(hwnd_, &margins);
-    frame_height_px_ = height;
+    const MARGINS margins = height < 0 ? MARGINS{-1, -1, -1, -1} : MARGINS{0, 0, height, 0};
+    if (SUCCEEDED(DwmExtendFrameIntoClientArea(hwnd_, &margins))) frame_height_px_ = height;
+}
+
+MainWindow::ExitDialogScope::ExitDialogScope(MainWindow& root) : root_(root) {
+    disabled_.reserve(root_.tools_.size());
+    root_.exit_prompt_ = true;
+    for (const auto& [name, tool] : root_.tools_) {
+        if (tool && IsWindowEnabled(tool->hwnd_)) {
+            disabled_.push_back(tool->hwnd_);
+            EnableWindow(tool->hwnd_, FALSE);
+        }
+    }
+}
+
+MainWindow::ExitDialogScope::~ExitDialogScope() {
+    for (const auto hwnd : disabled_) {
+        if (IsWindow(hwnd)) EnableWindow(hwnd, TRUE);
+    }
+    root_.exit_prompt_ = false;
+}
+
+bool MainWindow::has_unsaved_input() const {
+    const auto snap = app_->snapshot();
+    const auto pending = [&](const UiState& ui) { return ui.pending_input(snap); };
+    return snap.unsaved_changes || pending(ui_) ||
+        std::any_of(tools_.begin(), tools_.end(), [&](const auto& item) { return item.second && pending(item.second->ui_); });
+}
+
+bool MainWindow::has_open_work() const {
+    const auto writing = [](const MainWindow& host) {
+        return host.in_action_ || !IsWindowEnabled(host.hwnd_) || host.composing_ ||
+               CompactWindow::has_visible_owner_popup(host.hwnd_);
+    };
+    return exit_prompt_ || app_->diagnostics_export_running() || app_->diagnostics_export_picking() || writing(*this) ||
+        std::any_of(tools_.begin(), tools_.end(), [&](const auto& item) { return item.second && writing(*item.second); });
+}
+
+bool MainWindow::can_exit_for_maintenance() const {
+    if (!app_ || owner_ || quitting_ || read_only_ || offline_smoke_ || !ui_.overlays.empty() ||
+        tray_.menu_open() || ui_.tutorial_visible || has_open_work() || has_unsaved_input() ||
+        app_->proxy_config_preview().ready || app_->compat().running || app_->worker_active() || menu_state(*app_).busy) return false;
+    return std::none_of(tools_.begin(), tools_.end(), [](const auto& item) {
+        return item.second && (item.second->ui_.tutorial_visible || !item.second->ui_.overlays.empty());
+    });
+}
+
+void MainWindow::begin_shutdown() {
+    if (owner_ || quitting_) return;
+    quitting_ = true;
+    // Revoke pending login requests before tearing down windows or waiting for updates.
+    if (app_) app_->shutdown();
 }
 
 LRESULT MainWindow::handle(UINT message, WPARAM wparam, LPARAM lparam) {
-    // Give DWM the first opportunity to process standard caption hit testing and hover.
-    LRESULT dwm_hit = 0;
-    const bool dwm_handled = (message == WM_NCHITTEST || message == WM_NCMOUSEMOVE || message == WM_NCMOUSELEAVE) &&
-        DwmDefWindowProc(hwnd_, message, wparam, lparam, &dwm_hit);
+    if (message == WM_DESTROY) tutorial_.reset();
+    if (tutorial_ && ((message == WM_SIZE && wparam == SIZE_MINIMIZED) ||
+        ((message == WM_SHOWWINDOW || message == WM_ENABLE) && !wparam))) tutorial_->hide();
+    if (message == WM_DESTROY || (message == WM_ENDSESSION && wparam)) begin_shutdown();
+    if (message == WM_TIMER && wparam == tool_exit_timer) {
+        if (owner_ && hiding_ && GetTickCount64() >= dismiss_after_) finish_tool_exit();
+        return 0;
+    }
+    if (owner_ && hiding_) {
+        if (message == WM_GETOBJECT) return 0;
+        if (message == WM_NCHITTEST) return HTTRANSPARENT;
+        if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+        if (message == WM_CLOSE || message == WM_SYSCOMMAND || message == CompactWindow::edits_message) return 0;
+        if (message == WM_DISPLAYCHANGE || message == WM_DPICHANGED || message == WM_SETTINGCHANGE ||
+            message == WM_THEMECHANGED || message == WM_DWMCOMPOSITIONCHANGED ||
+            (message == WM_SIZE && wparam == SIZE_MINIMIZED)) finish_tool_exit();
+    }
+    if (message == CompactWindow::frame_message) {
+        if (!compact_window_.take_frame(wparam)) return 0;
+        if (compact_window_.tracking(CompactWindow::Track::popup)) advance_popup(popup_clock());
+        if (compact_window_.animating()) handle(WM_TIMER, CompactWindow::animation_timer, 0);
+        if (compact_window_.tracking(CompactWindow::Track::controls)) {
+            if (scroll_.set) advance_scroll();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        if (signal_timer_armed_) handle(WM_TIMER, signal_timer_, 0);
+        return 0;
+    }
+    if (message == kRemaskPassword) {
+        if (wparam == presentation_ && app_ && !quitting_ && !ui_.show_password) request_rebuild();
+        return 0;
+    }
+    if (message == CompactWindow::edits_message) {
+        if (sheet_exit_ || compact_window_.revealing_tool() || scene_.dialog_in < 1 || !IsWindowVisible(hwnd_)) return 0;
+        if (std::exchange(edits_waiting_, false)) {
+            layout_edits();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return 0;
+    }
+    if (message == WM_TIMER && wparam == TrayPopup::timer) {
+        advance_popup(popup_clock());
+        return 0;
+    }
+    if (!owner_ && popup_.ready() && !popup_drawing_) {
+        const bool dismiss = message == WM_DESTROY || (message == WM_ENDSESSION && wparam) ||
+            (message == WM_SIZE && wparam == SIZE_MINIMIZED) || (message == WM_SHOWWINDOW && !wparam && !hiding_);
+        const bool interrupt = dismiss || message == WM_DISPLAYCHANGE || message == WM_DPICHANGED ||
+            message == WM_THEMECHANGED || message == WM_SETTINGCHANGE || message == WM_DWMCOMPOSITIONCHANGED ||
+            message == WM_SYSCOLORCHANGE || (taskbar_created_ && message == taskbar_created_);
+        const bool immediate = (message == WM_KEYDOWN && wparam != VK_ESCAPE) || message == WM_SYSKEYDOWN ||
+            message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_NCLBUTTONDOWN ||
+            message == WM_LBUTTONDBLCLK || message == WM_NCLBUTTONDBLCLK ||
+            message == WM_MOUSEWHEEL || message == WM_POINTERDOWN ||
+            (message == kMsgActivateWidget && wparam == presentation_ && !pending_activations_.empty()) ||
+            (message == WM_COMMAND && !lparam && LOWORD(wparam) != kCmdOpen);
+        if (interrupt || (tray_transition_.opening() && immediate)) {
+            const bool deliver = interrupt || consistent_popup_press(message, lparam);
+            finish_popup(!dismiss && ui_.anchored && IsWindowVisible(hwnd_) && !IsIconic(hwnd_));
+            if (!deliver) return 0;
+        } else if (message == WM_MOUSEMOVE) return 0;
+    }
+    if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN || message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN ||
+        message == WM_NCLBUTTONDOWN || message == WM_MOUSEWHEEL || message == WM_POINTERDOWN || message == WM_THEMECHANGED ||
+        message == WM_SETTINGCHANGE || (message == WM_SHOWWINDOW && !wparam)) {
+        const bool escape = owner_ && ((message == WM_KEYDOWN && wparam == VK_ESCAPE) ||
+            (message == WM_SYSKEYDOWN && wparam == VK_F4));
+        const auto* hit = owner_ && message == WM_LBUTTONDOWN && compact_window_.revealing_tool() ?
+            scene_.hit(GET_X_LPARAM(lparam) / host_scale(), GET_Y_LPARAM(lparam) / host_scale()) : nullptr;
+        const bool caption_close = hit && hit->icon == "x" && hit->id.ends_with(".close");
+        if (!(owner_ && hiding_) && !escape && !caption_close) {
+            if (compact_window_.revealing_tool() && message != WM_SHOWWINDOW) finish_tool_reveal();
+            else compact_window_.finish_reveal(hwnd_);
+        }
+    }
+    if (!owner_ && !offline_smoke_ && !read_only_ && message >= 0xc000 && message == maintenance_message()) {
+        bool exit = false;
+        const auto reply = maintenance_reply(wparam, lparam, can_exit_for_maintenance(), exit);
+        if (exit) {
+            if (!InSendMessage() || !ReplyMessage(reply)) return 0;
+            begin_shutdown();
+            DestroyWindow(hwnd_);
+        }
+        return reply;
+    }
+    if (message == kClosePresentation) {
+        if (wparam != presentation_ || !host_interactive()) return 0;
+        message = WM_CLOSE;
+    }
+    const bool input = (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST) ||
+        (message >= WM_KEYFIRST && message <= WM_KEYLAST) || message == WM_POINTERDOWN ||
+        message == WM_NCLBUTTONDOWN || message == WM_NCLBUTTONDBLCLK;
+    if (input && !host_interactive()) return 0;
+    if (sheet_exit_ && (message == WM_KEYDOWN || message == WM_POINTERDOWN ||
+        message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK || message == WM_RBUTTONDOWN)) {
+        sheet_exit_.reset();
+        layout_edits();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        // 确认框尚在退场时，点击不能穿透到下方按钮。
+        if (message != WM_KEYDOWN) return 0;
+    }
+    if (message == WM_LBUTTONDOWN || message == WM_NCLBUTTONDOWN || message == WM_POINTERDOWN ||
+        (message == WM_ACTIVATE && LOWORD(wparam) == WA_INACTIVE)) history_focus_pending_ = false;
+    if (owner_ && (message == WM_NCLBUTTONDBLCLK ||
+                   (message == WM_SYSCOMMAND && (wparam & 0xfff0) == SC_MAXIMIZE))) return 0;
+    if (message == WM_SYSCOMMAND && ui_.anchored) {
+        const auto op = wparam & 0xfff0;
+        if (op == SC_MOVE || op == SC_SIZE || op == SC_MAXIMIZE) return 0;
+    }
+    if ((owner_ ? owner_->exit_prompt_ : exit_prompt_) &&
+        (message == WM_CLOSE || (message == WM_SYSCOMMAND && (wparam & 0xfff0) == SC_CLOSE))) return 0;
+    if (message == WM_MOUSELEAVE && !tracking_mouse_ && interaction_.hovered.empty() &&
+        !signal_inside_ && !signal_down_ && !ui_.history_hover) return 0;
+    if (message == WM_NCMOUSEMOVE || message == WM_MOUSELEAVE ||
+        (message == WM_ACTIVATE && LOWORD(wparam) == WA_INACTIVE)) {
+        if (message == WM_MOUSELEAVE) tracking_mouse_ = false;
+        if (!interaction_.hovered.empty()) {
+            interaction_.hovered.clear();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    }
+    if ((owner_ || app_) && handle_compact_message(message, wparam, lparam)) return 0;
+    if (!owner_ && compact_window_.dragging()) {
+        const bool up = message == WM_LBUTTONUP || message == WM_NCLBUTTONUP;
+        if (message == WM_MOUSEMOVE || up) {
+            POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            if (message != WM_NCLBUTTONUP) ClientToScreen(hwnd_, &point);
+            const auto start_dpi = dpi_;
+            bool refit = false;
+            const bool was_attached = ui_.anchored;
+            std::optional<CompactWindow::Detach> first;
+            // Prepare the new layout while Windows is still displaying the old
+            // client. WM_SIZE can then paint before SetWindowPos returns.
+            if (was_attached && !popup_.ready() && !tray_transition_.live() && !scene_dirty_ &&
+                !visuals_paused() && visible_edits_.empty() && !ui_.auto_login_prompt &&
+                !ui_.history_searching && ui_.overlays.empty() && !ui_.tutorial_visible &&
+                !popup_drawing_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) {
+                first = compact_window_.detach_client(hwnd_, point);
+                if (first) {
+                    const SIZE size = first->client;
+                    // A synchronous paint during staging must still see the attached layout.
+                    auto& staged = detach_client_.emplace();
+                    staged.size = size;
+                    staged.scene.layers = scene_.layers;
+                    staged.scene.right_pane = scene_.right_pane;
+                    staged.scene.compact_stations = scene_.compact_stations;
+                    ui_.anchored = false;
+                    build_scene(staged.scene, canvas_, *ctx_, size.cx * 96.f / dpi_, size.cy * 96.f / dpi_);
+                    ui_.anchored = true;
+                    if (control_motion_allowed()) {
+                        detach_menu_.jump(0);
+                        detach_menu_.go(1, motion_clock(), design::time::fast, Ease::css);
+                    }
+                }
+            }
+            const bool moved = compact_window_.move_pull(hwnd_, point, !was_attached, refit, first ? &*first : nullptr);
+            detach_client_.reset();
+            const bool fit_held = moved && refit;
+            const bool changed = moved && was_attached;
+            ui_.anchored = !moved;
+            if (!moved) detach_menu_ = {};
+            // Editable panels and cross-monitor moves use the final client metrics.
+            if (changed && !first && control_motion_allowed() && !ui_.tutorial_visible && ui_.overlays.empty()) {
+                detach_menu_.jump(0);
+                detach_menu_.go(1, motion_clock(), design::time::fast, Ease::css);
+            }
+            if (up && !fit_held) compact_window_.end_pull(hwnd_, moved);
+            const bool retire_projection = changed && (popup_.ready() || tray_transition_.live());
+            if (changed) {
+                end_presentation();
+                if (retire_projection) finish_popup(false);
+            }
+            if (refit || up || dpi_ != start_dpi) rebuild();
+            // Do not leave the attached image in the taller surface until the
+            // input queue drains. Publish the new layout before notifying Explorer.
+            if (refit && IsWindowVisible(hwnd_) && !IsIconic(hwnd_))
+                RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_FRAME | RDW_ALLCHILDREN);
+            if (changed && !retire_projection) finish_popup(false);
+            if (up && fit_held) {
+                compact_window_.end_pull(hwnd_, moved);
+                update_popup_backdrop();
+            }
+            return 0;
+        }
+        if (message == WM_CAPTURECHANGED || message == WM_CANCELMODE ||
+            (message == WM_ACTIVATE && LOWORD(wparam) == WA_INACTIVE) || (message == WM_KEYDOWN && wparam == VK_ESCAPE)) {
+            compact_window_.end_pull(hwnd_, !ui_.anchored);
+            rebuild();
+            if (message == WM_KEYDOWN) return 0;
+        }
+    }
+    if (!owner_ && wparam == HTCAPTION && !needs_wide_page(ui_)) {
+        if (message == WM_NCLBUTTONDOWN && ui_.anchored) {
+            dismiss_info();
+            SetFocus(hwnd_);
+            schedule_dismissal(false);
+            // Include the caption in the first native sizing request, before
+            // Windows applies the detached border and can present a short frame.
+            const int content = scene_.layers.empty() ? static_cast<int>(std::ceil(height_dip()))
+                                                      : compact_content_height(scene_, ui_, false);
+            compact_window_.begin_pull(hwnd_, {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)},
+                                       content + compact_detach_inset(canvas_, scene_, width_dip()));
+            return 0;
+        }
+        if (message == WM_NCLBUTTONDBLCLK) {
+            toggle_panel_width();
+            return 0;
+        }
+    }
     if (message == WM_NCHITTEST) {
         const auto native = DefWindowProcW(hwnd_, message, wparam, lparam);
         POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)}; ScreenToClient(hwnd_, &point);
-        if (!IsZoomed(hwnd_)) {
+        if (!IsZoomed(hwnd_) && !ui_.anchored) {
+            RECT client{};
+            GetClientRect(hwnd_, &client);
+            const int edge = MulDiv(4, static_cast<int>(dpi_), 96);
+            const bool left = point.x < edge, right = point.x >= client.right - edge;
+            if (point.y < edge) return left ? HTTOPLEFT : right ? HTTOPRIGHT : HTTOP;
+            if (point.y >= client.bottom - edge) return left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM;
+            if (left || right) return left ? HTLEFT : HTRIGHT;
             if (native == HTLEFT || native == HTRIGHT || native == HTBOTTOM || native == HTBOTTOMLEFT ||
                 native == HTBOTTOMRIGHT || native == HTTOPLEFT || native == HTTOPRIGHT) return native;
             if (point.y < MulDiv(4, static_cast<int>(dpi_), 96)) return HTTOP;
         }
         const float x = point.x * 96.0f / dpi_, y = point.y * 96.0f / dpi_;
-        const auto caption = caption_hit(x, y);
-        if (caption != HTCLIENT) return dwm_handled && dwm_hit == caption ? dwm_hit : caption;
         if (app_) {
             // Disabled modal navigation is still a control, never a drag surface.
             for (const auto& widget : scene_.widgets) if (!widget.scrolls && widget.layer == 0 && widget.focusable &&
                 x >= widget.rect.left && x < widget.rect.right && y >= widget.rect.top && y < widget.rect.bottom) return HTCLIENT;
-            if (scene_.hit(x, y)) return HTCLIENT;
-            if (y >= 0 && y < ui_.toolbar_height) return HTCAPTION;
+            if (scene_.hit(x, y) || scene_.field_at(x, y)) return HTCLIENT;
+            if (y >= 0 && y < ui_.toolbar_height && ui_.overlays.empty()) return HTCAPTION;
         }
-        return dwm_handled && dwm_hit != HTMINBUTTON && dwm_hit != HTMAXBUTTON && dwm_hit != HTCLOSE ? dwm_hit : HTCLIENT;
+        return HTCLIENT;
     }
-    if (message == WM_NCLBUTTONDOWN && (wparam == HTMINBUTTON || wparam == HTMAXBUTTON || wparam == HTCLOSE)) {
-        const HWND focused = GetFocus();
-        caption_focus_ = !edit_id(focused).empty() && IsWindowVisible(focused) && IsWindowEnabled(focused) ? focused : nullptr;
-        if (GetFocus() != hwnd_) SetFocus(hwnd_); // Track Escape/characters on the host, then restore the input on release.
-        interaction_.pressed.clear();
-        keyboard_cues_ = false; pressed_caption_ = wparam; ui_.pressed_caption = wparam; ui_.hovered_caption = wparam;
-        SetCapture(hwnd_); repaint_caption(); return 0;
-    }
-    if ((message == WM_LBUTTONUP || message == WM_NCLBUTTONUP) && pressed_caption_) {
-        POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-        if (message == WM_NCLBUTTONUP) ScreenToClient(hwnd_, &point);
-        const auto pressed = pressed_caption_;
-        const bool release_inside = caption_hit(point.x * 96.0f / dpi_, point.y * 96.0f / dpi_) == static_cast<LRESULT>(pressed);
-        cancel_caption_press(true);
-        if (release_inside) PostMessageW(hwnd_, WM_SYSCOMMAND,
-            pressed == HTMINBUTTON ? SC_MINIMIZE : pressed == HTCLOSE ? SC_CLOSE : IsZoomed(hwnd_) ? SC_RESTORE : SC_MAXIMIZE, 0);
-        return 0;
-    }
-    if (message == WM_MOUSEMOVE && pressed_caption_) {
-        const auto hit = caption_hit(GET_X_LPARAM(lparam) * 96.0f / dpi_, GET_Y_LPARAM(lparam) * 96.0f / dpi_);
-        const WPARAM hovered = hit == HTCLIENT ? 0 : hit;
-        if (ui_.hovered_caption != hovered) { ui_.hovered_caption = hovered; repaint_caption(); }
-        return 0;
-    }
-    if (pressed_caption_ && (message == WM_CANCELMODE || message == WM_CAPTURECHANGED || message == WM_KILLFOCUS ||
-        (message == WM_ACTIVATE && LOWORD(wparam) == WA_INACTIVE) || (message == WM_KEYDOWN && wparam == VK_ESCAPE))) {
-        cancel_caption_press(message == WM_KEYDOWN);
-        if (message == WM_KEYDOWN) return 0;
-    }
-    if (message == WM_NCMOUSEMOVE || message == WM_NCMOUSELEAVE) {
-        if (message == WM_NCMOUSEMOVE) { TRACKMOUSEEVENT track{sizeof track, TME_LEAVE | TME_NONCLIENT, hwnd_, 0}; TrackMouseEvent(&track); }
-        const WPARAM hovered = message == WM_NCMOUSEMOVE && (wparam == HTMINBUTTON || wparam == HTMAXBUTTON || wparam == HTCLOSE) ? wparam : 0;
-        if (ui_.hovered_caption != hovered) { ui_.hovered_caption = hovered; repaint_caption(); }
-    }
+    if (message == WM_CAPTURECHANGED || message == WM_CANCELMODE ||
+        (message == WM_ACTIVATE && LOWORD(wparam) == WA_INACTIVE) || (message == WM_SHOWWINDOW && !wparam))
+        cancel_press();
     switch (message) {
         case WM_NCCALCSIZE:
-            if (wparam) {
-                auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
-                const LONG top = params->rgrc[0].top;
-                DefWindowProcW(hwnd_, message, wparam, lparam);
-                params->rgrc[0].top = top + (IsZoomed(hwnd_) ? GetSystemMetricsForDpi(SM_CYFRAME, static_cast<UINT>(dpi_)) +
-                    GetSystemMetricsForDpi(SM_CXPADDEDBORDER, static_cast<UINT>(dpi_)) : 0);
-                return 0;
+            return CompactWindow::calculate_client(hwnd_, wparam, lparam);
+        case WM_ENABLE:
+            if (wparam && ui_.tutorial_visible) refresh_tutorial();
+            if (!wparam) {
+                pending_activations_.clear();
+                cancel_signal();
+                cancel_press();
+                if (access_) access_->invalidate_nodes();
             }
             break;
+        case WM_ACTIVATEAPP:
+            // The foreground may leave a utility after the tray panel already lost activation.
+            if (!owner_ && ui_.anchored) schedule_dismissal(!wparam);
+            break;
         case WM_ACTIVATE:
+            if (app_ && LOWORD(wparam) != WA_INACTIVE && !spin_timer_armed_ && !IsRectEmpty(&spin_damage_))
+                update_visual_timers();
             if (LOWORD(wparam) == WA_INACTIVE && info_ && reinterpret_cast<HWND>(lparam) != info_->host_window()) dismiss_info();
+            if (!owner_) {
+                schedule_dismissal(false);
+                if ((!offline_smoke_ || exercise_popup_) && ui_.anchored && LOWORD(wparam) == WA_INACTIVE && IsWindowVisible(hwnd_))
+                    schedule_dismissal(true);
+            }
             update_frame_margins(); break;
         case WM_DWMCOMPOSITIONCHANGED:
+            backdrop_initialized_ = false;
             frame_height_px_ = 0;
+            apply_window_frame(hwnd_, palette_);
             update_frame_margins();
             if (app_) rebuild();
             return 0;
         case WM_CREATE:
             return on_created() ? 0 : -1;
+        case WM_ENTERSIZEMOVE:
+            compact_window_.resize_started(hwnd_);
+            break;
+        case WM_EXITSIZEMOVE:
+            compact_window_.resize_ended(hwnd_, !owner_ && (ui_.page == Page::records || ui_.advanced_network));
+            rebuild();
+            break;
         case WM_MOVE:
             if (app_) refresh_info();
+            if (tutorial_ && ui_.tutorial_visible) refresh_tutorial(true);
             break;
+        case WM_CONTEXTMENU: {
+            if (owner_ || !host_interactive() || offline_smoke_ || !ui_.overlays.empty() || tray_.menu_open()) break;
+            const auto* widget = scene_.find("home.refresh");
+            if (!widget || !widget->enabled || widget->layer != scene_.top_layer()) break;
+            const auto visible = visible_part(scene_, *widget);
+            if (visible.left >= visible.right || visible.top >= visible.bottom) break;
+            POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            if (point.x == -1 && point.y == -1) {
+                if (interaction_.focused != widget->id || !action_target_ready(*widget)) break;
+                point = {std::lround(visible.left * host_scale()), std::lround(visible.bottom * host_scale())};
+                if (!ClientToScreen(hwnd_, &point)) break;
+            } else {
+                auto client = point;
+                if (!ScreenToClient(hwnd_, &client) || scene_.hit(client.x / host_scale(), client.y / host_scale()) != widget) break;
+            }
+            schedule_dismissal(false);
+            tray_.show_checks(hwnd_, menu_state(*app_), point.x, point.y);
+            return 0;
+        }
         case WM_RBUTTONDOWN:
         case WM_MBUTTONDOWN:
         case WM_NCRBUTTONDOWN:
             dismiss_info();
             break;
         case WM_SIZE:
-            if (wparam == SIZE_MINIMIZED) { pending_activations_.clear(); dismiss_info(); update_visual_timers(); return 0; }
-            canvas_.resize(LOWORD(lparam), HIWORD(lparam));
-            if (app_) rebuild();
+            if (popup_drawing_) return 0;
+            if (wparam == SIZE_MINIMIZED) {
+                restore_attached_ = !owner_ && ui_.anchored;
+                if (!owner_) finish_popup(false);
+                end_presentation();
+                dismiss_info();
+                compact_window_.stop_animation(hwnd_);
+                stop_visual_timers();
+                return 0;
+            }
+            if (offline_smoke_ && exercise_controls_) {
+                const auto start = motion_clock();
+                canvas_.resize(LOWORD(lparam), HIWORD(lparam));
+                smoke_open_.resize_ms += (motion_clock() - start) * 1000;
+            } else canvas_.resize(LOWORD(lparam), HIWORD(lparam));
+            if (detach_client_ && compact_window_.placing() && compact_window_.dragging() &&
+                detach_client_->size.cx == LOWORD(lparam) && detach_client_->size.cy == HIWORD(lparam) &&
+                dpi_ == static_cast<float>(GetDpiForWindow(hwnd_)) && ui_.anchored && !popup_.ready()) {
+                ui_.anchored = false;
+                scene_ = std::move(detach_client_->scene);
+                detach_client_.reset();
+                canvas_.set_dirty_rect({}, false);
+                paint_frame(false);
+            }
+            if (app_ && !compact_window_.placing()) {
+                if (restore_attached_ && ui_.anchored && !IsIconic(hwnd_)) {
+                    locate_tray_icon(0, NIN_KEYSELECT, true);
+                    rebuild(true);
+                    restore_attached_ = false;
+                    start_popup(true);
+                } else rebuild();
+            }
             return 0;
         case WM_SHOWWINDOW:
-            if (!wparam) { pending_activations_.clear(); KillTimer(hwnd_, kTimerSpin); KillTimer(hwnd_, kTimerUiClock); spin_ = 0; }
+            if (!wparam) {
+                if (!canvas_.has_backdrop() && backdrop_requested_ != 1) backdrop_initialized_ = false;
+                if (!hiding_) end_presentation();
+                else if (owner_) {
+                    KillTimer(hwnd_, tool_exit_timer);
+                    hiding_ = false;
+                }
+                compact_window_.stop_animation(hwnd_);
+                stop_visual_timers();
+            }
             else if (app_ && scene_dirty_) rebuild(true);
             break;
         case WM_GETMINMAXINFO: {
             auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
-            // The minimum is a client width, just like the compact startup size.
-            // Convert it with the same custom-caption geometry used at startup.
-            RECT minimum{0, 0, MulDiv(static_cast<int>(offline_smoke_ ? 480 : tokens::kSizeWindowsMinClientWidth),
-                static_cast<int>(dpi_), 96), 0};
-            if (AdjustWindowRectExForDpi(&minimum, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, FALSE, 0, static_cast<UINT>(dpi_)))
-                info->ptMinTrackSize.x = minimum.right - minimum.left;
-            else info->ptMinTrackSize.x = minimum.right;
-            // Offline capture uses a shorter viewport to stay within its 48 MiB budget
-            // at real DPI. The normal window minimum remains 540 DIP.
-            info->ptMinTrackSize.y = MulDiv(offline_smoke_ ? 200 : 540, static_cast<int>(dpi_), 96);
+            const bool sheet = !owner_ && needs_wide_page(ui_);
+            const int min_w = owner_ ? tool_size(ui_).cx : sheet ? 480 : CompactWindow::width;
+            const int min_h = owner_ || sheet ? 240 : CompactWindow::min_height;
+            const SIZE minimum = CompactWindow::outer_size(hwnd_, static_cast<UINT>(dpi_), min_w, min_h);
+            info->ptMinTrackSize = {minimum.cx, minimum.cy};
             MONITORINFO monitor{}; monitor.cbSize = sizeof monitor;
             if (GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &monitor)) {
-                const int margin = 2 * MulDiv(8, static_cast<int>(dpi_), 96);
+                const int margin = 2 * MulDiv(CompactWindow::inset, static_cast<int>(dpi_), 96);
                 info->ptMinTrackSize.x = std::min(info->ptMinTrackSize.x, std::max<LONG>(1, monitor.rcWork.right - monitor.rcWork.left - margin));
                 info->ptMinTrackSize.y = std::min(info->ptMinTrackSize.y, std::max<LONG>(1, monitor.rcWork.bottom - monitor.rcWork.top - margin));
             }
             return 0;
         }
         case WM_DPICHANGED: {
+            compact_window_.stop_animation(hwnd_);
+            if (!owner_ && ui_.anchored && !compact_window_.dragging())
+                locate_tray_icon(0, NIN_KEYSELECT, true);
             dpi_ = static_cast<float>(HIWORD(wparam));
             canvas_.set_dpi(dpi_);
             const RECT* suggested = reinterpret_cast<const RECT*>(lparam);
             SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
                          suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
-            apply_theme();
-            rebuild();
+            if (app_) {
+                apply_theme();
+                if (!compact_window_.placing()) rebuild();
+            }
             return 0;
         }
         case WM_PAINT: {
+            if (visuals_paused()) {
+                ValidateRect(hwnd_, nullptr);
+                return 0;
+            }
             PAINTSTRUCT ps;
             BeginPaint(hwnd_, &ps);
+            canvas_.set_dirty_rect(ps.rcPaint, !IsRectEmpty(&spin_damage_) && EqualRect(&ps.rcPaint, &spin_damage_));
             const bool painted = paint_frame();
-            if (!painted && app_) InvalidateRect(hwnd_, nullptr, FALSE);
             EndPaint(hwnd_, &ps);
-            if (painted) for (const auto& [id, edit] : edits_) {
+            if (painted && !IsRectEmpty(&ps.rcPaint) && popup_.covered()) popup_.native_painted();
+            if (painted && paint_retry_ms_) {
+                KillTimer(hwnd_, kTimerPaintRetry);
+                paint_retry_ms_ = 0;
+            } else if (!painted && app_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) {
+                paint_retry_ms_ = std::clamp(paint_retry_ms_ * 2, 32u, 1000u);
+                SetTimer(hwnd_, kTimerPaintRetry, paint_retry_ms_, nullptr);
+            }
+            if (painted && (occlusion_stopped_signal_ || (!spin_timer_armed_ && !IsRectEmpty(&spin_damage_))) &&
+                !canvas_.occluded()) {
+                occlusion_stopped_signal_ = false;
+                update_visual_timers();
+            }
+            if (painted && !canvas_.partial_frame()) for (const auto& [id, edit] : edits_) {
                 if (!visible_edits_.count(id) || !IsWindowVisible(edit)) continue;
                 // Native EDIT areas are excluded from the parent's D2D paint. A newly shown
                 // child can otherwise retain pixels from the previous page until its own
@@ -2489,11 +2903,9 @@ LRESULT MainWindow::handle(UINT message, WPARAM wparam, LPARAM lparam) {
         case WM_ERASEBKGND:
             return 1;
         case WM_MOUSEMOVE: {
-            if (ui_.hovered_caption) { ui_.hovered_caption = 0; repaint_caption(); }
             if (!tracking_mouse_) {
                 TRACKMOUSEEVENT track{sizeof track, TME_LEAVE, hwnd_, 0};
-                TrackMouseEvent(&track);
-                tracking_mouse_ = true;
+                tracking_mouse_ = TrackMouseEvent(&track) != FALSE;
             }
             const float s = dpi_ / 96.0f;
             const Widget* w = scene_.hit(static_cast<float>(GET_X_LPARAM(lparam)) / s, static_cast<float>(GET_Y_LPARAM(lparam)) / s);
@@ -2505,84 +2917,275 @@ LRESULT MainWindow::handle(UINT message, WPARAM wparam, LPARAM lparam) {
             return 0;
         }
         case WM_MOUSELEAVE:
-            tracking_mouse_ = false;
-            if (!interaction_.hovered.empty()) {
-                interaction_.hovered.clear();
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            }
             return 0;
-        case WM_SETCURSOR:
-            if (LOWORD(lparam) == HTCLIENT && !interaction_.hovered.empty()) {
-                SetCursor(LoadCursorW(nullptr, IDC_HAND));
-                return TRUE;
+        case WM_SETCURSOR: {
+            if (LOWORD(lparam) != HTCLIENT || reinterpret_cast<HWND>(wparam) != hwnd_) break;
+            const auto position = GetMessagePos();
+            POINT pt{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
+            if (!ScreenToClient(hwnd_, &pt)) break;
+            const float x = pt.x / host_scale(), y = pt.y / host_scale();
+            if (scene_.hit(x, y)) SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            else if (scene_.field_at(x, y)) SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+            else break;
+            return TRUE;
+        }
+        case WM_LBUTTONDBLCLK: {
+            auto rename = std::exchange(pending_network_rename_, {});
+            if (rename && !in_action_ && !offline_smoke_ && GetFocus() == hwnd_ &&
+                interaction_.pressed.empty()) {
+                const auto* hit = scene_.hit(GET_X_LPARAM(lparam) / host_scale(), GET_Y_LPARAM(lparam) / host_scale());
+                if (hit && hit->enabled && hit->id == interaction_.focused) {
+                    const auto target = hit->id;
+                    rename(*ctx_, target);
+                    return 0;
+                }
             }
             break;
+        }
         case WM_LBUTTONDOWN: {
+            pending_network_rename_ = {};
             const float s = dpi_ / 96.0f;
             keyboard_cues_ = false;
-            if (GetFocus() != hwnd_) SetFocus(hwnd_);
             const Widget* w = scene_.hit(static_cast<float>(GET_X_LPARAM(lparam)) / s, static_cast<float>(GET_Y_LPARAM(lparam)) / s);
-            if (info_ && info_->visible() && (!w || w->id != info_anchor_)) dismiss_info();
+            if (w && w->anchor.starts_with("station.body.") && w->look.alpha < .8f) return 0;
+            if (info_ && info_->visible() && (!w || w->id != info_anchor_)) info_->dismiss();
             if (w) {
                 interaction_.pressed = w->id;
-                interaction_.focused = w->id;
                 SetCapture(hwnd_);
+                if (GetCapture() != hwnd_) cancel_press();
+            } else if (const auto* field = scene_.field_at(GET_X_LPARAM(lparam) / s, GET_Y_LPARAM(lparam) / s)) {
+                const auto id = field->id;
+                set_focus(id, false);
+                const auto it = edits_.find(id);
+                if (it == edits_.end() || GetFocus() != it->second) return 0;
+                const auto edit = it->second;
+                POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+                MapWindowPoints(hwnd_, edit, &pt, 1);
+                RECT rect{};
+                GetClientRect(edit, &rect);
+                const auto pos = pt.x < 0 ? 0 : pt.x >= rect.right ? GetWindowTextLengthW(edit) :
+                    LOWORD(SendMessageW(edit, EM_CHARFROMPOS, 0, MAKELPARAM(pt.x, rect.bottom / 2)));
+                SendMessageW(edit, EM_SETSEL, pos, pos);
+            } else {
+                interaction_.focused.clear();
+                if (GetFocus() != hwnd_) SetFocus(hwnd_);
             }
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
         case WM_LBUTTONUP: {
-            ReleaseCapture();
+            if (interaction_.pressed.empty()) return 0;
             const float s = dpi_ / 96.0f;
-            const Widget* w = scene_.hit(static_cast<float>(GET_X_LPARAM(lparam)) / s, static_cast<float>(GET_Y_LPARAM(lparam)) / s);
+            const auto* item = scene_.hit(GET_X_LPARAM(lparam) / s, GET_Y_LPARAM(lparam) / s);
+            const bool click = item && item->id == interaction_.pressed && GetCapture() == hwnd_;
             const std::string pressed = interaction_.pressed;
-            interaction_.pressed.clear();
-            if (w && !pressed.empty() && w->id == pressed) activate(pressed);
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            cancel_press();
+            if (click && host_interactive()) {
+                interaction_.focused = pressed;
+                if (GetFocus() != hwnd_) SetFocus(hwnd_);
+                auto rename = !offline_smoke_ && !in_action_ && ctx_
+                    ? compact_network_first_click(*ctx_, pressed) : nullptr;
+                activate(pressed);
+                if (rename && host_interactive() && interaction_.focused == pressed)
+                    pending_network_rename_ = std::move(rename);
+            }
             return 0;
         }
-        case WM_MOUSEWHEEL:
-            scroll_by(-static_cast<float>(GET_WHEEL_DELTA_WPARAM(wparam)) / static_cast<float>(WHEEL_DELTA) * 56.0f);
+        case WM_MOUSEWHEEL: {
+            POINT p{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            ScreenToClient(hwnd_, &p);
+            scroll_by(-static_cast<float>(GET_WHEEL_DELTA_WPARAM(wparam)) / static_cast<float>(WHEEL_DELTA) * 56.0f, p.x * 96.0f / dpi_);
             return 0;
+        }
         case WM_KEYDOWN:
-            if (on_key(wparam)) return 0;
+            if (on_key(wparam, (lparam & (1LL << 30)) != 0)) return 0;
             break;
-        case WM_COMMAND:
-            if (offline_smoke_) return 0;
+        case WM_COMMAND: {
             if (lparam && HIWORD(wparam) == EN_CHANGE) {
                 on_edit_changed(reinterpret_cast<HWND>(lparam));
                 return 0;
             }
-            switch (LOWORD(wparam)) {
-                case kCmdOpen: show_and_focus(); return 0;
-                case kCmdCheck: app_->check(); return 0;
-                case kCmdLogin: app_->connect(); return 0;
+            if (offline_smoke_) return 0;
+            if (lparam || !app_ || quitting_ || exit_prompt_ || !IsWindowEnabled(hwnd_)) break;
+            const UINT command = LOWORD(wparam);
+            if (owner_) {
+                if (command == kCmdQuit) PostMessageW(owner_->hwnd_, WM_COMMAND, command, 0);
+                return 0;
+            }
+            if (command < kCmdOpen || command > kCmdMore || !IsWindowEnabled(hwnd_)) break;
+            const auto state = menu_state(*app_);
+            if (!tray_.accepts(command, state)) { update_tray(); return 0; }
+            switch (command) {
+                case kCmdOpen: show_from_shell(true, 0, NIN_KEYSELECT); return 0;
+                case kCmdCheck:
+                case kCmdFull: {
+                    const auto shown = compact_status(*app_, state, status::present(status::input_from(state)),
+                                                      AppController::wall_now(), ui_.declined_prompt(state, *app_));
+                    compact_check(*ctx_, shown.revision, false, command == kCmdFull);
+                    return 0;
+                }
                 case kCmdPause: app_->pause(); rebuild(); update_tray(); return 0;
-                case kCmdResume: app_->resume(); rebuild(); update_tray(); return 0;
-                case kCmdQuit:
-                    quitting_ = true;
+                case kCmdResume: compact_resume(*ctx_); rebuild(); update_tray(); return 0;
+                case kCmdHistory: navigate_compact("records", true); return 0;
+                case kCmdDetails: navigate_compact("network", true); return 0;
+                case kCmdSettings: open_overlay("settings"); return 0;
+                case kCmdAbout: open_overlay("about"); return 0;
+                case kCmdHelp: open_overlay("help"); return 0;
+                case kCmdUpdates: open_overlay("checkUpdates"); return 0;
+                case kCmdMore:
+                    if (!IsWindowVisible(hwnd_) || IsIconic(hwnd_)) show_from_shell(true, 0, NIN_KEYSELECT);
+                    open_overlay("more");
+                    return 0;
+                case kCmdQuit: {
+                    if (exit_prompt_) return 0;
+                    if (has_open_work()) {
+                        ExitDialogScope lock(*this);
+                        confirm_dialog(hwnd_, {T("fluent.dialog.wait"), T("tray.finishWork"), {}});
+                        return 0;
+                    }
+                    const bool draft = has_unsaved_input();
+                    const bool submitted = state.status == EngineStatus::loggingIn || state.status == EngineStatus::verifying;
+                    const bool preview = app_->proxy_config_preview().ready;
+                    if (draft || submitted || preview) {
+                        const auto before = app_->draft_revision();
+                        std::wstring prompt;
+                        const auto append = [&](const char* key) {
+                            if (!prompt.empty()) prompt += L"\n";
+                            prompt += T(key);
+                        };
+                        if (submitted) append("tray.busyExit");
+                        if (draft) append("tray.unsavedExit");
+                        if (preview) append("tray.unsavedProxy");
+                        bool leave = false;
+                        {
+                            ExitDialogScope lock(*this);
+                            leave = confirm_dialog(hwnd_, {T("fluent.dialog.quit"), prompt, T("fluent.dialog.quitGo")});
+                        }
+                        const auto current = app_->snapshot();
+                        if (!leave || has_open_work() || before != app_->draft_revision() ||
+                            (!draft && has_unsaved_input()) || (!preview && app_->proxy_config_preview().ready) ||
+                            (current.busy && (!submitted || current.epoch != state.epoch ||
+                             current.generation != state.generation || current.current_attempt_at != state.current_attempt_at)))
+                            return 0;
+                    }
+                    begin_shutdown();
                     DestroyWindow(hwnd_);
                     return 0;
+                }
                 default: break;
             }
             break;
+        }
         case WM_CTLCOLORSTATIC:
             if (edit_id(reinterpret_cast<HWND>(lparam)).empty()) break;
             [[fallthrough]];
         case WM_CTLCOLOREDIT: {
             HDC dc = reinterpret_cast<HDC>(wparam);
-            SetTextColor(dc, to_colorref(IsWindowEnabled(reinterpret_cast<HWND>(lparam)) ? palette_.text_primary : palette_.text_tertiary));
-            SetBkColor(dc, to_colorref(palette_.surface));
-            return reinterpret_cast<LRESULT>(edit_brush_);
+            const auto edit = reinterpret_cast<HWND>(lparam);
+            const auto* field = scene_.find(edit_id(edit));
+            COLORREF background = to_colorref(palette_.surface);
+            if (field && field->compact && !palette_.high_contrast) {
+                const bool active = GetFocus() == edit && IsWindowEnabled(edit);
+                const auto fill = canvas_.has_backdrop() ?
+                    (active ? palette_.glass_field_focus : palette_.glass_field) :
+                    design::field_background(palette_.dark ? design::kDark : design::kLight, active);
+                background = RGB(fill >> 24, fill >> 16, fill >> 8);
+            }
+            SetTextColor(dc, to_colorref(IsWindowEnabled(edit) ? palette_.text_primary : palette_.text_tertiary));
+            SetBkColor(dc, background);
+            SetDCBrushColor(dc, background);
+            return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
         }
         case WM_TIMER:
+            if (wparam == kTimerRenderer) {
+                KillTimer(hwnd_, kTimerRenderer);
+                if (!owner_ && !quitting_ && !IsWindowVisible(hwnd_) && popup_motion_allowed())
+                    popup_.warm_up(hwnd_, canvas_, palette_);
+                return 0;
+            }
+            if (wparam == kTimerPaintRetry) {
+                KillTimer(hwnd_, kTimerPaintRetry);
+                if (paint_retry_ms_ && !visuals_paused() && IsWindowVisible(hwnd_) && !IsIconic(hwnd_))
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+            if (wparam == kTimerHistory) {
+                KillTimer(hwnd_, kTimerHistory);
+                history_deadline_.reset();
+                if (host_interactive() && ui_.was_showing_history) request_rebuild();
+                return 0;
+            }
+            if (wparam == kTimerExpiry) {
+                KillTimer(hwnd_, kTimerExpiry);
+                refresh_windows();
+                return 0;
+            }
+            if (wparam == Tray::timer) {
+                if (!popup_.ready() || !tray_.ready()) tray_.tick();
+                return 0;
+            }
+            if (wparam >= 0x6000 && wparam <= 0xefff) {
+                if (signal_timer_armed_ && wparam == signal_timer_ &&
+                    !canvas_.tick_motion(hwnd_, occlusion_stopped_signal_)) {
+                    stop_signal_timer();
+                }
+                return 0;
+            }
+            if (wparam == CompactWindow::animation_timer) {
+                const bool resizing = compact_window_.resizing();
+                const bool entering = compact_window_.revealing_tool();
+                const bool advanced = compact_window_.animate(hwnd_);
+                if (owner_ && hiding_ && (!advanced || !compact_window_.exiting_tool() || compact_window_.alpha() <= 0)) {
+                    finish_tool_exit();
+                    return 0;
+                }
+                if (!advanced || scene_.layers.empty()) return 0;
+                if (entering && !compact_window_.revealing_tool() && edits_waiting_) layout_edits();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                if (!resizing) return 0;
+                const float next = height_dip();
+                auto& page = scene_.layers.front();
+                if (scene_.crosses_header_boundary(page.viewport.bottom + scene_.compact_footer_height, next)) {
+                    rebuild();
+                    return 0;
+                }
+                page.viewport.bottom = std::max(page.viewport.top, next - scene_.compact_footer_height);
+                if (scene_.right_pane) scene_.right_pane->viewport.bottom = page.viewport.bottom;
+                fit_compact_station_group(scene_, next, compact_window_.resizing());
+                scene_.clamp_scroll(0);
+                if (!visible_edits_.empty() && !(edits_waiting_ && control_motion_.turning() && GetFocus() == hwnd_))
+                    layout_edits();
+                if (!compact_window_.resizing()) {
+                    focus_history_search();
+                    rebuild_tooltips();
+                    if (access_) access_->structure_changed();
+                    refresh_info();
+                }
+                return 0;
+            }
+            if (wparam == CompactWindow::dismissal_timer) {
+                dismiss_if_outside(GetTickCount64(), GetAsyncKeyState(VK_LBUTTON) < 0, GetForegroundWindow());
+                return 0;
+            }
             if (offline_smoke_ && wparam == 20) {
                 smoke_result_.failure = "timeout"; smoke_step(); return 0;
             }
             if (wparam == kTimerSpin) {
+                if (!spin_timer_armed_) return 0;
                 if (!IsWindowVisible(hwnd_) || IsIconic(hwnd_)) { update_visual_timers(); return 0; }
+                if (visuals_paused() || reduce_motion_ || palette_.high_contrast || limit_motion()) {
+                    update_visual_timers();
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+                if (canvas_.occluded()) {
+                    KillTimer(hwnd_, kTimerSpin);
+                    spin_timer_armed_ = false;
+                    return 0;
+                }
+                if (paint_retry_ms_) return 0;
                 spin_ = std::fmod(spin_ + 18.0f, 360.0f);
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                InvalidateRect(hwnd_, &spin_damage_, FALSE);
                 return 0;
             }
             if (wparam == kTimerFeedback) {
@@ -2592,28 +3195,61 @@ LRESULT MainWindow::handle(UINT message, WPARAM wparam, LPARAM lparam) {
                 return 0;
             }
             if (wparam == kTimerUiClock) {
-                if (!IsWindowVisible(hwnd_) || IsIconic(hwnd_)) { update_visual_timers(); return 0; }
-                rebuild();
-                update_tray();
+                if (!clock_timer_armed_) return 0;
+                if (visuals_paused() || !IsWindowVisible(hwnd_) || IsIconic(hwnd_) || !shows_countdown())
+                    update_visual_timers();
+                else request_rebuild();
                 return 0;
             }
-            if (app_) app_->on_timer(wparam);
+            if (app_ && !owner_) app_->on_timer(wparam);
             if (wparam == kTimerWiFi) return 0; // Actual recovery/status changes post kMsgChanged.
             rebuild();
             update_tray();
             return 0;
+        case WM_WTSSESSION_CHANGE:
+            if (session_watch_) {
+                if (wparam == WTS_SESSION_LOCK || wparam == WTS_SESSION_UNLOCK)
+                    set_visual_pause(VisualPause::locked, wparam == WTS_SESSION_LOCK);
+                else if (wparam == WTS_CONSOLE_DISCONNECT || wparam == WTS_REMOTE_DISCONNECT)
+                    set_visual_pause(VisualPause::detached, true);
+                else if (wparam == WTS_CONSOLE_CONNECT || wparam == WTS_REMOTE_CONNECT)
+                    set_visual_pause(VisualPause::detached, false);
+            }
+            return 0;
         case WM_POWERBROADCAST:
-            if (app_) {
-                if (wparam == PBT_APMSUSPEND) { dismiss_info(); app_->on_suspend(); }
-                else if (wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND) app_->on_resume();
-                rebuild();
+            if (wparam == PBT_POWERSETTINGCHANGE) {
+                const auto* setting = reinterpret_cast<const POWERBROADCAST_SETTING*>(lparam);
+                if (display_watch_ && setting && setting->PowerSetting == GUID_SESSION_DISPLAY_STATUS &&
+                    setting->DataLength == sizeof(DWORD)) {
+                    DWORD state = 0;
+                    std::memcpy(&state, setting->Data, sizeof(state));
+                    set_visual_pause(VisualPause::display, state == PowerMonitorOff);
+                }
+            } else if (app_ && !owner_) {
+                if (wparam == PBT_APMSUSPEND) {
+                    set_visual_pause(VisualPause::sleeping, true);
+                    dismiss_info();
+                    app_->on_suspend();
+                } else if (wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND) {
+                    app_->on_resume();
+                    set_visual_pause(VisualPause::sleeping, false);
+                } else rebuild();
             }
             return TRUE;
+        case WM_TIMECHANGE:
+            if (history_deadline_) {
+                KillTimer(hwnd_, kTimerHistory);
+                history_deadline_.reset();
+            }
+            if (app_ && !owner_) refresh_windows();
+            break;
         case WM_SETTINGCHANGE:
         case WM_DISPLAYCHANGE:
         case WM_THEMECHANGED:
         case WM_SYSCOLORCHANGE:
             if (app_) {
+                if (!owner_ && ui_.anchored && (message == WM_DISPLAYCHANGE || message == WM_SETTINGCHANGE))
+                    locate_tray_icon(0, NIN_KEYSELECT, true);
                 apply_theme();
                 rebuild();
                 update_tray();
@@ -2636,12 +3272,14 @@ LRESULT MainWindow::handle(UINT message, WPARAM wparam, LPARAM lparam) {
         case WM_QUERYENDSESSION:
             return TRUE;
         case WM_ENDSESSION:
-            if (wparam && app_) {
-                quitting_ = true;
-                app_->shutdown();
-            }
             return 0;
         case WM_DESTROY:
+            stop_popup_clock();
+            stop_signal_timer();
+            popup_.reset();
+            tools_.clear();
+            updates_.reset();
+            compact_window_.stop_animation(hwnd_);
             dismiss_info();
             info_.reset();
             tray_.remove();
@@ -2650,7 +3288,7 @@ LRESULT MainWindow::handle(UINT message, WPARAM wparam, LPARAM lparam) {
                 power_ = nullptr;
             }
             if (access_) access_->disconnect();
-            if (app_) { app_->shutdown(); smoke_result_.fake_auth_passed = app_->fake_auth_passed(); }
+            if (app_) smoke_result_.fake_auth_passed = app_->fake_auth_passed();
             smoke_result_.clean_shutdown = true;
             KillTimer(hwnd_, 20);
             PostQuitMessage(exit_code_);
@@ -2659,37 +3297,72 @@ LRESULT MainWindow::handle(UINT message, WPARAM wparam, LPARAM lparam) {
             SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
             break;
         default:
-            if (offline_smoke_ && message == WM_APP + 10) { smoke_step(); return 0; }
+            if (offline_smoke_ && !owner_ && message == WM_APP + 10) { smoke_step(); return 0; }
             if (message == kMsgChanged && app_) {
+                if (owner_) return 0;
                 app_->on_changed();
-                rebuild();
-                update_tray();
+                refresh_windows();
                 return 0;
             }
-            if (message == kMsgNetwork && app_) {
+            if (message == kMsgNetwork && app_ && !owner_) {
                 app_->on_network_signal();
                 return 0;
             }
             if (message == kMsgActivateWidget) {
-                while (!pending_activations_.empty()) {
+                if (wparam != presentation_) return 0;
+                while (wparam == presentation_ && !pending_activations_.empty()) {
                     const std::string id = pending_activations_.front();
                     pending_activations_.pop_front();
                     activate(id);
                 }
                 return 0;
             }
-            if (message == kMsgTray && app_) {
+            if (message == kMsgTray && app_ && !owner_) {
                 const UINT event = LOWORD(lparam);
-                if (event == NIN_SELECT || event == NIN_KEYSELECT || event == WM_LBUTTONUP) show_and_focus();
-                else if (event == WM_CONTEXTMENU) tray_.show_menu(hwnd_, app_->snapshot(), GET_X_LPARAM(wparam), GET_Y_LPARAM(wparam));
+                if (offline_smoke_ && event != NIN_SELECT && event != NIN_KEYSELECT && event != WM_LBUTTONUP) return 0;
+                if (tray_.menu_open() || !IsWindowEnabled(hwnd_) || quitting_ || exit_prompt_) return 0;
+                if (tray_.select(event)) {
+                    schedule_dismissal(false);
+                    if (tray_guide() && event != NIN_BALLOONUSERCLICK && ui_.overlays.empty()) {
+                        ui_.anchored = locate_tray_icon(wparam, event);
+                        show_tutorial_step(guide_step("panel"));
+                        return 0;
+                    }
+                    if (event != NIN_BALLOONUSERCLICK && IsWindowVisible(hwnd_) && !IsIconic(hwnd_) &&
+                        ui_.anchored && !needs_wide_page(ui_)) {
+                        hide_to_tray();
+                    } else {
+                        show_from_shell(true, wparam, event);
+                    }
+                } else if (event == WM_CONTEXTMENU || (!tray_.version4() && event == WM_RBUTTONUP)) {
+                    schedule_dismissal(false);
+                    RECT icon{};
+                    const POINT point = tray_.icon_rect(icon)
+                        ? POINT{(icon.left + icon.right) / 2, (icon.top + icon.bottom) / 2}
+                        : tray_fallback(tray_, wparam, event);
+                    const bool visible = IsWindowVisible(hwnd_) && !IsIconic(hwnd_) && !ui_.auto_login_prompt &&
+                                         ui_.overlays.empty() && !ui_.tutorial_visible;
+                    if (const auto origin = tray_.show_menu(hwnd_, menu_state(*app_), point.x, point.y,
+                        visible && ui_.was_showing_history, visible && ui_.was_showing_details)) menu_login(*origin);
+                    if (ui_.anchored && IsWindow(hwnd_) && !CompactWindow::same_app(GetForegroundWindow()))
+                        schedule_dismissal(true);
+                }
                 return 0;
             }
-            if (message == win::SingleInstance::activation_message()) {
-                show_and_focus();
+            if (!owner_ && message == win::SingleInstance::activation_message()) {
+                if (quitting_ || tray_.menu_open()) return 0;
+                if (exit_prompt_ || !IsWindowEnabled(hwnd_)) {
+                    const auto popup = GetLastActivePopup(hwnd_);
+                    if (popup != hwnd_ && IsWindowVisible(popup) && IsWindowEnabled(popup)) SetForegroundWindow(popup);
+                    return 0;
+                }
+                show_from_shell(true);
                 return 0;
             }
-            if (taskbar_created_ != 0 && message == taskbar_created_) {
+            if (!owner_ && !offline_smoke_ && taskbar_created_ != 0 && message == taskbar_created_) {
                 tray_.add(hwnd_, instance_);
+                if (ui_.anchored) { locate_tray_icon(0, NIN_KEYSELECT, true); rebuild(); }
+                else if (tray_guide()) refresh_tutorial();
                 update_tray();
                 return 0;
             }

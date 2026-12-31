@@ -26,7 +26,7 @@ void verify_license_group(HWND window, Canvas& canvas, float width, float height
         });
     };
     build();
-    const auto expected_title = T("about.licenses.title") + L" · " + F("about.licenses.count", {{"count", std::to_string(license_documents().size())}});
+    const auto expected_title = T("about.licenses.title") + L"，" + F("about.licenses.count", {{"count", std::to_string(license_documents().size())}});
     const auto* group = host.scene.find("about.licenses.disclosure");
     const auto* heading = host.scene.find("about.licenses");
     const bool heading_fits = heading && canvas.inspect_text_layout_for_testing(heading->text, heading->style,
@@ -37,7 +37,7 @@ void verify_license_group(HWND window, Canvas& canvas, float width, float height
     {
         Accessibility access(host); ComPtr<IRawElementProviderFragment> root; root.Attach(access.root_for_testing());
         const auto node = find_node(root.Get(), L"about.licenses.disclosure");
-        check(node && property(node.Get(), UIA_NamePropertyId) == expected_title + L" · " + T("disclosure.collapsed") &&
+        check(node && property(node.Get(), UIA_NamePropertyId) == expected_title + L"，" + T("disclosure.collapsed") &&
             !find_node(root.Get(), win::widen(std::string("about.license.") + license_documents().front().id)),
             "collapsed license groups expose their state to UIA without exposing hidden component controls");
         access.disconnect();

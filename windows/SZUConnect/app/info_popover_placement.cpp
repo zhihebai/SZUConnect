@@ -117,4 +117,48 @@ InfoPopoverPlacement place_info_popover(PopoverRect work, PopoverRect anchor, Po
     return {rect, !intersects(rect, protected_rect)};
 }
 
+PopoverRect place_guide_note(PopoverRect work, PopoverRect anchor, PopoverRect panel,
+                             float w, float h, float scale, bool tray) {
+    const float gap = 10 * scale;
+    if (tray && w > 0 && h > 0 && w <= width(work) && h <= height(work)) {
+        const bool vertical = anchor.top >= work.bottom || anchor.bottom <= work.top;
+        const bool horizontal = anchor.left >= work.right || anchor.right <= work.left;
+        if (vertical || horizontal) {
+            float x = std::clamp((anchor.left + anchor.right - w) / 2, work.left, work.right - w);
+            float y = std::clamp((anchor.top + anchor.bottom - h) / 2, work.top, work.bottom - h);
+            if (vertical) y = anchor.top >= work.bottom ? work.bottom - gap - h : work.top + gap;
+            else x = anchor.left >= work.right ? work.right - gap - w : work.left + gap;
+            const PopoverRect candidate{x, y, x + w, y + h};
+            if (x >= work.left && y >= work.top && candidate.bottom <= work.bottom &&
+                candidate.right <= work.right && !intersects(candidate, panel)) return candidate;
+        }
+    }
+    if (anchor.top >= work.bottom) { anchor.top = work.bottom - 1; anchor.bottom = work.bottom; }
+    if (anchor.bottom <= work.top) { anchor.bottom = work.top + 1; anchor.top = work.top; }
+    if (anchor.left >= work.right) { anchor.left = work.right - 1; anchor.right = work.right; }
+    if (anchor.right <= work.left) { anchor.right = work.left + 1; anchor.left = work.left; }
+    const auto wide = place_info_popover(work, anchor, panel, w, h, 218 * scale, 126 * scale, 32 * scale);
+    if (wide.avoids_context && width(wide.rect) >= w - 1 && height(wide.rect) >= h - 1) return wide.rect;
+    return place_info_popover(work, anchor, panel, w, h, 218 * scale, 126 * scale, gap).rect;
+}
+
+GuideLeader guide_leader(PopoverRect anchor, PopoverRect note, float scale) {
+    const float x = (anchor.left + anchor.right) / 2, y = (anchor.top + anchor.bottom) / 2;
+    const auto join = [scale](float center, float low, float high) {
+        const float inset = 14 * scale;
+        if (high - low <= 2 * inset) return (low + high) * .5f;
+        return std::clamp(center, low + inset, high - inset);
+    };
+    if (note.right <= anchor.left || note.left >= anchor.right) {
+        const bool left = note.right <= anchor.left;
+        const float end = join(y, note.top, note.bottom);
+        return {left ? anchor.left : anchor.right, join(end, anchor.top, anchor.bottom),
+                left ? note.right : note.left, end, true};
+    }
+    const bool above = note.bottom <= anchor.top;
+    const float end = join(x, note.left, note.right);
+    return {join(end, anchor.left, anchor.right), above ? anchor.top : anchor.bottom,
+            end, above ? note.bottom : note.top, false};
+}
+
 }  // namespace szu::app

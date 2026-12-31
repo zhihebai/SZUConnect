@@ -35,6 +35,30 @@ PopoverRect scaled(PopoverRect r, float scale) {
 }  // namespace
 
 int main() {
+    for (float scale : {1.f, 1.25f, 2.f}) {
+        const auto work = scaled({-1200, 0, 0, 800}, scale);
+        const auto panel = scaled({-764, 338, -436, 505}, scale);
+        const auto locate = [&](PopoverRect a, PopoverRect host) {
+            const auto r = szu::app::place_guide_note(work, scaled(a, scale), host, 312 * scale, 200 * scale, scale, true);
+            check(inside(r, work) && nonempty(r) && !intersects(r, host), "tray note avoids the application");
+            return r;
+        };
+        check(locate({-92, 806, -76, 822}, panel).bottom == 790 * scale, "note above bottom tray");
+        check(locate({-92, -22, -76, -6}, panel).top == 10 * scale, "note below top tray");
+        check(locate({-1222, 688, -1206, 704}, panel).left == -1190 * scale, "note beside left tray");
+        check(locate({6, 688, 22, 704}, panel).right == -10 * scale, "note beside right tray");
+        locate({-92, 806, -76, 822}, scaled({-375, 545, -42, 790}, scale));
+        const auto field = scaled({-730, 389, -497, 449}, scale);
+        const auto note = szu::app::place_guide_note(work, field, panel, 278 * scale, 180 * scale, scale, false);
+        const auto lead = szu::app::guide_leader(field, note, scale);
+        check(lead.horizontal && lead.start_y == lead.end_y &&
+              (lead.start_x == field.left ? lead.end_x == note.right : lead.end_x == note.left) &&
+              std::abs(lead.end_x - lead.start_x) >= 32 * scale, "leader crosses the host edge, clear of the field");
+        const auto below = scaled({-648, 530, -336, 680}, scale);
+        const auto vertical = szu::app::guide_leader(field, below, scale);
+        check(!vertical.horizontal && vertical.start_x == vertical.end_x &&
+              vertical.start_y == field.bottom && vertical.end_y == below.top, "vertical leader joins both borders");
+    }
     {
         const PopoverRect work{0, 0, 1200, 800}, anchor{580, 390, 600, 410}, context{400, 300, 600, 500};
         const auto p = place_info_popover(work, anchor, context, 300, 200, 160, 80);

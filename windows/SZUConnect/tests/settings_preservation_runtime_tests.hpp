@@ -1,6 +1,8 @@
 #pragma once
 #include <algorithm>
+#include <cstddef>
 #include <set>
+#include <string>
 #include "wifi_runtime_tests.hpp"
 
 namespace preservationruntime {
@@ -9,6 +11,15 @@ public:
     std::set<std::wstring> unreadable;
     std::vector<std::wstring> writes, quarantined;
     bool preserve_logs = false;
+    bool allow_backup = false;
+    std::string backup;
+    bool replace_recovery(const std::string& expected, const std::string& data) override {
+        std::string original;
+        if (!allow_backup || read(L"recovery.json", original) != szu::win::Storage::ReadStatus::ok ||
+            original != expected) return false;
+        backup = original;
+        return write(L"recovery.json", data);
+    }
     std::atomic<int> captures{0};
     szu::win::Storage::ReadStatus read(const wchar_t* name, std::string& out) override {
         if (unreadable.count(name)) return szu::win::Storage::ReadStatus::failed;
@@ -61,10 +72,11 @@ template<class Check> void run_settings_preservation_runtime_tests(Check& check)
               "protected settings reject automatic modes while allowing session-only appearance and probe previews");
         const int captured = fake->captures;
         app.on_timer(kTimerAuto);
-        wifiruntime::wait_for([&] { return fake->captures > captured; });
         app.on_timer(kTimerWiFi);
         check(app.wifi_status() == "disabled", "protected primary settings disable restored Wi-Fi recovery eligibility");
         app.shutdown();
+        check(fake->captures == captured && !app.next_check(),
+              "manual mode ignores a stale background timer without even capturing a network");
         check(fake->files.at(L"settings.json") == invalid && fake->files.at(L"network-memory.json") == memory &&
               fake->files.at(L"wifi-recovery.json") == wifi_original && !fake->wrote(L"settings.json") && fake->quarantined.empty(),
               "protected settings and network approvals remain byte-for-byte intact without quarantine or overwrite");
@@ -104,6 +116,88 @@ template<class Check> void run_settings_preservation_runtime_tests(Check& check)
         check(!app.settings_writable() && app.settings().mode == MonitoringMode::manual &&
               fake->files.at(L"settings.json") == future && !fake->wrote(L"settings.json") && fake->quarantined.empty(),
               "settings that become unknown after startup cannot be overwritten by a later preference change");
+    }
+    {
+        auto services = std::make_unique<preservationruntime::Fake>(); auto* fake = services.get();
+        fake->physical_path = false;
+        const std::string damaged = "{broken";
+        fake->files[L"recovery.json"] = damaged;
+        AppController app(nullptr, RuntimeMode::normal, std::move(services)); app.start();
+        wifiruntime::wait_for([&] { app.on_changed(); return app.observing_network() && !app.snapshot().busy; });
+        check(!app.snapshot().network_available && app.can_repair_recovery() && !app.repair_recovery() &&
+            fake->files.at(L"recovery.json") == damaged && !fake->wrote(L"recovery.json") && app.snapshot().paused,
+            "offline backup failure preserves the journal and never enables login");
+        fake->allow_backup = true;
+        fake->files[L"recovery.json"] = "a-newer-journal";
+        check(!app.repair_recovery() && fake->backup.empty() && fake->files.at(L"recovery.json") == "a-newer-journal",
+            "the confirmed journal cannot be replaced after a concurrent edit");
+        fake->files[L"recovery.json"] = damaged;
+        check(app.repair_recovery() && fake->backup == damaged && !app.can_repair_recovery() && !app.repair_recovery() &&
+            app.snapshot().repair_only() && app.snapshot().cooldown_remaining.value_or(0) > 85 &&
+            !app.snapshot().recovery_write_failed, "offline repair backs up once and persists a manual-only guard");
+        app.resume();
+        app.shutdown();
+        check(json::parse(fake->files.at(L"recovery.json"))->bool_at("repairPending") == true &&
+            !fake->evidence().fake_auth_submissions && !fake->evidence().network_calls,
+            "ordinary resume and shutdown never release the post-repair guard");
+    }
+    const auto nested_future = [](std::size_t depth) {
+        return std::string(R"({"schema":2,"future":)") + std::string(depth, '[') + "0" + std::string(depth, ']') + "}";
+    };
+    for (const auto& damaged : {std::string("{broken"),
+                               nested_future(13), nested_future(34),
+                               std::string(R"({"schema":2,"future":1e9999})"),
+                               std::string(R"({"schema":2,"future":"\uD800"})"),
+                               std::string("\xef\xbb\xbf") + R"({"schema":2})",
+                               std::string("{\x00\"\x00", 4), std::string("{\xff"),
+                               std::string(65537, '{'),
+                               std::string(R"({"schema":1,"generation":1,"holds":[],"futureFlag":true})"),
+                               std::string(R"({"schema":1,"generation":1,"holds":[{"reason":2,"origin":2,"generation":2}]})"),
+                               std::string(R"({"schema":1,"generation":1,"holds":[{"reason":1,"origin":2,"area":"teaching"}]})"),
+                               std::string(R"({"schema":1,"generation":1,"holds":[{"reason":0,"origin":3,"future":true}]})"),
+                               std::string(R"({"schema":1,"generation":1,"holds":[],"repairPending":true,"notBefore":1120})"),
+                               std::string(R"({"schema":1,"generation":1,"holds":[],"holds":[]})"),
+                               std::string(R"({"schema":2,"generation":1,"holds":[]})"),
+                               std::string("read-failure")}) {
+        auto services = std::make_unique<preservationruntime::Fake>(); auto* fake = services.get();
+        fake->physical_path = true;
+        fake->files[L"recovery.json"] = damaged;
+        if (damaged == "read-failure") fake->unreadable.insert(L"recovery.json");
+        AppController app(nullptr, RuntimeMode::normal, std::move(services)); app.start();
+        check(app.snapshot().paused && app.snapshot().recovery_unreadable && app.snapshot().recovery_write_failed &&
+              !app.snapshot().can_release_tls, "damaged recovery data disables authentication without enabling TLS reset");
+        if (damaged != "{broken") {
+            fake->allow_backup = true;
+            check(!app.can_repair_recovery() && !app.repair_recovery() && fake->backup.empty(),
+                "unreadable files, ambiguous structures and unsupported journal fields are never reset");
+        }
+        app.resume(); app.on_timer(kTimerAuto);
+        wifiruntime::wait_for([&] { app.on_changed(); return !app.health().items().empty() && !app.snapshot().busy; });
+        app.shutdown();
+        check(!app.health().items().empty() && fake->files.at(L"recovery.json") == damaged &&
+            !fake->wrote(L"recovery.json") && fake->quarantined.empty() &&
+            !fake->evidence().fake_auth_submissions && !fake->evidence().network_calls,
+            "recovery read errors and unknown formats preserve the original and permit detection only");
+    }
+    {
+        auto services = std::make_unique<preservationruntime::Fake>(); auto* fake = services.get();
+        AppController app(nullptr, RuntimeMode::normal, std::move(services)); app.start();
+        const auto journal = fake->files.at(L"recovery.json");
+        fake->files[L"recovery.json"] = "unexpected-replacement";
+        app.pause();
+        check(app.snapshot().recovery_write_failed && !app.snapshot().recovery_unreadable &&
+            fake->files.at(L"recovery.json") == "unexpected-replacement",
+            "a replaced journal cannot be overwritten from a cached checkpoint");
+        app.resume();
+        fake->files[L"recovery.json"] = journal;
+        app.discard_draft();
+        check(!app.snapshot().recovery_write_failed && app.snapshot().pause_reason == HoldReason::userPaused &&
+              !fake->evidence().fake_auth_submissions,
+              "restoring the original file removes only the write block and preserves the earlier pause");
+        app.resume();
+        check(!app.snapshot().paused && !app.snapshot().recovery_write_failed,
+            "a fresh explicit confirmation can release the remaining user pause");
+        app.shutdown();
     }
     for (const wchar_t* damaged : {L"events.json", L"health.json"}) {
         for (const bool read_failure : {false, true}) {

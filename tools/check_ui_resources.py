@@ -17,6 +17,13 @@ for name in g.load_icons():
         assert '"'+alias+'"' in swift and '"'+alias+'"' in cpp, f"Missing shared icon {alias}"
 assert "钥匙串" in files[g.MAC_OUT/"SharedCopy.swift"]
 assert "Windows 凭据管理器" in files[g.WIN_OUT/"shared_copy.cpp"]
+win_sources = root / "windows/SZUConnect"
+for folder in ("app", "core", "platform", "resources"):
+    for path in (win_sources / folder).rglob("*"):
+        if path.suffix not in {".cpp", ".inc", ".h", ".hpp", ".rc"}:
+            continue
+        if "\N{MIDDLE DOT}" in path.read_text(encoding="utf-8"):
+            raise ValueError(f"Middle dot in Windows copy: {path.relative_to(root)}")
 project=json.loads((root/"shared/links.json").read_text())["project"]["url"]
 assert g.validate_project_url(project)==project
 assert f"static let projectURL = {g.swift_string(project)}" in files[g.MAC_OUT/"SharedCopy.swift"]
@@ -49,7 +56,12 @@ for unsafe in ["", sample_address+"\n", sample_address+"?bcc=other", sample_addr
         continue
     raise AssertionError("Feedback email accepted an unsafe address")
 assert "SharedLinks.projectURL" in (root/"macos/SZUConnect/Sources/Sheets.swift").read_text()
-assert "links::kProjectUrl" in (root/"windows/SZUConnect/app/views_sheets.cpp").read_text()
+assert "links::kProjectUrl" in (root/"windows/SZUConnect/app/compact_about.cpp").read_text()
+for name in g.load_icons(root/"shared/windows/icons"):
+    for alias in {name, g.camel(name)}:
+        assert g.cpp_string(alias) in cpp
+for key, value in g.flatten(json.loads((root/"shared/windows/copy.zh-CN.json").read_text("utf-8"))).items():
+    assert g.cpp_string(key) in files[g.WIN_OUT/"shared_copy.cpp"]
 for unsafe in ["http://github.com/owner/repo", "https://github.com.evil.invalid/owner/repo",
                "https://github.com:443/owner/repo", "https://"+"fixture@"+"github.com/owner/repo",
                "https://github.com/owner/repo?view=1", "https://github.com/owner/repo#readme",

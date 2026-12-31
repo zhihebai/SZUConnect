@@ -168,13 +168,13 @@ void exercise_narrow_layout(Canvas& canvas, float width) {
         description_facts.height <= description->rect.bottom - description->rect.top + 0.1f,
         "system-online hero description stays on one complete line at the actual narrow-card width and text scale");
     builder.gap(20);
-    const std::wstring metadata = L"校园直连 · Wi-Fi · 网络隧道 · 完整检测 12:34:56 · 下次检测 12:36";
+    const std::wstring metadata = L"校园直连　Wi-Fi　网络隧道　完整检测 12:34:56　下次检测 12:36";
     builder.selector_row("layout.probe", metadata, {L"快速检测", L"完整检测"}, 0, [](int) {}, L"检测说明", [] {});
     int atoms = 0;
     bool intact_atoms = true, meaningful_separators = true;
     for (const auto& widget : scene.widgets) {
         if (widget.kind != Kind::text || widget.style != TextStyle::caption) continue;
-        if (widget.text == L" · ") { meaningful_separators = meaningful_separators && widget.rect.left > left; continue; }
+        if (widget.text == L"　") { meaningful_separators = meaningful_separators && widget.rect.left > left; continue; }
         if (widget.text == L"校园直连" || widget.text == L"Wi-Fi" || widget.text == L"网络隧道" ||
             widget.text == L"完整检测 12:34:56" || widget.text == L"下次检测 12:36") {
             ++atoms;
@@ -337,9 +337,9 @@ void verify_continuous_paragraph_widths(Canvas& canvas) {
 
 void verify_fixed_probe_row(Canvas& canvas) {
     constexpr float left = 24, top = 24;
-    const std::wstring metadata = L"校园直连 · Wi-Fi · 网络隧道 · 完整检测 12:34:56 · 下次检测 12:36";
+    const std::wstring metadata = L"校园直连　Wi-Fi　网络隧道　完整检测 12:34:56　下次检测 12:36";
     for (const float width : {480.0f, 500.0f, 560.0f, 640.0f, 760.0f, 960.0f}) {
-        for (const auto& summary : {std::wstring(L"校园直连 · Wi-Fi"), metadata}) {
+        for (const auto& summary : {std::wstring(L"校园直连　Wi-Fi"), metadata}) {
             Scene scene;
             Builder builder(scene, canvas, 0, left, width - left * 2, top);
             builder.selector_row("fixed.probe", summary, {L"快速检测", L"完整检测"}, 0, [](int) {}, L"检测说明", [] {});

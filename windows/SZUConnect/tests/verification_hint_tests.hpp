@@ -17,6 +17,69 @@ inline void independent_verification_hint_tests(Harness& t) {
         report.apple.campus_area_hint = CampusPortalHint::teaching;
         return report;
     };
+    t.begin("remember-automatic-without-guessing");
+    using Result = ConnectionEngine::RememberResult;
+    for (int scenario = 0; scenario < 8; ++scenario) {
+        Fixture f(CampusArea::automatic, "", MonitoringMode::recover, false, false);
+        f.engine->pause_auto_login();
+        f.engine->check();
+        const auto before = f.engine->snapshot();
+        const auto key = f.wire.interface_key;
+        if (scenario == 1) f.service.reports[key] = hinted(CampusPortalHint::teaching);
+        if (scenario == 2) f.service.reports[key] = hinted(CampusPortalHint::dormitory);
+        if (scenario == 3) f.service.reports[key] = conflict();
+        if (scenario == 4) f.service.proofs[key].teaching = Discovery::unconfirmed;
+        if (scenario == 5) f.service.during_discovery = [&](const auto&) { f.engine->cancel(); };
+        if (scenario == 6) f.service.proofs[key].teaching_client_bound = true;
+        if (scenario == 7) f.service.during_discovery = [&](const auto&) {
+            auto path = f.path(); path.identity = "other-attachment";
+            path.physical_candidates = {f.other}; path.descriptors = {f.other.descriptor};
+            f.engine->receive_path(path);
+        };
+        const auto result = f.engine->trust_and_remember();
+        const auto records = f.engine->remembered_networks();
+        const auto after = f.engine->snapshot();
+        t.check(after.area == CampusArea::automatic && after.paused && f.service.submissions.empty(),
+            "allowing a network never changes the configured area, resumes monitoring or logs in");
+        if (scenario <= 2 || scenario == 6) {
+            const auto expected = scenario == 0 ? "" : scenario == 2 ? "dormitory" : "teaching";
+            t.check(result == Result::remembered && f.writes == 1 && records.size() == 1 &&
+                records[0].area == expected && records[0].proof_teaching &&
+                records[0].proof_dormitory == (scenario == 0 || scenario == 2) &&
+                after.required_campus_confirmed && !after.needs_selection && same_report(before, after),
+                "fresh route evidence is separate from service proof and the public check");
+        } else t.check(result != Result::remembered && !f.writes && records.empty(),
+            "missing identity, conflict, cancellation and a late result cannot grant access");
+        if (scenario != 0) continue;
+        t.check(!after.trusted && after.remembered, "dual proof grants no temporary trust");
+        Fixture restored(CampusArea::automatic, "", MonitoringMode::recover, false, false);
+        restored.engine->restore_memory(f.memory_bytes);
+        restored.engine->receive_path(restored.path());
+        restored.round();
+        const auto online = restored.engine->snapshot();
+        t.check(online.online && online.required_campus_confirmed && !online.needs_selection &&
+            restored.writes == 0 && !online.trusted, "recheck neutral memory without rewriting it");
+        restored.service.reports[key] = connectivity(false);
+        restored.round(); restored.advance(2); restored.round();
+        t.check(restored.service.submissions.empty() && restored.engine->snapshot().needs_selection,
+            "no redirect and two reachable services cannot choose a login protocol");
+        for (const auto target : {CampusArea::teaching, CampusArea::dormitory}) {
+            Fixture later(CampusArea::automatic, "", MonitoringMode::recover, false, false);
+            later.engine->restore_memory(f.memory_bytes);
+            later.engine->receive_path(later.path());
+            const bool teaching = target == CampusArea::teaching;
+            later.service.reports[key] = hinted(teaching ? CampusPortalHint::teaching : CampusPortalHint::dormitory);
+            later.round();
+            t.check(later.service.submissions.empty(), "one redirect alone does not trigger authentication");
+            later.advance(2);
+            later.round();
+            const auto learned = later.engine->remembered_networks();
+            t.check(later.service.submissions.size() == 1 && later.service.targets.size() == 1 &&
+                later.service.targets.front() == target && later.engine->snapshot().online &&
+                learned.size() == 1 && learned.front().area == (teaching ? "teaching" : "dormitory"),
+                "an authenticated redirect resolves a neutral memory and records the actual entry");
+        }
+    }
     t.begin("independent-verification-fresh-selection-hints");
     for (const auto area : {CampusArea::automatic, CampusArea::teaching, CampusArea::dormitory}) {
         Fixture f(area, "dormitory", MonitoringMode::manual);

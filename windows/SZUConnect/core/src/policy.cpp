@@ -203,12 +203,23 @@ bool ConnectionPolicy::settle_uncertain() {
     return before != holds_.size();
 }
 
-void ConnectionPolicy::resume() {
+bool ConnectionPolicy::resume() {
+    if (holds_.size() != 1 || holds_.front().reason != HoldReason::userPaused ||
+        holds_.front().origin != HoldOrigin::user || holds_.front().area || holds_.front().generation ||
+        holds_.front().epoch) return false;
     holds_.clear();
-    candidate_counts_.clear();
-    // Preserve not_before_: resuming must not bypass duplicate-submission protection.
+    // Cooldown and candidate failure history belong to their respective safeguards.
     reset_failures();
     reset_probe_history();
+    return true;
+}
+
+bool ConnectionPolicy::remove_sole_security_hold() {
+    if (holds_.size() != 1 || holds_.front().reason != HoldReason::security ||
+        holds_.front().origin != HoldOrigin::global || holds_.front().area ||
+        holds_.front().generation || holds_.front().epoch) return false;
+    holds_.clear();
+    return true;
 }
 
 void ConnectionPolicy::pause_by_user() {
@@ -216,6 +227,7 @@ void ConnectionPolicy::pause_by_user() {
 }
 
 void ConnectionPolicy::credentials_changed(std::uint64_t new_generation) {
+    reset_probe_history();
     holds_.erase(std::remove_if(holds_.begin(), holds_.end(),
                                 [&](const Hold& h) { return h.generation && *h.generation != new_generation; }),
                  holds_.end());

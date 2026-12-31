@@ -34,7 +34,7 @@ void verify_policy() {
         check(text_antialias_policy({true, true}, true, DWRITE_PIXEL_GEOMETRY_RGB, level) == grayscale,
             "invalid display rendering data safely uses grayscale");
     const auto settings = read_system_text_smoothing();
-    check(native_edit_font_quality() == (settings.enabled && settings.cleartype ? CLEARTYPE_QUALITY : ANTIALIASED_QUALITY),
+    check(native_edit_font_quality() == static_cast<DWORD>(settings.enabled && settings.cleartype ? CLEARTYPE_QUALITY : ANTIALIASED_QUALITY),
         "native edit quality follows the same read-only Windows font preference");
 }
 

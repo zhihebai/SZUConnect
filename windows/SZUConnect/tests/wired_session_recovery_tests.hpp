@@ -71,6 +71,7 @@ struct Service final : ConnectionService {
 struct Fixture {
     double clock = 1000, wall = 1800000000;
     int memory_writes = 0;
+    bool fail_memory = false;
     std::string persisted_memory, journal;
     Service service;
     physical::Route route;
@@ -85,7 +86,7 @@ struct Fixture {
         hooks.now = [this] { return clock; }; hooks.wall_now = [this] { return wall; };
         hooks.sleep = [](double) {};
         hooks.random_hex = [] { return "00112233445566778899aabbccddeeff"; };
-        hooks.persist_memory = [this](const std::string& value) { ++memory_writes; persisted_memory = value; return true; };
+        hooks.persist_memory = [this](const std::string& value) { ++memory_writes; if (fail_memory) return false; persisted_memory = value; return true; };
         hooks.persist_recovery = [this](const std::string& value) { journal = value; return true; };
         engine = std::make_unique<ConnectionEngine>(service, hooks, read_only);
         engine->restore_recovery(std::nullopt);
@@ -107,6 +108,80 @@ struct Fixture {
 
 inline void wired_session_recovery_tests(Harness& t) {
     using namespace wiredtest;
+    t.begin("manual-first-login-remembers-only-the-verified-attachment");
+    const auto enroll = [](Fixture& f) {
+        return f.engine->connect(f.engine->manual_login_context(), ConnectionEngine::LoginPurpose::rememberNetwork, [] { return true; });
+    };
+    for (const auto target : {CampusArea::teaching, CampusArea::dormitory}) {
+        const bool dorm = target == CampusArea::dormitory;
+        for (const auto choice : {CampusArea::automatic, target}) {
+            Fixture f(choice, "", false, false, !dorm);
+            if (dorm) f.engine->set_draft({"wired-session-fixture-account", "wired-session-fixture-password"});
+            f.service.response = hint(dorm ? CampusPortalHint::dormitory : CampusPortalHint::teaching);
+            t.check(enroll(f) && f.engine->snapshot().remembered && f.memory_writes == 1 &&
+                    f.service.submissions == std::vector{target} && f.service.discoveries.size() == 1 &&
+                    f.service.discovery_bindings == f.service.attempt_bindings && f.service.fixture_credentials,
+                    "one campus discovery, one bound login and one memory write");
+            Fixture restored(choice, "", false, false);
+            restored.engine->restore_memory(f.persisted_memory);
+            t.check(restored.engine->snapshot().remembered && restored.saved().area == (dorm ? "dormitory" : "teaching") &&
+                    restored.saved().proof_teaching && restored.saved().proof_dormitory == dorm &&
+                    f.engine->snapshot().has_saved == !dorm, "retain exact proof without changing credential storage");
+            t.check(!enroll(f) && f.service.submissions.size() == 1, "no repeated enrollment");
+        }
+    }
+    for (const std::string condition : {"once", "online", "no-proof", "conflict", "cancel", "change", "late-draft",
+                                       "rejected", "unknown", "tls", "portal", "write-failure", "offline"}) {
+        Fixture f(CampusArea::teaching, "", false, false);
+        if (condition == "online") f.service.response = online();
+        if (condition == "no-proof") f.service.proof.teaching = Discovery::unconfirmed;
+        if (condition == "conflict") f.service.response = hint(CampusPortalHint::dormitory);
+        if (condition == "cancel") f.service.during_discovery = [&] { f.engine->cancel(); };
+        if (condition == "change") f.service.during_attempt = [&] {
+            f.route.identity = "wired-session-fixture-B";
+            f.engine->receive_path(f.path());
+        };
+        if (condition == "late-draft") f.service.during_probe = [&] {
+            if (!f.service.submissions.empty()) f.engine->set_draft({"new-fixture", "different-fixture"});
+        };
+        if (condition == "rejected") f.service.outcome = Outcome::rejected;
+        if (condition == "unknown") f.service.outcome = Outcome::uncertain;
+        if (condition == "tls") f.service.outcome = Outcome::security;
+        if (condition == "offline") f.service.during_attempt = [&] { f.service.response = ConnectivityReport::simple(false, false); };
+        if (condition == "portal") f.service.during_attempt = [&] {
+            f.service.response = hint(CampusPortalHint::teaching);
+            f.service.response.apple = online().apple;
+        };
+        f.fail_memory = condition == "write-failure";
+        if (condition == "once") f.engine->connect();
+        else enroll(f);
+        const bool no_login = condition == "no-proof" || condition == "conflict" || condition == "cancel" ||
+                              condition == "online" || condition == "tls";
+        t.check(f.service.submissions.size() == (no_login ? 0u : 1u) && f.persisted_memory.empty() &&
+                f.memory_writes == int(f.fail_memory) && !f.engine->snapshot().remembered &&
+                (!f.fail_memory || f.engine->snapshot().memory_write_failed), "no implicit enrollment: " + condition);
+    }
+    for (bool apple : {false, true}) {
+        Fixture f(CampusArea::automatic, "", false, false);
+        f.service.during_attempt = [&] {
+            f.service.response = ConnectivityReport::simple(apple, !apple);
+            (apple ? f.service.response.microsoft : f.service.response.apple).state = EndpointState::timeout;
+        };
+        t.check(enroll(f) && f.engine->snapshot().remembered && f.service.submissions.size() == 1 &&
+                f.memory_writes == 1, "one successful public endpoint suffices after verified authentication");
+    }
+    {
+        Fixture f(CampusArea::automatic, "", false, false);
+        auto path = f.path();
+        auto second = f.route;
+        second.identity = "another-wire";
+        second.interface_key = "another-interface";
+        second.descriptor.raw["gw"] = "02:00:00:00:00:23";
+        path.physical_candidates.push_back(second);
+        path.descriptors.push_back(second.descriptor);
+        f.engine->receive_path(path);
+        t.check(!enroll(f) && f.service.attempts.empty() && !f.memory_writes, "no implicit choice of a second adapter");
+    }
     t.begin("wired-fixed-probe-redirect-classification");
     const std::string apple = "https://www.apple.com/library/test/success.html";
     const std::string microsoft = "http://www.msftconnecttest.com/connecttest.txt";

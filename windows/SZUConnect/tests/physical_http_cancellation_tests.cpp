@@ -48,7 +48,17 @@ struct Server {
         listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (listener == INVALID_SOCKET) return;
         sockaddr_in local{}; local.sin_family = AF_INET; local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        if (bind(listener, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) == SOCKET_ERROR || listen(listener, 1) == SOCKET_ERROR) return;
+        // Separate short-lived loopback listeners from the client's sequential
+        // ephemeral allocations. Reusing both ends of a TIME_WAIT pair can make
+        // connect fail with WSAEADDRINUSE before the request reaches the fixture.
+        static std::atomic<unsigned> next{static_cast<unsigned>(GetTickCount64()) ^ GetCurrentProcessId()};
+        bool bound = false;
+        for (int attempt = 0; attempt < 32 && !bound; ++attempt) {
+            local.sin_port = htons(static_cast<unsigned short>(20000u + (next.fetch_add(7919u) % 28000u)));
+            bound = bind(listener, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != SOCKET_ERROR;
+            if (!bound && WSAGetLastError() != WSAEADDRINUSE && WSAGetLastError() != WSAEACCES) return;
+        }
+        if (!bound || listen(listener, 1) == SOCKET_ERROR) return;
         int size = sizeof(local);
         if (getsockname(listener, reinterpret_cast<sockaddr*>(&local), &size) == SOCKET_ERROR) return;
         port = ntohs(local.sin_port);
@@ -188,7 +198,11 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 20; ++i) {
         Server server(Reply::complete); CancelToken token;
         const auto result = physical_http_loopback_test(index, luid, server.port, 1000, token);
-        checks.check(result.error == HttpError::none && result.body == "done" && result.request_started, "complete response remains intact");
+        const bool completed = result.error == HttpError::none && result.body == "done" && result.request_started;
+        if (!completed) std::fprintf(stderr, "loopback %d: error=%d started=%d status=%d bytes=%zu time=%.3fs\n",
+            i, static_cast<int>(result.error), static_cast<int>(result.request_started), static_cast<int>(result.status),
+            result.body.size(), result.elapsed);
+        checks.check(completed, "complete response remains intact");
         token.cancel(); // A completed transfer must release its wakeup registration.
     }
     {

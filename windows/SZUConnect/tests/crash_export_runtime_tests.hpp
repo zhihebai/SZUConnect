@@ -7,6 +7,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -23,11 +24,13 @@ public:
         ++calls; started = true;
         while (blocked && !token.cancelled()) token.wait_for(0.001);
         finished = true;
+        if (collector_error) throw std::runtime_error("fixture collector failed");
         if (token.cancelled()) return {szu::crash::Status::cancelled, 0, {}};
         const double now = szu::app::AppController::wall_now();
         return {szu::crash::Status::found, now, {{now - 60, "1.0.0.34", 0xc0000005, 0x1234}}};
     }
     std::atomic<bool> blocked{false}, started{false}, finished{false};
+    bool collector_error = false;
     std::atomic<unsigned> calls{0};
 };
 inline std::string read(const std::filesystem::path& path) {
@@ -56,14 +59,18 @@ template<class Check> void run_crash_export_runtime_tests(Check& check) {
         app.start();
         const auto initial = json::parse(app.diagnostic_export_text());
         const auto initial_samples = json::serialize(*initial->find("samples"));
+        const auto idle = app.diagnostics_export_revision();
         check(app.export_diagnostics(nullptr) && app.diagnostics_export_running() &&
             app.diagnostics_export_feedback() == "records.exporting", "file selection starts a pending export instead of reporting immediate success");
+        const auto running = app.diagnostics_export_revision();
         wifiruntime::wait_for([&] { return fake->started.load(); });
-        check(!app.export_diagnostics(nullptr) && fake->calls == 1, "repeated export clicks cannot queue duplicate OS scans");
+        check(!app.export_diagnostics(nullptr) && fake->calls == 1 && running > idle &&
+            app.diagnostics_export_revision() == running, "repeated export clicks cannot queue duplicate OS scans");
         app.set_probe(ProbeMode::complete); app.check();
         wifiruntime::wait_for([&] { app.on_changed(); return fake->evidence().fake_probe_calls > 0 && !app.snapshot().busy; });
         check(fake->evidence().fake_probe_calls > 0 && app.diagnostics_export_running(), "slow event collection does not block the connection worker");
         fake->blocked = false; crashexportfixture::wait(app);
+        check(app.diagnostics_export_revision() > running, "completion invalidates the old cancellation action");
         const auto report = json::parse(crashexportfixture::read(file));
         check(!app.diagnostics_export_running() && app.diagnostics_export_feedback() == "records.exportDone" && report &&
             report->find("crashes") && report->find("crashes")->find("status")->as_string() == "found" &&
@@ -78,12 +85,34 @@ template<class Check> void run_crash_export_runtime_tests(Check& check) {
     }
     const std::string previous = crashexportfixture::read(file);
     {
+        auto services = std::make_unique<crashexportfixture::Fake>();
+        auto* fake = services.get();
+        fake->blocked = true;
+        fake->collector_error = true;
+        AppController app(nullptr, RuntimeMode::normal, std::move(services), {}, {},
+            [&](HWND) -> std::optional<std::wstring> { return path; });
+        app.start();
+        check(app.export_diagnostics(nullptr), "collector error fixture starts on an isolated report");
+        wifiruntime::wait_for([&] { return fake->started.load(); });
+        app.cancel_diagnostics_export();
+        crashexportfixture::wait(app);
+        check(fake->finished && app.diagnostics_export_feedback() == "records.exportFailed" &&
+            crashexportfixture::read(file) == previous,
+            "a collector exception remains a failure if cancellation arrived during collection");
+        app.shutdown();
+    }
+    {
         auto services = std::make_unique<crashexportfixture::Fake>(); auto* fake = services.get(); fake->blocked = true;
         AppController app(nullptr, RuntimeMode::normal, std::move(services), {}, {},
             [&](HWND) -> std::optional<std::wstring> { return path; }); app.start();
         check(app.export_diagnostics(nullptr), "cancellation fixture starts with an existing user-selected report");
         wifiruntime::wait_for([&] { return fake->started.load(); });
+        const auto running = app.diagnostics_export_revision();
         app.cancel_diagnostics_export();
+        const auto cancelling = app.diagnostics_export_revision();
+        app.cancel_diagnostics_export();
+        check(cancelling > running && app.diagnostics_export_revision() == cancelling,
+            "only the first cancellation advances the revision");
         check(app.diagnostics_export_feedback() == "records.exportCancelling", "cancel communicates that background export is stopping");
         crashexportfixture::wait(app);
         check(fake->finished && app.diagnostics_export_feedback() == "records.exportCancelled" && crashexportfixture::read(file) == previous,
@@ -102,10 +131,32 @@ template<class Check> void run_crash_export_runtime_tests(Check& check) {
     {
         auto services = std::make_unique<crashexportfixture::Fake>(); auto* fake = services.get();
         const auto missing = (directory / L"missing" / L"report.json").wstring();
+        records::EventLog legacy;
+        legacy.append(AppController::wall_now(), "fixture-hidden-network 192.0.2.33 https://fixture.invalid/?token=fixture-private", true);
+        fake->files[L"events.json"] = json::serialize(legacy.to_json());
+        unsigned choices = 0;
         AppController app(nullptr, RuntimeMode::normal, std::move(services), {}, {},
-            [&](HWND) -> std::optional<std::wstring> { return missing; }); app.start(); app.export_diagnostics(nullptr); crashexportfixture::wait(app);
+            [&](HWND) -> std::optional<std::wstring> { return ++choices == 1 ? missing : path; });
+        app.start(); app.export_diagnostics(nullptr); crashexportfixture::wait(app);
         check(app.diagnostics_export_feedback() == "records.exportFailed" && fake->calls == 1 && crashexportfixture::read(file) == previous,
-            "a filesystem failure reports failure and leaves unrelated reports intact"); app.shutdown();
+            "a filesystem failure reports failure and leaves unrelated reports intact");
+        check(app.export_diagnostics(nullptr), "a failed export can be retried without restarting");
+        crashexportfixture::wait(app);
+        const auto bytes = crashexportfixture::read(file);
+        const auto retried = json::parse(bytes);
+        const auto* events = retried ? retried->find("events") : nullptr;
+        const auto* crashes = retried ? retried->find("crashes") : nullptr;
+        check(choices == 2 && fake->calls == 2 && app.diagnostics_export_feedback() == "records.exportDone" &&
+            events && events->size() && events->items().front().string_at("message") == "" &&
+            events->items().front().string_at("kind") == "failure" && crashes &&
+            crashes->find("records") && crashes->find("records")->size() == 1,
+            "retry writes anonymous events with limited crash metadata");
+        const auto text = app.diagnostic_summary_text();
+        for (const auto* marker : {"fixture-hidden-network", "192.0.2.33", "fixture.invalid", "fixture-private"})
+            check(bytes.find(marker) == std::string::npos && text.find(marker) == std::string::npos &&
+                !app.events().items().empty() && app.events().items().front().message.find(marker) != std::string::npos,
+                "unknown event details survive locally but never appear in a retried report or copied summary");
+        app.shutdown();
     }
     {
         auto services = std::make_unique<crashexportfixture::Fake>(); auto* fake = services.get();
@@ -118,10 +169,35 @@ template<class Check> void run_crash_export_runtime_tests(Check& check) {
     }
     {
         auto services = std::make_unique<crashexportfixture::Fake>(); auto* fake = services.get(); unsigned selections = 0;
+        AppController* active = nullptr;
+        bool guarded = false, clean_picker = true;
         AppController app(nullptr, RuntimeMode::normal, std::move(services), {}, {},
-            [&](HWND) -> std::optional<std::wstring> { ++selections; return std::nullopt; }); app.start();
+            [&](HWND owner) -> std::optional<std::wstring> {
+                ++selections;
+                clean_picker = clean_picker && active && active->diagnostics_export_feedback().empty();
+                if (selections == 1 && active)
+                    guarded = active->diagnostics_export_picking() && !active->diagnostics_export_running() &&
+                        !active->export_diagnostics(owner);
+                else if (selections == 2) throw std::runtime_error("fixture picker failed");
+                else if (selections == 3) return std::wstring{};
+                return std::nullopt;
+            });
+        active = &app;
+        app.start();
+        const auto idle = app.diagnostics_export_revision();
         check(!app.export_diagnostics(nullptr) && selections == 1 && fake->calls == 0 && !app.diagnostics_export_running() &&
-            app.diagnostics_export_feedback().empty(), "cancelling the save dialog starts no scan and does not display a successful export"); app.shutdown();
+            guarded && !app.diagnostics_export_picking() && app.diagnostics_export_revision() > idle &&
+            app.diagnostics_export_feedback() == "records.exportCancelled", "the save dialog rejects reentry and cancellation starts no scan");
+        const auto after_cancel = app.diagnostics_export_revision();
+        check(!app.export_diagnostics(nullptr) && selections == 2 && fake->calls == 0 && !app.diagnostics_export_running() &&
+            !app.diagnostics_export_picking() && app.diagnostics_export_revision() > after_cancel &&
+            app.diagnostics_export_feedback() == "records.exportFailed", "picker failure releases the export session");
+        check(!app.export_diagnostics(nullptr) && selections == 3 && fake->calls == 0 &&
+            app.diagnostics_export_feedback() == "records.exportFailed", "an empty selected path is a picker error, not cancellation");
+        check(!app.export_diagnostics(nullptr) && selections == 4 && fake->calls == 0 && clean_picker &&
+            app.diagnostics_export_feedback() == "records.exportCancelled",
+            "a later explicit picker cancellation replaces a prior error without starting the collector");
+        app.shutdown();
     }
     {
         unsigned selections = 0;

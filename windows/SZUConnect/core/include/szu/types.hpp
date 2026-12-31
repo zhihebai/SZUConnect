@@ -49,6 +49,7 @@ struct LoginAttempt {
     PortalError error = PortalError::none;
     std::string message;  // credential-free copy key, e.g. "event.succeededTeaching"
     bool credential_submission_started = true; // false only with positive proof no credential bytes were sent
+    bool campus_tls_failure = false;
 };
 
 enum class EndpointState { success, timeout, dns, tls, redirect, unexpectedResponse, network, cancelled, notCompleted };
@@ -58,6 +59,7 @@ struct EndpointResult {
     double elapsed = 0;
     std::optional<CampusPortalHint> campus_area_hint;
     bool authentication_required = false;
+    bool unexpected_http_error = false;  // A status error or overlong body is not a content mismatch.
     bool succeeded() const { return state == EndpointState::success; }
 };
 

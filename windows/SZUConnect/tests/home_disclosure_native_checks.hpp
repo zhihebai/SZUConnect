@@ -268,7 +268,7 @@ void verify_home_disclosures(HWND window, Canvas& canvas, float width, float hei
     check(!ui.websites_expanded && ui.internet_url == L"https://draft.example/" && !host.scene.find("internet.url") &&
         !host.scene.find("internet.strategy.0") && no_io(),
         "collapsing websites retains an unfinished address and previous result/times while hiding all group controls");
-    ui.tutorial_step = 7; focus_tutorial(context); build();
+    ui.tutorial_step = guide_step("websites"); focus_tutorial(context); build();
     check(ui.websites_expanded && host.scene.find("internet.url") && no_io(),
         "the website tutorial explicitly opens its inline settings before positioning the guide");
     ui.websites_expanded = false; ui.home_focus = "home.websites"; build();
@@ -305,7 +305,7 @@ void verify_home_disclosures(HWND window, Canvas& canvas, float width, float hei
         check(!ui.account_expanded && app.snapshot().unsaved_changes && host.scene.find("account.account") &&
             host.scene.find("account.password") && host.scene.find("account.save") && !host.scene.find("home.account.disclosure") && no_io(),
             "unsaved credential edits force the form open and cannot be concealed by the collapsed preference");
-        app.discard_draft(); ui.tutorial_step = 2; focus_tutorial(context); build();
+        app.discard_draft(); ui.tutorial_step = guide_step("account"); focus_tutorial(context); build();
         check(ui.account_expanded && host.scene.find("account.account") && no_io(),
             "the account tutorial opens the editor even when saved credentials would normally collapse it");
         ui.account_expanded = false; ui.home_focus = "home.account"; build();

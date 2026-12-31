@@ -4,6 +4,7 @@
 #include <chrono>
 #include <memory>
 #include <optional>
+#include <string>
 #include <thread>
 #include <utility>
 
@@ -19,7 +20,11 @@ public:
         if (!saved) return szu::win::CredentialVault::ReadStatus::missing;
         value = *saved; return szu::win::CredentialVault::ReadStatus::found;
     }
-    bool write_credentials(const szu::Credentials& value) override { saved = value; damaged = false; return true; }
+    bool write_credentials(const szu::Credentials& value) override {
+        ++writes;
+        if (fail_credentials_write) return false;
+        saved = value; damaged = false; return true;
+    }
     bool erase_credentials() override {
         ++erasures;
         if (fail_erase) return false;
@@ -49,7 +54,8 @@ public:
         szu::LoginAttempt result; result.outcome = szu::Outcome::success; return result;
     }
     std::optional<szu::Credentials> saved{szu::Credentials{"fixture-delete-account", "fixture-delete-password"}};
-    bool fail_erase = false, damaged = false;
+    bool fail_erase = false, damaged = false, fail_credentials_write = false;
+    std::atomic<int> writes{0};
     std::atomic<bool> block_probe{false}, block_attempt{false};
     std::atomic<int> reads{0}, erasures{0}, probes{0}, discoveries{0}, attempts{0}, cancelled{0};
 };
@@ -58,6 +64,52 @@ public:
 template<class Check> void run_account_deletion_runtime_tests(Check& check) {
     using namespace szu;
     using namespace szu::app;
+    const auto has_user_pause = [](const EngineSnapshot& state) {
+        return state.holds.size() == 1 && state.holds.front().reason == HoldReason::userPaused &&
+               state.holds.front().origin == HoldOrigin::user;
+    };
+    for (const auto mode : {MonitoringMode::manual, MonitoringMode::observe, MonitoringMode::recover}) {
+        auto services = std::make_unique<accountdeletionruntime::Fake>(); auto* fake = services.get();
+        const auto saved = fake->saved;
+        const auto settings = R"({"formatVersion":1,"monitoringMode":")" + std::string(to_string(mode)) +
+            R"(","area":"teaching","probeMode":"quick","appearanceMode":"system"})";
+        const std::string recovery = R"({"schema":1,"generation":4,"holds":[{"reason":0,"origin":3}]})";
+        fake->files[L"settings.json"] = settings;
+        fake->files[L"recovery.json"] = recovery;
+        fake->damaged = true;
+        AppController app(nullptr, RuntimeMode::normal, std::move(services), [](UINT) { return true; });
+        app.start();
+        check(app.credential_read_failed() && !app.snapshot().has_saved && !app.should_offer_account() &&
+              app.can_delete_account() && app.settings().mode == mode && app.notice() == "settings.account.readFailed",
+              "a failed legacy vault read is distinguished from first use or a missing account");
+        app.clear_notice();
+        app.set_draft("fixture-replacement", "fixture-replacement-password");
+        check(!app.set_auto_login(true) && app.save_account() == ConnectionEngine::SaveResult::failed &&
+              app.notice() == "settings.account.readFailed" && app.snapshot().unsaved_changes,
+              "editing the draft cannot override an unreadable credential or enable automatic login");
+        fake->damaged = false;
+        check(app.save_account() == ConnectionEngine::SaveResult::failed && fake->reads == 1 &&
+              !fake->writes && !fake->erasures && fake->saved == saved && !fake->attempts &&
+              app.settings().mode == mode && app.snapshot().mode == mode && has_user_pause(app.snapshot()) &&
+              fake->files.at(L"settings.json") == settings && fake->files.at(L"recovery.json") == recovery,
+              "a transient failure preserves the old account, settings and holds until restart");
+        app.shutdown();
+        auto next = std::make_unique<accountdeletionruntime::Fake>(); auto* retry = next.get();
+        retry->files = fake->files;
+        retry->saved = fake->saved;
+        AppController restarted(nullptr, RuntimeMode::normal, std::move(next), [](UINT) { return true; });
+        restarted.start();
+        check(!restarted.credential_read_failed() && restarted.snapshot().has_saved && restarted.draft() == *saved &&
+              has_user_pause(restarted.snapshot()) && restarted.settings().mode == mode && retry->reads == 1 &&
+              !retry->attempts && !retry->writes, "reopening restores the original account with the previous mode and pause");
+        retry->fail_credentials_write = true;
+        restarted.set_draft("fixture-edited", "fixture-edited-password");
+        check(restarted.save_account() == ConnectionEngine::SaveResult::failed && retry->writes == 1 &&
+              retry->saved == saved && !retry->attempts && has_user_pause(restarted.snapshot()) && restarted.settings().mode == mode &&
+              retry->files.at(L"settings.json") == settings && retry->files.at(L"recovery.json") == recovery,
+              "an unsuccessful edit after reopening preserves the old account, pause and mode");
+        restarted.shutdown();
+    }
     {
         auto services = std::make_unique<accountdeletionruntime::Fake>(); auto* fake = services.get();
         fake->damaged = true; fake->fail_erase = true;
@@ -70,6 +122,10 @@ template<class Check> void run_account_deletion_runtime_tests(Check& check) {
         fake->fail_erase = false;
         check(app.delete_account() && !app.can_delete_account() && !fake->saved && !fake->damaged && fake->erasures == 2,
               "unreadable credentials can be removed without reading or enumerating their stored contents");
+        app.set_draft("fixture-new-account", "fixture-new-password");
+        check(!app.credential_read_failed() && app.save_account() == ConnectionEngine::SaveResult::saved &&
+              app.settings().mode == MonitoringMode::observe && fake->writes == 1 && !fake->attempts &&
+              has_user_pause(app.snapshot()), "explicit removal permits a fresh save without silently enabling automatic login or clearing a pause");
         app.shutdown();
     }
     {

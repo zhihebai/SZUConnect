@@ -106,7 +106,9 @@ template<class Check> void run_failure_context_runtime_tests(Check& check) {
         check(remember ? app.remember_network() : app.verify_campus_service(), "verification can later succeed through its normal protected operation");
         failurecontextruntime::drain(app, [&] { return !app.snapshot().busy && app.next_check() &&
             app.memory_verification_message() == (remember ? "memory.verification.remembered" : "campus.verify.confirmed"); });
-        check(failurecontextruntime::contextual_events(app) == saved_failure && fake->attempts == 0 && fake->probes == 0,
+        check(fake->probes == (remember ? 2 : 0) && app.health().items().empty(),
+            "only remembering requests fresh entry hints on each attempt, without publishing a connectivity sample");
+        check(failurecontextruntime::contextual_events(app) == saved_failure && fake->attempts == 0,
             "a successful later verification preserves the earlier issue and environment instead of replacing it with the healthy scene");
         app.shutdown();
     }

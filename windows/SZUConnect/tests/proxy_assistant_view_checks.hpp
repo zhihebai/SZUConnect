@@ -211,13 +211,14 @@ void verify_help_quick_start_disclosure(HWND window, Canvas& canvas, float width
         [&] { if (!ui.overlays.empty()) ui.overlays.pop_back(); }, [](const std::string&) {}};
     const auto build = [&] { build_scene(host.scene, canvas, context, width, height); };
     const auto faq_present = [&] {
-        bool present = host.scene.find("help.faqTitle") != nullptr;
+        const auto* title = host.scene.find("help.faqTitle");
+        bool present = title && title->layer == host.scene.top_layer();
         for (const auto* question : {"wifi", "cooldown", "noInternet", "rejected", "vpn", "nonCampus", "dorm", "official"})
             present = host.scene.find(std::string("help.faq.") + question) && present;
         return present;
     };
     const auto body_visible = [&](bool expected) {
-        bool correct = (host.scene.find("help.quickStart.intro") != nullptr) == expected;
+        bool correct = !host.scene.find("help.quickStart.intro") && !host.scene.find("help.quickStart.tutorial");
         for (int step = 0; step < 6; ++step)
             for (const auto* suffix : {".title", ".detail"}) {
                 const auto* item = host.scene.find("help.quickStart.step." + std::to_string(step) + suffix);
@@ -225,7 +226,7 @@ void verify_help_quick_start_disclosure(HWND window, Canvas& canvas, float width
                 if (!item) continue;
                 const auto& rect = item->rect;
                 const auto& layer = host.scene.layers[static_cast<std::size_t>(item->layer)];
-                correct = !item->text.empty() && rect.left >= 0 && rect.right <= width + 0.1f &&
+                correct = item->layer == host.scene.top_layer() && !item->text.empty() && rect.left >= 0 && rect.right <= width + 0.1f &&
                     rect.bottom <= layer.viewport.top + layer.content_height + 0.5f &&
                     canvas.measure(item->text, item->style, rect.right - rect.left).height <= rect.bottom - rect.top + 0.2f && correct;
             }
@@ -256,7 +257,8 @@ void verify_help_quick_start_disclosure(HWND window, Canvas& canvas, float width
         "expanded first-use help retains every readable step and leaves the FAQ section available");
     check(invoke_r11_action(host, L"help.faq.noInternet"), "a FAQ can open independently of first-use help");
     build();
-    check(host.scene.find("help.faq.noInternet.answer") && invoke_r11_action(host, L"sheet.close"),
+    const auto* answer = host.scene.find("help.faq.noInternet.answer");
+    check(answer && answer->layer == host.scene.top_layer() && invoke_r11_action(host, L"sheet.close"),
         "the native top-right close leaves the open help state in this session");
     build();
     check(ui.overlays.empty() && !host.scene.find("help.quickStart") && invoke_r11_action(host, L"nav.help"),
@@ -282,7 +284,74 @@ void verify_help_quick_start_disclosure(HWND window, Canvas& canvas, float width
     app.shutdown();
 }
 
+void verify_compact_proxy_transactions(HWND window, Canvas& canvas) {
+    auto services = std::make_unique<ProxyViewFake>(); auto* fake = services.get();
+    AppController app(nullptr, RuntimeMode::normal, std::move(services)); app.start();
+    app.set_draft("fixture-edited", "fixture-unsaved");
+    const auto draft = app.draft_revision();
+    FixtureHost host; host.window = window;
+    UiState ui; ui.compact = true; ui.advanced_network = true; ui.detail_station = 1; ui.internet_url = L"fixture.invalid";
+    ViewContext context{app, ui, window, [] {}, [&](const std::string& name) {
+        if (name == "proxyAssistant") {
+            app.open_proxy_assistant();
+            ui.tool = name;
+            ui.proxy_client_picker = false;
+            ui.proxy_assistant_client = 0;
+            return;
+        }
+        ui.begin_confirmation();
+        ui.overlays.push_back(name);
+    }, [&] {
+        if (!ui.overlays.empty()) ui.overlays.pop_back();
+        else if (ui.tool == "proxyAssistant") {
+            app.close_proxy_assistant();
+            ui.tool = ui.page == Page::settings ? "settings" : "";
+        }
+    }, [](const std::string&) {}};
+    const auto build = [&] { build_scene(host.scene, canvas, context, 460, 680); };
+    const auto action = [&](const char* id) {
+        const auto* widget = host.scene.find(id);
+        check(widget && widget->enabled && widget->action, "compact assistant action is reachable");
+        return widget && widget->enabled && widget->action ? widget->action : std::function<void()>([] {});
+    };
+    const auto click = [&](const char* id) { action(id)(); build(); };
+    build();
+    click("network.proxyAssistant");
+    select_direct_format(context, 6); build(); click("proxy.select");
+    const auto stale = action("proxy.save");
+    click("proxy.abandon"); click("proxy.select"); stale();
+    check(fake->selections == 2 && !fake->saves && app.proxy_config_preview().ready,
+          "a new preview invalidates the old save callback even when the two file names match");
+    const auto changed = action("proxy.save");
+    select_direct_format(context, 4); build(); changed();
+    check(!fake->saves && !app.proxy_config_preview().ready && !host.scene.find("proxy.save"),
+          "switching clients releases the staged file");
+    context.close();
+    ui.page = Page::settings; ui.settings_tab = 1; ui.tool = "settings";
+    build(); click("settings.proxyAssistant");
+    select_direct_format(context, 1); build(); click("proxy.select"); click("proxy.save");
+    for (const bool discard : {false, true}) {
+        const auto* open = discard ? "proxy.discard" : "proxy.restore";
+        const auto* yes = discard ? "proxy.discardConfirm" : "proxy.restoreConfirm";
+        const auto* no = discard ? "proxy.discardCancel" : "proxy.restoreCancel";
+        click(open);
+        const auto past_yes = action(yes), past_no = action(no);
+        click(no); click(open); past_no(); past_yes();
+        check(ui.overlays.size() == 1 && fake->backup && fake->saves == 1 && !fake->discards && !fake->restores,
+              "cancelled backup prompts cannot consume a new response or dismiss another prompt");
+        click(no);
+    }
+    click("proxy.restore"); click("proxy.restoreConfirm");
+    context.close(); build();
+    check(fake->restores == 1 && !fake->backup && ui.overlays.empty() && ui.settings_tab == 1 &&
+          ui.internet_url == L"fixture.invalid" && app.draft_revision() == draft && app.snapshot().unsaved_changes &&
+          !fake->probes && !fake->discoveries && !fake->evidence().fake_auth_submissions,
+          "returning from the assistant preserves both unsaved drafts and does not authenticate");
+    app.shutdown();
+}
+
 void verify_proxy_assistant_view(HWND window, Canvas& canvas, float width, float height, RuntimeMode mode) {
+    if (mode == RuntimeMode::normal && width == 480) verify_compact_proxy_transactions(window, canvas);
     auto services = std::make_unique<ProxyViewFake>(); auto* fake = services.get();
     AppController app(nullptr, mode, std::move(services)); app.start();
     const auto before = app.snapshot(); const auto due = app.next_check(); const auto files = fake->files;

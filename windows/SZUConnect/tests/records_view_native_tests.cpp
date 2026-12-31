@@ -1,8 +1,10 @@
 // Actual COM providers and DirectWrite painting with fake records only.
 // No controller, runtime, storage, credentials, network or WLAN services are linked.
 #include "accessibility.hpp"
+#include "native_pixel_fixture.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <cstdio>
 #include <dwmapi.h>
@@ -14,6 +16,7 @@ using namespace szu::app;
 using Microsoft::WRL::ComPtr;
 namespace {
 int checks = 0, failures = 0;
+nativepixels::Desktop desktop;
 void check(bool passed, const char* message) {
     ++checks;
     if (!passed) { ++failures; std::printf("FAIL: %s\n", message); }
@@ -106,6 +109,17 @@ void nested_modal_actions(HWND window) {
         check(child_invoke && child_invoke->Invoke() == static_cast<HRESULT>(UIA_E_ELEMENTNOTENABLED) &&
             parent_closed == 0 && child_closed == 0,
             "UIA reports disabled child close without invoking the parent");
+        ComPtr<IRawElementProviderFragmentRoot> tree;
+        ComPtr<IRawElementProviderFragment> focused;
+        ComPtr<IRawElementProviderSimple> simple;
+        host.focused = "sheet.close";
+        VARIANT has_focus{};
+        check(SUCCEEDED(root.As(&tree)) && SUCCEEDED(tree->GetFocus(focused.GetAddressOf())) && !focused &&
+            child && SUCCEEDED(child.As(&simple)) && SUCCEEDED(simple->GetPropertyValue(UIA_HasKeyboardFocusPropertyId, &has_focus)) &&
+            has_focus.vt == VT_BOOL && has_focus.boolVal == VARIANT_FALSE,
+            "disabled controls cannot retain stale UIA focus");
+        VariantClear(&has_focus);
+        host.focused.clear();
 
         host.scene.widgets[1].enabled = true;
         const Widget* hit = host.scene.hit(362, 34);
@@ -126,6 +140,8 @@ void nested_modal_actions(HWND window) {
         }
         check(child_closed == 1 && parent_closed == 0 && host.scene.top_layer() == 1,
             "nested close removes only the child and leaves the parent open");
+        check(child_invoke && child_invoke->Invoke() == static_cast<HRESULT>(UIA_E_ELEMENTNOTAVAILABLE) && !parent_closed,
+            "retaining the closed child's invoke provider cannot close its same-key parent");
         const Widget* parent = host.scene.find("sheet.close");
         check(parent && parent->layer == 1 && host.scene.hit(362, 34) == parent,
             "parent close is available again after the child is removed");
@@ -139,6 +155,16 @@ void nested_modal_actions(HWND window) {
             "fresh native UIA invocation can close the parent after closing its child");
         access.disconnect();
     }
+}
+std::uint64_t runtime_id(IRawElementProviderFragment* provider) {
+    SAFEARRAY* array = nullptr;
+    if (!provider || FAILED(provider->GetRuntimeId(&array)) || !array) return 0;
+    LONG parts[3]{};
+    bool valid = SafeArrayGetDim(array) == 1;
+    for (LONG i = 0; i < 3; ++i) valid &= SUCCEEDED(SafeArrayGetElement(array, &i, &parts[i]));
+    SafeArrayDestroy(array);
+    if (!valid || parts[0] != UiaAppendRuntimeId) return 0;
+    return (std::uint64_t(static_cast<std::uint32_t>(parts[1])) << 32) | static_cast<std::uint32_t>(parts[2]);
 }
 void provider_history(HWND window) {
     constexpr std::size_t count = 1100;
@@ -159,6 +185,7 @@ void provider_history(HWND window) {
     const auto started = std::chrono::steady_clock::now();
     const auto deadline = started + std::chrono::seconds(3);
     bool properties = true, boundaries = true;
+    std::vector<std::uint64_t> ids(count);
     std::size_t visited = 0;
     for (bool forward : {true, false}) {
         ComPtr<IRawElementProviderFragment> current;
@@ -170,6 +197,9 @@ void provider_history(HWND window) {
             properties &= property_is(current.Get(), UIA_NamePropertyId, L"Offline history row " + std::to_wstring(index)) &&
                 property_is(current.Get(), UIA_AutomationIdPropertyId, id);
             if (forward && index == 0) retained = current;
+            const auto runtime = runtime_id(current.Get());
+            if (forward) ids[index] = runtime;
+            properties &= runtime != 0 && runtime == ids[index];
             ComPtr<IRawElementProviderFragment> next;
             properties &= SUCCEEDED(current->Navigate(forward ? NavigateDirection_NextSibling : NavigateDirection_PreviousSibling, next.GetAddressOf()));
             current = std::move(next); ++step; ++visited;
@@ -183,6 +213,21 @@ void provider_history(HWND window) {
     check(properties && boundaries && visited == count * 2, "all mixed explicit/idless text nodes retain order, properties and empty ends in both directions");
     check(elapsed < 3000 && enumerations <= count * 10, "large native record tree avoids nested full-list enumeration within three seconds");
     check(host.scene.widgets.size() > count, "UIA traversal never removes records or decoration widgets");
+    const auto original_id = ids.front();
+    std::sort(ids.begin(), ids.end());
+    check(std::adjacent_find(ids.begin(), ids.end()) == ids.end() && access.runtime_ids_for_testing() == count,
+        "explicit and anonymous rows have distinct, stable runtime ids within a scene");
+    access.structure_changed();
+    check(runtime_id(retained.Get()) == original_id, "unchanged content keeps its runtime identity");
+    access.invalidate_nodes();
+    SAFEARRAY* stale = nullptr;
+    check(retained && retained->GetRuntimeId(&stale) == static_cast<HRESULT>(UIA_E_ELEMENTNOTAVAILABLE) &&
+        !stale && !access.runtime_ids_for_testing(), "invalidating a scene drops old row ids and rejects stale providers");
+    if (stale) SafeArrayDestroy(stale);
+    retained.Reset();
+    check(SUCCEEDED(root->Navigate(NavigateDirection_FirstChild, retained.GetAddressOf())) && runtime_id(retained.Get()) &&
+        runtime_id(retained.Get()) != original_id && access.runtime_ids_for_testing() == 1,
+        "a reused key starts a fresh identity after invalidation");
     std::erase_if(host.scene.widgets, [](const Widget& w) { return w.id == "fixture.row.0"; });
     ComPtr<IRawElementProviderSimple> retained_simple;
     if (retained) retained.As(&retained_simple);
@@ -194,36 +239,18 @@ void provider_history(HWND window) {
     check(retained && retained->Navigate(NavigateDirection_NextSibling, missing_next.GetAddressOf()) == static_cast<HRESULT>(UIA_E_ELEMENTNOTAVAILABLE) && !missing_next,
         "a missing record cannot navigate as another record");
     access.disconnect();
+    check(!access.runtime_ids_for_testing(), "disconnect releases identities even with retained providers");
     ComPtr<IRawElementProviderSimple> root_simple; root.As(&root_simple);
     check(root_simple && root_simple->GetPropertyValue(UIA_NamePropertyId, &value) == static_cast<HRESULT>(UIA_E_ELEMENTNOTAVAILABLE),
         "retained native root loses host access after disconnect");
     VariantClear(&value);
 }
-int ink_pixels(HWND window, float dpi_scale, D2D1_RECT_F area, COLORREF background) {
-    HDC dc = GetDC(window);
-    if (!dc) return 0;
-    const int left = static_cast<int>(area.left * dpi_scale), top = static_cast<int>(area.top * dpi_scale);
-    const int width = static_cast<int>(area.right * dpi_scale) - left, height = static_cast<int>(area.bottom * dpi_scale) - top;
-    if (width <= 0 || height <= 0) { ReleaseDC(window, dc); return 0; }
-    HDC memory = CreateCompatibleDC(dc);
-    BITMAPINFO info{}; info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = width; info.bmiHeader.biHeight = -height;
-    info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32; info.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    HBITMAP image = memory ? CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
-    if (!image || !bits) { if (image) DeleteObject(image); if (memory) DeleteDC(memory); ReleaseDC(window, dc); return 0; }
-    const auto previous = SelectObject(memory, image);
-    const bool copied = BitBlt(memory, 0, 0, width, height, dc, left, top, SRCCOPY) != FALSE;
+int ink_pixels(const std::vector<COLORREF>& pixels, COLORREF background) {
     int ink = 0;
-    if (copied) {
-        const auto* pixels = static_cast<const unsigned char*>(bits);
-        for (int i = 0; i < width * height; ++i) {
-            const auto offset = static_cast<std::size_t>(i) * 4;
-            if (std::abs(int(pixels[offset + 2]) - int(GetRValue(background))) > 20 ||
-                std::abs(int(pixels[offset + 1]) - int(GetGValue(background))) > 20 || std::abs(int(pixels[offset]) - int(GetBValue(background))) > 20) ++ink;
-        }
-    }
-    SelectObject(memory, previous); DeleteObject(image); DeleteDC(memory); ReleaseDC(window, dc);
+    for (const auto pixel : pixels)
+        if (std::abs(int(GetRValue(pixel)) - int(GetRValue(background))) > 20 ||
+            std::abs(int(GetGValue(pixel)) - int(GetGValue(background))) > 20 ||
+            std::abs(int(GetBValue(pixel)) - int(GetBValue(background))) > 20) ++ink;
     return ink;
 }
 std::vector<COLORREF> capture_pixels(HWND window, float dpi_scale, D2D1_RECT_F area) {
@@ -261,8 +288,9 @@ int changed_pixels(const std::vector<COLORREF>& before, const std::vector<COLORR
 void paint_nested_modal_feedback(HWND window) {
     Canvas canvas;
     const float dpi = static_cast<float>(GetDpiForWindow(window)), scale = dpi / 96;
-    const bool initialized = canvas.init() && canvas.attach(window, dpi);
-    check(initialized, "nested modal feedback creates a native drawing surface");
+    nativepixels::Surface bitmap;
+    const bool initialized = canvas.init() && canvas.attach(window, dpi) && bitmap.init(window, dpi);
+    check(initialized, "nested modal feedback creates native and WIC drawing surfaces");
     if (!initialized) return;
     RECT client{}; GetClientRect(window, &client);
     const float width = client.right / scale, height = client.bottom / scale;
@@ -270,7 +298,9 @@ void paint_nested_modal_feedback(HWND window) {
     const auto parent_rect = D2D1::RectF(width / 4 - half, height / 2 - half, width / 4 + half, height / 2 + half);
     const auto child_rect = D2D1::RectF(width * 3 / 4 - half, height / 2 - half, width * 3 / 4 + half, height / 2 + half);
     struct Pixels { std::vector<COLORREF> parent, child; };
-    for (bool dark : {false, true}) {
+    for (bool dark : {false, true}) for (bool screen : {false, true}) {
+        if (screen && (!desktop.visible(window, client.right / 4, client.bottom / 2) ||
+            !desktop.visible(window, client.right * 3 / 4, client.bottom / 2))) continue;
         Scene scene; scene.layers.resize(3);
         scene.layers[1].modal = scene.layers[2].modal = true;
         for (int layer : {1, 2}) {
@@ -291,30 +321,45 @@ void paint_nested_modal_feedback(HWND window) {
             if (!began) return pixels;
             paint(canvas, palette, scene, state, width, height, 0);
             check(canvas.end(), "complete native modal feedback repaint");
-            DwmFlush();
-            pixels.parent = capture_pixels(window, scale, inflate(parent_rect, 5));
-            pixels.child = capture_pixels(window, scale, inflate(child_rect, 5));
+            if (screen) {
+                DwmFlush();
+                pixels.parent = capture_pixels(window, scale, inflate(parent_rect, 5));
+                pixels.child = capture_pixels(window, scale, inflate(child_rect, 5));
+                if (!desktop.readable(!pixels.parent.empty() && !pixels.child.empty())) return pixels;
+            } else {
+                const bool started = bitmap.canvas.begin();
+                check(started, "begin WIC modal feedback repaint");
+                if (!started) return pixels;
+                paint(bitmap.canvas, palette, scene, state, width, height, 0);
+                check(bitmap.canvas.end(), "complete WIC modal feedback repaint");
+                pixels.parent = bitmap.capture(scale, inflate(parent_rect, 5));
+                pixels.child = bitmap.capture(scale, inflate(child_rect, 5));
+            }
             check(!pixels.parent.empty() && !pixels.child.empty(), "capture both modal controls including their focus rings");
             return pixels;
         };
         const auto baseline = render({});
+        if (screen && (baseline.parent.empty() || baseline.child.empty())) continue;
         const std::vector<Interaction> interactions{
             {"sheet.close", "", ""}, {"sheet.close", "sheet.close", ""}, {"", "", "sheet.close"}
         };
         int state_index = 0;
         for (const auto& state : interactions) {
             const auto active = render(state);
+            if (screen && (active.parent.empty() || active.child.empty())) break;
             const int parent_changes = changed_pixels(baseline.parent, active.parent);
             const int child_changes = changed_pixels(baseline.child, active.child);
-            std::printf("native modal feedback: %s state %d, parent %d changed pixels, child %d\n",
-                dark ? "dark" : "light", state_index++, parent_changes, child_changes);
+            std::printf("%s modal feedback: %s state %d, parent %d changed pixels, child %d\n",
+                screen ? "desktop" : "WIC", dark ? "dark" : "light", state_index++, parent_changes, child_changes);
             check(parent_changes == 0, "child hover, pressed and focus leave the obscured same-id parent pixels unchanged");
             check(child_changes > 10, "top-layer close visibly responds to hover, pressed and focus");
         }
         scene.widgets.back().enabled = false;
         const auto disabled_baseline = render({});
+        if (screen && (disabled_baseline.parent.empty() || disabled_baseline.child.empty())) continue;
         for (const auto& state : interactions) {
             const auto active = render(state);
+            if (screen && (active.parent.empty() || active.child.empty())) break;
             check(changed_pixels(disabled_baseline.child, active.child) == 0 &&
                 changed_pixels(disabled_baseline.parent, active.parent) == 0,
                 "disabled child close ignores hover, pressed and focus without highlighting the parent");
@@ -322,8 +367,10 @@ void paint_nested_modal_feedback(HWND window) {
         std::erase_if(scene.widgets, [](const Widget& widget) { return widget.layer == 2; });
         scene.layers.pop_back();
         const auto parent_baseline = render({});
+        if (screen && (parent_baseline.parent.empty() || parent_baseline.child.empty())) continue;
         for (const auto& state : interactions) {
             const auto active = render(state);
+            if (screen && (active.parent.empty() || active.child.empty())) break;
             check(changed_pixels(parent_baseline.parent, active.parent) > 10,
                 "parent close regains hover, pressed and focus feedback after the child is removed");
         }
@@ -332,7 +379,10 @@ void paint_nested_modal_feedback(HWND window) {
 void paint_history(HWND window) {
     Canvas canvas;
     const float dpi = static_cast<float>(GetDpiForWindow(window)), scale = dpi / 96;
-    check(canvas.init() && canvas.attach(window, dpi), "fake history creates actual DirectWrite and Direct2D surfaces");
+    nativepixels::Surface bitmap;
+    const bool initialized = canvas.init() && canvas.attach(window, dpi) && bitmap.init(window, dpi);
+    check(initialized, "fake history creates actual DirectWrite and Direct2D surfaces");
+    if (!initialized) return;
     RECT client{}; GetClientRect(window, &client);
     const float width = client.right / scale, height = client.bottom / scale;
     Scene scene; scene.chrome_height = 52;
@@ -365,23 +415,41 @@ void paint_history(HWND window) {
         check(canvas.begin(), "begin native fake history repaint");
         paint(canvas, palette, scene, Interaction{"", "", "fixture.margin"}, width, height, 0);
         check(canvas.end(), "complete native fake history repaint");
-        DwmFlush();
         const auto layouts = canvas.drawn_text_layouts_for_testing();
         std::printf("fake record paint: scroll %.0f, %zu text layouts\n", scroll, layouts);
         check(layouts >= 3 && layouts <= 24, "history repaint lays out visible rows and conservative edge margin rather than 1100 offscreen rows");
         check(scene.widgets.size() == count, "viewport paint never removes history or accessible widgets");
         const auto bg = to_colorref(palette.surface);
-        check(ink_pixels(window, scale, D2D1::RectF(18, 60, std::min(width - 22, 170.0f), 84), bg) > 5,
-            "a scrolled-in record is actually painted and becomes readable after returning");
-        check(ink_pixels(window, scale, close.rect, to_colorref(palette.background)) > 5, "fixed close action remains painted during history scroll");
-        HDC dc = GetDC(window);
-        const auto pixel = dc ? GetPixel(dc, static_cast<int>(2 * scale), static_cast<int>((height - 4) * scale)) : CLR_INVALID;
-        if (dc) ReleaseDC(window, dc);
-        check(pixel == bg, "giant intersecting background is retained despite extending beyond viewport");
+        const int x = static_cast<int>(2 * scale), y = static_cast<int>((height - 4) * scale);
+        const auto record = D2D1::RectF(18, 60, std::min(width - 22, 170.0f), 84);
+        auto verify = [&](const std::vector<COLORREF>& row, const std::vector<COLORREF>& button, COLORREF pixel) {
+            check(ink_pixels(row, bg) > 5, "a scrolled-in record is actually painted and becomes readable after returning");
+            check(ink_pixels(button, to_colorref(palette.background)) > 5, "fixed close action remains painted during history scroll");
+            check(pixel == bg, "giant intersecting background is retained despite extending beyond viewport");
+        };
+        const bool started = bitmap.canvas.begin();
+        check(started, "begin WIC fake history repaint");
+        if (started) {
+            paint(bitmap.canvas, palette, scene, Interaction{"", "", "fixture.margin"}, width, height, 0);
+            check(bitmap.canvas.end(), "complete WIC fake history repaint");
+            verify(bitmap.capture(scale, record), bitmap.capture(scale, close.rect), bitmap.pixel(x, y));
+        }
+        if (desktop.visible(window, x, y) && desktop.visible(window, static_cast<int>(30 * scale), static_cast<int>(75 * scale)) &&
+            desktop.visible(window, static_cast<int>((width - 25) * scale), static_cast<int>(25 * scale))) {
+            DwmFlush();
+            HDC dc = GetDC(window);
+            const auto pixel = dc ? GetPixel(dc, x, y) : CLR_INVALID;
+            if (dc) ReleaseDC(window, dc);
+            auto row = capture_pixels(window, scale, record);
+            auto button = capture_pixels(window, scale, close.rect);
+            if (desktop.readable(pixel != CLR_INVALID && !row.empty() && !button.empty()))
+                verify(row, button, pixel);
+        }
     }
 }
 }
-int main() {
+int main(int argc, char** argv) {
+    if (!desktop.parse(argc, argv)) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(com)) return 1;
@@ -395,5 +463,5 @@ int main() {
     }
     CoUninitialize();
     std::printf("native records view: %d checks, %d failures; no data/network services\n", checks, failures);
-    return failures ? 1 : 0;
+    return desktop.finish(failures);
 }

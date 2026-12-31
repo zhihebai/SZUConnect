@@ -228,6 +228,16 @@ template<class Check> void run_campus_verification_runtime_tests(Check& check) {
         check(app.snapshot().online && app.snapshot().epoch == epoch && fake->chosen == CampusArea::teaching &&
             fake->evidence().fake_auth_submissions == 1 && fake->evidence().fake_wifi_calls == 0 && fake->fake_credentials_only,
             "optional Wi-Fi finding off or on leaves same-cable teaching reauthentication unchanged with exactly one fake submission");
+        const auto completed = app.snapshot();
+        check(completed.current_verification_at && completed.current_attempt_at && completed.checked_at &&
+            *completed.current_verification_at <= *completed.current_attempt_at &&
+            *completed.current_attempt_at <= *completed.checked_at && completed.checked_at == app.last_checked(),
+            "campus-service, accepted-login and public verification have separate current-attachment timestamps");
+        fake->changed = true;
+        app.refresh_environment();
+        const auto moved = app.snapshot();
+        check(moved.epoch != epoch && !moved.current_attempt_at && !moved.current_verification_at &&
+            !moved.checked_at && !app.last_checked(), "changing the cable withdraws all three timestamps together");
         app.shutdown();
     }
 }

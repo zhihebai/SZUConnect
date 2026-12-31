@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -64,6 +65,7 @@ public:
     }
     szu::proxyassist::Preview prepare_proxy_config(HWND, szu::proxyassist::Format format) override {
         ++prepares; last_format = format; auto result = next_preview;
+        if (during_picker) during_picker();
         result.format = format; prepared = result.ready && result.error.empty(); return result;
     }
     szu::proxyassist::Result apply_proxy_config() override {
@@ -94,6 +96,7 @@ public:
     int probes = 0, discoveries = 0, submits = 0;
     std::atomic<int> ordinary_checks{0}, assistant_checks{0}, cancelled_checks{0}, returned_checks{0};
     std::atomic<bool> block_check{false}, actual_proxy{true};
+    std::function<void()> during_picker;
     bool prepared = false, backup = false;
 };
 
@@ -150,6 +153,24 @@ template<class Check> void run_proxy_assistant_runtime_tests(Check& check) {
     using namespace szu;
     using namespace szu::app;
     using proxyassistantruntime::Fake;
+    for (const bool close : {true, false}) {
+        auto services = std::make_unique<Fake>(); auto* fake = services.get();
+        fake->backup = true;
+        AppController app(nullptr, RuntimeMode::normal, std::move(services));
+        app.open_proxy_assistant();
+        fake->during_picker = [&] {
+            check(app.proxy_config_picking(), "the modal picker owns its active preview");
+            app.restore_proxy_config();
+            app.discard_proxy_config_backup();
+            if (close) app.close_proxy_assistant();
+            else app.set_proxy_config_format(proxyassist::Format::mihomoYaml);
+        };
+        app.prepare_proxy_config(nullptr);
+        app.apply_proxy_config();
+        check(!app.proxy_config_picking() && !app.proxy_config_preview().ready && !fake->prepared && fake->backup &&
+              !fake->applies && !fake->discards && !fake->restores && !fake->external_writes,
+              "closing or changing format during selection discards the late file result and cannot consume a backup");
+    }
     {
         auto services = std::make_unique<Fake>(); auto* fake = services.get();
         AppController app(nullptr, RuntimeMode::normal, std::move(services));

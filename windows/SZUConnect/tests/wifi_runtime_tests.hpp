@@ -83,6 +83,156 @@ inline void wait_for(const std::function<bool()>& condition) {
 template<class Check> void run_wifi_runtime_tests(Check& check) {
     using namespace szu;
     using namespace szu::app;
+    const auto exclusions = [](int size) {
+        wifi::Preferences preferences;
+        preferences.auto_join = true;
+        for (int i = 0; i < size; ++i) preferences.excluded.insert("former-" + std::to_string(i));
+        return preferences;
+    };
+    for (const bool full : {false, true}) for (const bool fail : {false, true}) {
+        auto services = std::make_unique<wifiruntime::Fake>();
+        auto* fake = services.get();
+        const auto previous = exclusions(full ? 64 : 63);
+        const auto original = *previous.encode();
+        fake->files[L"wifi-recovery.json"] = original;
+        AppController app(nullptr, RuntimeMode::normal, std::move(services), [](UINT) { return true; });
+        app.start();
+        fake->fail_write = fail;
+        check(app.set_wifi_selected(fake->id, false) == (!full && !fail) && !app.wifi_selected(fake->id) &&
+              app.wifi_preferences().auto_join == !full && !app.can_search_wifi_once() && !app.retry_wifi_search(),
+              "an opt-out keeps the last target out of manual and automatic searches even at capacity");
+        const auto& stored = fake->files.at(L"wifi-recovery.json");
+        const auto saved = wifi::Preferences::decode(stored);
+        check(saved && (fail ? stored == original : full ? !saved->auto_join && saved->excluded == previous.excluded &&
+                  app.notice() == "settings.wifi.optOutNotSaved" : saved->auto_join && saved->excluded.size() == 64 &&
+                  saved->excluded.count(fake->id)), "full storage preserves every prior opt-out and disables automatic finding");
+        app.on_timer(kTimerWiFi);
+        check(!app.search_wifi_once() && !app.worker_active() && !fake->evidence().fake_wifi_calls,
+              "neither a timer tick nor a direct manual request can bypass an unsaved opt-out");
+        if (fail) check(!app.set_wifi_selected(fake->id, true) && !app.wifi_selected(fake->id),
+                        "a failed re-selection cannot restore a revoked target");
+        fake->fail_write = false;
+        check(app.set_wifi_selected(fake->id, true) && app.wifi_selected(fake->id) &&
+              app.wifi_preferences().excluded == previous.excluded && app.can_search_wifi_once() == full,
+              "explicit successful re-selection restores only the requested target");
+        app.shutdown();
+    }
+    class Pair final : public wifiruntime::Fake {
+    public:
+        explicit Pair(bool merging) {
+            auto memory = *NetworkMemory::decode(files[L"network-memory.json"], AppController::wall_now());
+            memory.remember({"wifi", {{"gw", "02:00:00:00:00:01"}, {"net", "192.0.2.0/24"}}},
+                            "teaching", true, false, AppController::wall_now(), other);
+            files[L"network-memory.json"] = memory.encode();
+            auto labels = *NetworkLabels::decode(files[L"network-labels.json"]);
+            labels.update_automatic(other, {"Second target", "wifi", merging ? "SZU-fixture" : "SZU-other", false});
+            files[L"network-labels.json"] = labels.encode();
+            physical_path = merging;
+        }
+        win::NetworkSnapshot capture_network() override {
+            auto path = Fake::capture_network();
+            if (physical_path) path.path.descriptors = {{"wifi", {{"gw", "02:00:00:00:00:01"},
+                {"gwip", "192.0.2.1"}, {"net", "192.0.2.0/24"}}}};
+            return path;
+        }
+        CampusDiscovery discover(CampusArea, const CancelToken& token) override {
+            started = true;
+            if (block) token.wait_for(2.0);
+            return {Discovery::confirmed, Discovery::notChecked};
+        }
+        const std::string other = "22222222";
+        std::atomic<bool> started{false};
+    };
+    {
+        auto services = std::make_unique<Pair>(false);
+        auto* fake = services.get();
+        fake->files[L"wifi-recovery.json"] = *exclusions(64).encode();
+        AppController app(nullptr, RuntimeMode::normal, std::move(services), [](UINT) { return true; });
+        app.start();
+        check(!app.set_wifi_selected(fake->id, false) && app.wifi_selected(fake->other) && app.search_wifi_once(),
+              "a full exclusion list leaves an unrelated selected target available");
+        const auto only_other = [&] {
+            wifiruntime::wait_for([&] { app.on_changed(); return !app.worker_active(); });
+            return !app.worker_active() && fake->selected.size() == 1 && fake->selected.front().id == fake->other;
+        };
+        check(only_other() && app.set_wifi_auto_join(true) && !app.wifi_selected(fake->id),
+              "manual search and an unrelated preference change retain the new opt-out");
+        app.on_timer(kTimerWiFi);
+        check(only_other() && app.retry_wifi_search() && only_other() && fake->evidence().fake_wifi_calls == 3 &&
+              !fake->evidence().wifi_calls && !fake->evidence().fake_auth_submissions,
+              "the timer and its explicit retry also see only the remaining target");
+        app.shutdown();
+    }
+    for (const bool in_flight : {true, false}) {
+        auto services = std::make_unique<Pair>(true);
+        auto* fake = services.get();
+        fake->block = in_flight;
+        const auto original = exclusions(64);
+        fake->files[L"wifi-recovery.json"] = *original.encode();
+        AppController app(nullptr, RuntimeMode::normal, std::move(services), [](UINT) { return true; });
+        app.start();
+        check(app.remember_network(), "verification starts before the user deselects a merging record");
+        wifiruntime::wait_for([&] { return fake->started && (in_flight || !app.worker_active()); });
+        check(fake->started && app.remembered_networks().size() == (in_flight ? 2u : 1u) &&
+              !app.set_wifi_selected(fake->id, false), "the full-list opt-out reaches the intended merge phase");
+        wifiruntime::wait_for([&] { return !app.worker_active(); });
+        app.on_changed();
+        fake->physical_path = false;
+        app.refresh_environment();
+        const auto saved = wifi::Preferences::decode(fake->files.at(L"wifi-recovery.json"));
+        check(saved && !saved->auto_join && saved->excluded == original.excluded && !app.wifi_selected(fake->id) &&
+              !app.wifi_selected(fake->other) && !app.search_wifi_once() && !fake->evidence().fake_wifi_calls,
+              "a full-list opt-out reaches every survivor before or after merge commit and before UI delivery");
+        app.shutdown();
+    }
+    for (const bool full : {false, true}) for (const bool fail : {false, true}) {
+        class ForgetFixture final : public wifiruntime::Fake {
+        public:
+            bool write(const wchar_t* name, const std::string& data) override {
+                if (observe_write && std::wstring(name) == L"network-memory.json") {
+                    wifiruntime::wait_for([this] { return this->wifi_cancelled.load(); });
+                    cancelled_before_write = wifi_cancelled;
+                }
+                return wifiruntime::Fake::write(name, data);
+            }
+            bool observe_write = false, cancelled_before_write = false;
+        };
+        auto services = std::make_unique<ForgetFixture>();
+        auto* fake = services.get();
+        fake->block = true;
+        wifi::Preferences preferences;
+        preferences.auto_join = true;
+        preferences.manual_names[fake->id] = "Isolated-target";
+        for (int i = 0; i < (full ? 64 : 63); ++i) preferences.excluded.insert("former-" + std::to_string(i));
+        const auto original = *preferences.encode();
+        fake->files[L"wifi-recovery.json"] = original;
+        AppController app(nullptr, RuntimeMode::normal, std::move(services));
+        app.start();
+        app.on_timer(kTimerWiFi);
+        wifiruntime::wait_for([&] { return fake->evidence().fake_wifi_calls > 0; });
+        check(app.wifi_searching() && app.wifi_selected(fake->id), "forget fixture starts a blocked search on a selected record");
+        fake->fail_write = fail;
+        fake->observe_write = true;
+        app.forget_network(fake->id);
+        const auto& stored = fake->files.at(L"wifi-recovery.json");
+        const auto saved = wifi::Preferences::decode(stored);
+        check(fake->cancelled_before_write && !app.wifi_searching() && app.wifi_candidates().empty() &&
+            app.wifi_preferences().manual_names.empty() && !app.wifi_selected(fake->id) && !app.can_retry_wifi_search(),
+            "single-record forget revokes an active search before any memory I/O, even with a full exclusion list");
+        check(saved && ((fail || full) ? stored == original :
+            saved->excluded.size() == 64 && saved->excluded.count(fake->id) && saved->manual_names.empty()),
+            "forget preserves original preferences on failed persistence and never evicts existing exclusions");
+        check(!full || (!app.wifi_preferences().auto_join && app.wifi_preferences().excluded == preferences.excluded &&
+            app.notice() == (fail ? "memory.writeFailed" : "settings.wifi.optOutNotSaved")),
+            "an exclusion that cannot be encoded disables finding in memory and reports the failure");
+        fake->release_wifi = true;
+        app.on_changed();
+        app.on_timer(kTimerWiFi);
+        app.shutdown();
+        check(fake->evidence().fake_wifi_calls == 1 && !fake->evidence().fake_auth_submissions &&
+            !fake->evidence().network_calls && !fake->evidence().wifi_calls,
+            "a cancelled search never restarts with forgotten targets or touches native services");
+    }
     for (const bool physical : {false, true}) {
         auto services = std::make_unique<wifiruntime::Fake>(); auto* fake = services.get();
         fake->physical_path = physical; fake->virtual_path = true;
@@ -229,6 +379,26 @@ template<class Check> void run_wifi_runtime_tests(Check& check) {
               "sidecar damage after startup is not overwritten by a later user toggle");
         app.on_timer(kTimerWiFi); app.shutdown();
         check(fake->evidence().fake_wifi_calls==0,"post-start unreadable settings suspend finding");
+    }
+    for (bool fail : {false, true}) {
+        auto services = std::make_unique<wifiruntime::Fake>(); auto* fake = services.get();
+        fake->files[L"wifi-recovery.json"] =
+            R"({"schemaVersion":1,"autoJoinEnabled":false,"powerOnWhenDisconnected":true,"selections":[],"excludedNetworkIDs":[]})";
+        AppController app(nullptr, RuntimeMode::normal, std::move(services)); app.start();
+        check(!app.wifi_preferences().power_on && !app.set_wifi_power_on(true) &&
+            app.set_wifi_auto_join(true) && !app.wifi_preferences().power_on && app.set_wifi_power_on(true),
+            "a legacy orphaned radio permission needs a new explicit opt-in");
+        fake->fail_write = fail;
+        check(app.set_wifi_auto_join(false) == !fail && !app.wifi_preferences().auto_join &&
+            !app.wifi_preferences().power_on && !app.set_wifi_power_on(true),
+            "revoking search also revokes radio permission immediately, including on disk failure");
+        const auto saved = wifi::Preferences::decode(fake->files.at(L"wifi-recovery.json"));
+        check(saved && saved->auto_join == fail && saved->power_on == fail,
+            "both flags persist in one write or the previous file survives");
+        fake->fail_write = false;
+        check(app.set_wifi_auto_join(true) && !app.wifi_preferences().power_on &&
+            app.wifi_selected(fake->id), "search targets survive but power needs explicit consent again");
+        app.shutdown();
     }
     {
         auto services=std::make_unique<wifiruntime::Fake>(); auto* fake=services.get();

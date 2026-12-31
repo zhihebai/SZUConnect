@@ -41,7 +41,7 @@ flowchart TB
     class D choice
 ```
 
-[流程图](images/connection-flow.svg) · [图源文件](images/connection-flow.drawio)
+[流程图](images/connection-flow.svg)、[图源文件](images/connection-flow.drawio)
 
 - **手动检测**：等待用户操作。手动登录先重新检测，仍需恢复时才继续；已恢复或只剩网站业务错误时不提交。强制重新登录需另行确认。
 - **定时检测**：周期性检测并记录结果，不自动提交凭据。
@@ -115,7 +115,7 @@ flowchart TB
     class O,P hold
 ```
 
-[流程图](images/recovery-flow.svg) · [图源文件](images/recovery-flow.drawio)
+[流程图](images/recovery-flow.svg)、[图源文件](images/recovery-flow.drawio)
 
 图中“适用检测项目”：已绑定物理通道只核验 Apple、Microsoft；未绑定的兼容路径核验完整检测范围。常用网址不参与绑定通道的结果不明解除判断。
 

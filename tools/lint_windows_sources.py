@@ -73,7 +73,8 @@ def main():
     problems = []
     tokens_header = (WIN / "core/generated/shared_tokens.hpp").read_text("utf-8")
     icon_names = {p.stem for p in (ROOT / "shared/icons").glob("*.svg")}
-    files = sorted(p for d in ("core", "platform", "app", "tests") for p in (WIN / d).rglob("*") if p.suffix in (".cpp", ".hpp", ".h"))
+    icon_names.update(p.stem for p in (ROOT / "shared/windows/icons").glob("*.svg"))
+    files = sorted(p for d in ("core", "platform", "app", "tests") for p in (WIN / d).rglob("*") if p.suffix in (".cpp", ".hpp", ".h", ".inc"))
     for path in files:
         raw = path.read_text("utf-8")
         code = strip(raw)
@@ -100,6 +101,11 @@ def main():
                 problems.append(f"{rel}: tokens::{name} not in shared_tokens.hpp")
         closure = set()
         local_includes(path.resolve(), closure)
+        # Test fragments share the includes of their host translation unit.
+        if path.suffix == ".inc" and path.parent == WIN / "tests":
+            for host in (WIN / "app").glob("*.cpp"):
+                if f'#include "../tests/{path.name}"' in host.read_text("utf-8"):
+                    local_includes(host.resolve(), closure)
         included = set()
         for header in closure:
             included |= set(re.findall(r"#include\s+<([^>]+)>", header.read_text("utf-8")))

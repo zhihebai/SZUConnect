@@ -104,6 +104,7 @@ struct Event {
     std::string message;
     bool failure = false;
     std::optional<FailureContext> context = std::nullopt;
+    std::uint64_t transient_id = 0;  // Assigned by the log, never serialized.
 };
 
 class EventLog {
@@ -141,6 +142,7 @@ struct Sample {
     std::string diagnosis;                        // fixed Diagnosis token, empty for old records
     std::string complete_result;                  // optional allPassed | partial | unavailable | cancelled
     std::optional<SampleContext> context;
+    std::uint64_t transient_id = 0;
 };
 
 // What the local history really covers: every retained sample and the newest ones drawn as the ribbon.

@@ -60,7 +60,7 @@ void verify_r11_memory_actions(HWND window, Canvas& canvas) {
         };
         const auto tutorial_status = [&] {
             Scene scene; Builder builder(scene, canvas, 0, 24, 432, 24);
-            ui.tutorial_step = 5;
+            ui.tutorial_step = guide_step("memory");
             const auto state = app.snapshot();
             build_tutorial_coach(builder, context, state, status::present(status::input_from(state)));
             const auto* item = scene.find("tutorial.coach.status");

@@ -115,6 +115,31 @@ namespace {
 std::optional<CampusPortalHint> physical_hint(const EndpointResult& endpoint) {
     return endpoint.state == EndpointState::redirect ? endpoint.campus_area_hint : std::nullopt;
 }
+bool needs_fast_recheck(const ConnectivityReport& report) {
+    if (report.complete_result == CompleteCheckResult::cancelled ||
+        report.apple.state == EndpointState::cancelled || report.microsoft.state == EndpointState::cancelled) return false;
+    return (physical_hint(report.apple) && report.apple.authentication_required) ||
+           (physical_hint(report.microsoft) && report.microsoft.authentication_required) ||
+           (!report.online() && (report.apple.state == EndpointState::unexpectedResponse ||
+                                 report.microsoft.state == EndpointState::unexpectedResponse) &&
+            report.apple.state != EndpointState::notCompleted && report.microsoft.state != EndpointState::notCompleted);
+}
+
+bool matches_lost_session(const ConnectivityReport& report, CampusArea target) {
+    if (!needs_fast_recheck(report)) return false;
+    const auto hint = target == CampusArea::teaching ? CampusPortalHint::teaching : CampusPortalHint::dormitory;
+    bool requires_login = false;
+    for (const auto* endpoint : {&report.apple, &report.microsoft}) {
+        if (endpoint->state != EndpointState::redirect) continue;
+        if (physical_hint(*endpoint) != hint || !endpoint->authentication_required) return false;
+        requires_login = true;
+    }
+    if (requires_login) return true;
+    return !report.apple.campus_area_hint && !report.microsoft.campus_area_hint &&
+           (report.apple.state == EndpointState::tls || report.apple.state == EndpointState::timeout) &&
+           report.microsoft.state == EndpointState::unexpectedResponse && !report.microsoft.unexpected_http_error;
+}
+
 CampusArea discovery_scope(CampusArea choice, const ConnectivityReport& report, bool bound, bool prefer_teaching) {
     if (choice == CampusArea::teaching) return CampusArea::teaching;
     if (choice == CampusArea::dormitory) return CampusArea::dormitory;
@@ -155,7 +180,7 @@ void ConnectionEngine::flush() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (recovery_initialized_ && !persist_recovery_locked()) {
-            status_ = EngineStatus::security; pending_change_ = true;
+            pending_change_ = true;
         }
         events.swap(pending_events_);
         changed = pending_change_ || !events.empty();
@@ -173,6 +198,7 @@ void ConnectionEngine::configure(MonitoringMode mode, CampusArea area, ProbeMode
             (mode != MonitoringMode::recover && automatic_campus_verification_operation_)) cancel_locked(false);
         if (area_ != area || (mode_ == MonitoringMode::recover && mode != MonitoringMode::recover))
             invalidate_campus_service_locked();
+        completed_automatic_id_ = 0;
         mode_ = mode;
         area_ = area;
         probe_mode_ = probe;
@@ -180,6 +206,7 @@ void ConnectionEngine::configure(MonitoringMode mode, CampusArea area, ProbeMode
         saved_ = std::move(saved);
         if (saved_ && !saved_->complete()) saved_.reset();
         draft_ = saved_.value_or(Credentials{});
+        ++draft_revision_;
         generation_ = saved_ ? 1 : 0;
         reset_partial_episode_locked();
         policy_.automatic_enabled = mode_ != MonitoringMode::manual;
@@ -192,16 +219,26 @@ void ConnectionEngine::configure(MonitoringMode mode, CampusArea area, ProbeMode
 bool ConnectionEngine::restore_recovery(const std::optional<std::string>& journal) {
     std::lock_guard<std::mutex> lock(mutex_);
     recovery_initialized_ = true;
+    recovery_repairable_ = false;
+    invalidate_early_locked();
+    tls_hold_.reset();
     last_recovery_journal_.reset();
     last_recovery_json_.clear();
     if (!journal) return true;
     auto fail = [&] {
-        Hold hold; hold.reason = HoldReason::security; policy_.add(hold);
         recovery_write_blocked_ = true; pending_change_ = true;
         return false;
     };
-    const auto value = json::parse(*journal, {.max_depth = 12, .max_bytes = 65536});
-    if (!value || !value->is_object() || value->number_at("schema") != 1) return fail();
+    json::ParseError error;
+    const auto value = json::parse(*journal, {.max_depth = 12, .max_bytes = 65536, .reject_duplicate_keys = true}, error);
+    if (!value) {
+        recovery_repairable_ = error == json::ParseError::syntax;
+        return fail();
+    }
+    if (!value->is_object() || value->number_at("schema") != 1) return fail();
+    for (const auto& key : value->keys())
+        if (key != "schema" && key != "generation" && key != "holds" && key != "teachingTLS" &&
+            key != "notBefore" && key != "repairPending") return fail();
     const auto generation = value->number_at("generation");
     const auto* entries = value->find("holds");
     if (!generation || *generation < 0 || *generation > 9007199254740991.0 || std::floor(*generation) != *generation ||
@@ -209,6 +246,8 @@ bool ConnectionEngine::restore_recovery(const std::optional<std::string>& journa
     std::vector<Hold> loaded;
     for (const auto& entry : entries->items()) {
         if (!entry.is_object()) return fail();
+        for (const auto& key : entry.keys())
+            if (key != "reason" && key != "origin" && key != "area" && key != "generation") return fail();
         const auto reason = entry.number_at("reason"), origin = entry.number_at("origin");
         if (!reason || *reason < 0 || *reason > 3 || std::floor(*reason) != *reason ||
             !origin || *origin < 0 || *origin > 3 || std::floor(*origin) != *origin) return fail();
@@ -223,12 +262,31 @@ bool ConnectionEngine::restore_recovery(const std::optional<std::string>& journa
                 std::floor(gen->as_number()) != gen->as_number()) return fail();
             hold.generation = static_cast<std::uint64_t>(gen->as_number());
         }
+        if ((hold.generation && *hold.generation != static_cast<std::uint64_t>(*generation)) ||
+            (hold.reason != HoldReason::credentials && (hold.area || hold.generation))) return fail();
         loaded.push_back(hold);
     }
     std::optional<double> deadline;
     if (const auto* date = value->find("notBefore")) {
         if (!date->is_number() || !std::isfinite(date->as_number())) return fail();
         deadline = std::min(date->as_number(), hooks_.wall_now() + 90);
+    }
+    if (value->find("repairPending")) {
+        if (value->bool_at("repairPending") != true || !deadline || value->find("teachingTLS") ||
+            std::none_of(loaded.begin(), loaded.end(), [](const Hold& h) {
+                return h.reason == HoldReason::security && h.origin == HoldOrigin::global;
+            })) return fail();
+        recovery_repaired_ = true;
+    }
+    if (const auto* source = value->find("teachingTLS")) {
+        if (!source->is_object() || source->keys().size() != 3 || source->number_at("schema") != 1 ||
+            source->number_at("generation") != generation || *generation < 1 || loaded.size() != 1 ||
+            loaded.front().reason != HoldReason::security || loaded.front().origin != HoldOrigin::global ||
+            loaded.front().area || loaded.front().generation) return fail();
+        const auto memory = source->string_at("memory");
+        if (!memory || memory->size() != 64 || memory->find_first_not_of("0123456789abcdef") != std::string::npos)
+            return fail();
+        tls_hold_ = TlsHold{*memory, static_cast<std::uint64_t>(*generation)};
     }
     generation_ = static_cast<std::uint64_t>(*generation);
     for (const auto& hold : loaded) policy_.add(hold);
@@ -240,17 +298,48 @@ bool ConnectionEngine::restore_recovery(const std::optional<std::string>& journa
     return true;
 }
 
-bool ConnectionEngine::persist_recovery_locked(bool require_write) {
+bool ConnectionEngine::repair_recovery(const std::function<bool(const std::string&)>& replace) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!replace || !hooks_.persist_recovery || read_only_ || sleeping_ || policy_.busy() || !recovery_initialized_ ||
+        !recovery_write_blocked_ || !recovery_repairable_ || recovery_submission_pending_ ||
+        !policy_.holds().empty() || tls_hold_ || recovery_deadline_wall_) return false;
+    const double wall = hooks_.wall_now();
+    if (!std::isfinite(wall)) return false;
+    policy_.add({HoldReason::security, std::nullopt, std::nullopt, std::nullopt, HoldOrigin::global, {}});
+    recovery_repaired_ = true;
+    recovery_deadline_wall_ = wall + ConnectionPolicy::kCooldownSeconds;
+    if (!persist_recovery_locked(true, replace)) {
+        policy_.remove_sole_security_hold();
+        recovery_repaired_ = false;
+        recovery_deadline_wall_.reset();
+        return false;
+    }
+    policy_.restore_cooldown(ConnectionPolicy::kCooldownSeconds, now());
+    recovery_write_blocked_ = recovery_repairable_ = false;
+    offer_forced_login_ = false;
+    ++draft_revision_;
+    pending_change_ = true;
+    return true;
+}
+
+bool ConnectionEngine::persist_recovery_locked(bool require_write,
+        const std::function<bool(const std::string&)>& replace) {
     if (read_only_) return true;
     if (!hooks_.persist_recovery) return true; // In-memory test engines do not use storage.
     auto fail = [&] {
+        recovery_write_failed_ = true;
+        invalidate_early_locked();
         last_recovery_journal_.reset();
         last_recovery_json_.clear();
-        Hold hold; hold.reason = HoldReason::security; policy_.add(hold);
         return false;
     };
-    if (!recovery_initialized_ || recovery_write_blocked_) return fail();
+    if (!recovery_initialized_ || (recovery_write_blocked_ && !replace)) return fail();
+    const auto write = [this, &replace](const std::string& data) {
+        try { return replace ? replace(data) : hooks_.persist_recovery(data); }
+        catch (...) { return false; }
+    };
     RecoveryJournal journal{generation_, recovery_deadline_wall_, {}};
+    journal.repaired = recovery_repaired_;
     bool uncertain = false;
     for (const auto& hold : policy_.holds()) {
         if (hold.epoch) continue;
@@ -259,8 +348,12 @@ bool ConnectionEngine::persist_recovery_locked(bool require_write) {
     }
     if (recovery_submission_pending_ && !uncertain)
         journal.holds.push_back({HoldReason::uncertain, HoldOrigin::global, std::nullopt, std::nullopt});
+    if (tls_hold_ && tls_hold_->account == generation_ && policy_.holds().size() == 1 &&
+        journal.holds.size() == 1 && journal.holds.front().reason == HoldReason::security &&
+        journal.holds.front().origin == HoldOrigin::global && !journal.holds.front().area && !journal.holds.front().generation)
+        journal.teaching_tls = tls_hold_->memory;
     if (last_recovery_journal_ == journal) {
-        if (require_write && !hooks_.persist_recovery(last_recovery_json_)) return fail();
+        if (require_write && !write(last_recovery_json_)) return fail();
         return true;
     }
     json::Value value = json::Value::object(), entries = json::Value::array();
@@ -275,11 +368,21 @@ bool ConnectionEngine::persist_recovery_locked(bool require_write) {
         entries.push(std::move(entry));
     }
     value.set("holds", std::move(entries));
+    if (journal.repaired) value.set("repairPending", json::Value::boolean(true));
+    if (journal.teaching_tls) {
+        // Record only the origin of this pause. Successful checks and approval never survive restart.
+        json::Value source = json::Value::object();
+        source.set("schema", json::Value::number(1));
+        source.set("generation", json::Value::number(static_cast<double>(journal.generation)));
+        source.set("memory", json::Value::string(*journal.teaching_tls));
+        value.set("teachingTLS", std::move(source));
+    }
     if (journal.not_before) value.set("notBefore", json::Value::number(*journal.not_before));
     const auto data = json::serialize(value);
-    if ((require_write || data != last_recovery_json_) && !hooks_.persist_recovery(data)) return fail();
+    if ((require_write || data != last_recovery_json_) && !write(data)) return fail();
     last_recovery_json_ = data;
     last_recovery_journal_ = std::move(journal);
+    recovery_write_failed_ = false;
     return true;
 }
 
@@ -287,9 +390,11 @@ void ConnectionEngine::set_mode(MonitoringMode mode) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (mode_ == mode) return;
+        invalidate_early_locked();
         if (policy_.active_kind() == OperationKind::automatic ||
             (mode != MonitoringMode::recover && automatic_campus_verification_operation_)) cancel_locked(false);
         if (mode != MonitoringMode::recover) invalidate_campus_service_locked();
+        completed_automatic_id_ = 0;
         mode_ = mode;
         session_audit_after_.reset();
         consecutive_partial_ = 0;
@@ -304,8 +409,10 @@ void ConnectionEngine::set_area(CampusArea area) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (area_ == area) return;
+        invalidate_early_locked();
         if (policy_.busy()) cancel_locked(false);
         invalidate_campus_service_locked();
+        completed_automatic_id_ = 0;
         area_ = area;
         session_audit_after_.reset();
         consecutive_partial_ = 0;
@@ -322,6 +429,7 @@ void ConnectionEngine::set_probe_mode(ProbeMode mode) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (probe_mode_ != mode) {
+            invalidate_early_locked();
             consecutive_partial_ = 0;
             consecutive_transport_passes_ = 0;
             session_audit_after_.reset();
@@ -336,11 +444,13 @@ void ConnectionEngine::set_probe_mode(ProbeMode mode) {
 void ConnectionEngine::reset_partial_confirmation() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        invalidate_early_locked();
         if (policy_.busy()) cancel_locked(false);
         consecutive_partial_ = 0;
         consecutive_transport_passes_ = 0;
         offer_forced_login_ = false;
         last_report_.reset();
+        checked_at_.reset();
         pending_change_ = true;
     }
     flush();
@@ -350,6 +460,7 @@ void ConnectionEngine::set_draft(const Credentials& draft) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         draft_ = draft;
+        ++draft_revision_;
         pending_change_ = true;
     }
     flush();
@@ -359,6 +470,7 @@ void ConnectionEngine::revert_draft() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         draft_ = saved_.value_or(Credentials{});
+        ++draft_revision_;
         pending_change_ = true;
     }
     flush();
@@ -372,16 +484,29 @@ ConnectionEngine::SaveResult ConnectionEngine::save_draft() {
         if (read_only_ || !candidate.complete()) {
             result = SaveResult::invalid;
         } else if (saved_ && *saved_ == candidate) {
+            if (draft_ != candidate) ++draft_revision_;
             draft_ = candidate;
             result = SaveResult::unchanged;
         } else if (hooks_.persist_credentials && !hooks_.persist_credentials(candidate)) {
             result = SaveResult::failed;
         } else {
+            if (policy_.active_kind() == OperationKind::automatic) {
+                cancel_locked(false);
+                if (recovery_submission_pending_) status_ = EngineStatus::uncertain;
+                else if (status_ == EngineStatus::verifying) status_ = EngineStatus::accepted;
+            }
             saved_ = candidate;
             draft_ = candidate;
+            ++draft_revision_;
+            completed_automatic_id_ = 0;
+            const bool credential_pause = status_ == EngineStatus::paused && pause_reason_locked() == HoldReason::credentials;
             generation_ += 1;
             policy_.credentials_changed(generation_);
             reset_partial_episode_locked();
+            if ((status_ == EngineStatus::rejected || credential_pause) && policy_.holds().empty() &&
+                !policy_.busy() && !recovery_write_blocked_ && !recovery_write_failed_ && !recovery_submission_pending_)
+                status_ = online_ ? EngineStatus::online :
+                    (cooldown_remaining_locked() ? EngineStatus::coolingDown : EngineStatus::idle);
             emit(copy::format("event.saved", {{"store", std::string(copy::text("app.store"))}}));
             result = SaveResult::saved;
         }
@@ -398,6 +523,7 @@ bool ConnectionEngine::delete_account() {
         if (read_only_) return false;
         cancel_locked(false);
         draft_ = {};
+        ++draft_revision_;
         removed = hooks_.erase_credentials && hooks_.erase_credentials();
         if (removed) {
             saved_.reset();
@@ -424,20 +550,89 @@ void ConnectionEngine::pause_auto_login() {
         if (policy_.active_kind() == OperationKind::automatic) cancel_locked(false);
         policy_.pause_by_user();
         emit(std::string(copy::text("event.paused")));
+        invalidate_early_locked();
     }
     flush();
 }
 
-void ConnectionEngine::resume_auto_login() {
+bool ConnectionEngine::resume_auto_login() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (read_only_) return;
-        recovery_write_blocked_ = false;
-        recovery_submission_pending_ = false;
-        policy_.resume();
+        if (read_only_ || sleeping_ || policy_.busy() || mode_ != MonitoringMode::recover ||
+            !saved_ || draft_ != *saved_ || recovery_write_blocked_ || recovery_write_failed_ ||
+            recovery_submission_pending_ || !policy_.resume()) return false;
+        if (recovery_initialized_ && !persist_recovery_locked()) {
+            policy_.pause_by_user();
+            pending_change_ = true;
+            return false;
+        }
         emit(std::string(copy::text("event.resumed")));
     }
     flush();
+    return true;
+}
+
+std::optional<std::string> ConnectionEngine::teaching_memory_token_locked() const {
+    if (!memory_ok_ || memory_unreadable_ || memory_write_failed_ || !requires_physical_binding_ ||
+        !authentication_route_ || multiple_physical_ || descriptors_.size() != 1) return std::nullopt;
+    const double wall = hooks_.wall_now();
+    if (!std::isfinite(wall)) return std::nullopt;
+    const auto& physical = authentication_route_->descriptor;
+    const auto matches = memory_.matching_ids({physical}, wall);
+    if (matches.size() != 1 || suppressed_.count(matches.front())) return std::nullopt;
+    for (const auto& record : memory_.records()) {
+        if (record.id != matches.front() || !record.proof_teaching || record.area != "teaching" ||
+            record.created > wall || record.verified > wall || wall >= record.verified + NetworkMemory::kExpirySeconds)
+            continue;
+        return sha256_hex("teachingTLS-v1/" + physical.kind + "/" + record.id + "/" +
+            std::to_string(std::floor(record.created)));
+    }
+    return std::nullopt;
+}
+
+bool ConnectionEngine::can_recheck_tls_locked() const {
+    if (!tls_hold_ || read_only_ || sleeping_ || mode_ != MonitoringMode::recover ||
+        policy_.holds().size() != 1 || policy_.holds().front().reason != HoldReason::security ||
+        policy_.holds().front().origin != HoldOrigin::global || recovery_submission_pending_ ||
+        recovery_write_failed_ || recovery_write_blocked_ || !saved_ || draft_ != *saved_ ||
+        tls_hold_->account != generation_ ||
+        multiple_physical_ || area_ == CampusArea::dormitory || !can_verify_campus_locked()) return false;
+    return teaching_memory_token_locked() == tls_hold_->memory;
+}
+
+bool ConnectionEngine::can_release_tls_locked() const {
+    if (!can_recheck_tls_locked() || !tls_hold_->verified_at ||
+        tls_hold_->context != campus_service_context_locked() ||
+        tls_hold_->discovery != discovery_revision_ || tls_hold_->draft != draft_revision_ ||
+        !last_discovery_ || last_discovery_->teaching != Discovery::confirmed ||
+        last_discovery_->issue != CampusVerificationIssue::none || conflicting_campus_hints_ ||
+        !last_routing_ || last_routing_->decision != RoutingDecision::selected ||
+        last_routing_->choice != CampusArea::teaching ||
+        required_campus_verification_locked() != Discovery::confirmed) return false;
+    const double age = now() - *tls_hold_->verified_at;
+    return age >= 0 && age < 300;
+}
+
+bool ConnectionEngine::release_tls_hold(const EngineSnapshot& before) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!before.can_release_tls || before.epoch != epoch_ || before.area != area_ ||
+            before.generation != generation_ || before.authentication_route != authentication_route_ ||
+            before.discovery_revision != discovery_revision_ || !can_release_tls_locked()) return false;
+        const auto previous = policy_.holds().front();
+        if (!policy_.remove_sole_security_hold()) return false;
+        if (recovery_initialized_ && !persist_recovery_locked()) {
+            policy_.add(previous);
+            tls_hold_->verified_at.reset();
+            pending_change_ = true;
+            return false;
+        }
+        tls_hold_.reset();
+        status_ = online_ ? EngineStatus::online : EngineStatus::idle;
+        emit(std::string(copy::text("event.resumed")));
+    }
+    flush();
+    return true;
 }
 
 bool ConnectionEngine::trust_current_network() {
@@ -455,9 +650,28 @@ bool ConnectionEngine::trust_current_network() {
     return trusted;
 }
 
+bool ConnectionEngine::revoke_current_trust(const EngineSnapshot& expected) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!expected.trusted || expected.busy || expected.read_only || expected.sleeping ||
+            !expected.network_available || read_only_ || policy_.busy() || sleeping_ ||
+            !policy_.authorized() || !policy_.available || !identity_ || !link_active_ ||
+            expected.epoch != epoch_ || expected.trust_revision != policy_.trust_revision() ||
+            expected.authentication_route != authentication_route_ || expected.mode != mode_ ||
+            expected.area != area_ || (requires_physical_binding_ && !authentication_route_)) return false;
+        policy_.revoke_authorization();
+        invalidate_early_locked();
+        invalidate_campus_service_locked();
+        emit(std::string(copy::text("event.trustRevoked")));
+    }
+    flush();
+    return true;
+}
+
 void ConnectionEngine::revoke_trust() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        invalidate_early_locked();
         if (policy_.busy()) cancel_locked(true);
         invalidate_campus_service_locked();
         if (policy_.authorized()) {
@@ -469,6 +683,7 @@ void ConnectionEngine::revoke_trust() {
 }
 
 void ConnectionEngine::reset_partial_episode_locked() {
+    invalidate_early_locked();
     consecutive_partial_ = 0;
     consecutive_transport_passes_ = 0;
     partial_attempt_used_ = false;
@@ -482,6 +697,11 @@ void ConnectionEngine::new_epoch_locked() {
     preserve_pending_submission_locked();
     reset_partial_episode_locked();
     epoch_ += 1;
+    active_check_id_ = 0;
+    completed_automatic_id_ = 0;
+    checked_at_.reset();
+    current_attempt_at_.reset();
+    current_verification_at_.reset();
     remembering_operation_.reset();
     campus_verification_operation_.reset();
     invalidate_campus_service_locked();
@@ -504,6 +724,7 @@ void ConnectionEngine::receive_path(const PathSnapshot& incoming) {
         std::set<std::string> physical_interfaces;
         for (const auto& candidate : incoming.physical_candidates) physical_interfaces.insert(candidate.interface_key);
         multiple_physical_ = physical_interfaces.size() > 1 || incoming.descriptors.size() > 1;
+        if (multiple_physical_ || path.constrained) invalidate_early_locked();
         const bool binding_requirement_changed = requires_physical_binding_ != incoming.requires_physical_binding;
         requires_physical_binding_ = incoming.requires_physical_binding;
         system_interfaces_ = incoming.interfaces;
@@ -609,40 +830,95 @@ void ConnectionEngine::set_sleeping(bool sleeping) {
     flush();
 }
 
-bool ConnectionEngine::connect() {
-    bool may;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        may = can_authenticate_locked(OperationKind::manual);
-    }
-    return run(OperationKind::manual, may, false);
+ConnectionEngine::ManualLoginContext ConnectionEngine::manual_login_context_locked() const {
+    return {epoch_, draft_revision_, generation_, memory_generation_, discovery_revision_, report_revision_, area_, mode_};
 }
 
-bool ConnectionEngine::check() { return run(OperationKind::manual, false, false); }
-
-bool ConnectionEngine::connect_even_if_online() {
-    bool may;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        may = can_authenticate_locked(OperationKind::manual);
-    }
-    return run(OperationKind::manual, may, true);
+ConnectionEngine::ManualLoginContext ConnectionEngine::manual_login_context() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return manual_login_context_locked();
 }
 
-bool ConnectionEngine::automatic_round() {
-    bool may;
+namespace {
+bool completed_preflight(const ConnectivityReport& report) {
+    const auto finished = [](const EndpointResult& item) {
+        return item.state != EndpointState::notCompleted && item.state != EndpointState::cancelled;
+    };
+    return report.mode == ProbeMode::complete && report.complete_result != CompleteCheckResult::cancelled &&
+           finished(report.apple) && finished(report.microsoft);
+}
+}
+
+bool repair_portal_prompt(CampusArea choice, const ConnectivityReport& report, bool bound) {
+    if (!bound || !completed_preflight(report) || !report.complete_partial() ||
+        report.apple.succeeded() == report.microsoft.succeeded()) return false;
+    const auto requires_login = [&](const EndpointResult& endpoint) {
+        if (endpoint.state != EndpointState::redirect || !endpoint.authentication_required || !endpoint.campus_area_hint)
+            return false;
+        const auto area = *endpoint.campus_area_hint == CampusPortalHint::teaching ? CampusArea::teaching : CampusArea::dormitory;
+        return choice == CampusArea::automatic || choice == area;
+    };
+    return requires_login(report.apple) || requires_login(report.microsoft);
+}
+
+bool EngineSnapshot::repair_only() const {
+    return recovery_repaired && holds.size() == 1 && holds.front().reason == HoldReason::security &&
+        holds.front().origin == HoldOrigin::global && !holds.front().area && !holds.front().generation && !holds.front().epoch;
+}
+
+bool EngineSnapshot::repair_login_allowed() const {
+    return repair_only() && !busy && !sleeping && !read_only && mode != MonitoringMode::observe &&
+        has_saved && draft_complete && !unsaved_changes && network_available && !needs_selection &&
+        !conflicting_campus_hints && !multiple_networks && !submission_pending && !recovery_write_failed &&
+        !recovery_unreadable && !cooldown_remaining;
+}
+
+bool EngineSnapshot::can_preflight_login(double now) const {
+    return !read_only && status == EngineStatus::online && online && has_saved && !unsaved_changes &&
+        draft_complete && mode != MonitoringMode::observe && !busy && !sleeping && !paused && holds.empty() &&
+        !submission_pending && !recovery_write_failed && !recovery_unreadable && !cooldown_remaining &&
+        !needs_selection && !conflicting_campus_hints && !multiple_networks && authentication_route && network_available &&
+        report_is_fresh(checked_at, now) && last_report && last_report->complete_partial() &&
+        completed_preflight(*last_report) && (!last_report->websites_deferred || !last_report->all_passed());
+}
+
+bool ConnectionEngine::connect(const ManualLoginContext& expected, LoginPurpose purpose, const std::function<bool()>& claim) {
+    const auto scope = purpose == LoginPurpose::preflight ? std::optional{ProbeMode::complete} : std::nullopt;
+    return run(OperationKind::manual, true, purpose, scope, &expected, claim);
+}
+
+bool ConnectionEngine::connect(const ManualLoginContext& expected, bool force, const std::function<bool()>& claim) {
+    return connect(expected, force ? LoginPurpose::forced : LoginPurpose::standard, claim);
+}
+
+bool ConnectionEngine::connect() { return run(OperationKind::manual, true, LoginPurpose::standard); }
+
+bool ConnectionEngine::check() { return run(OperationKind::manual, false, LoginPurpose::standard); }
+
+bool ConnectionEngine::check_complete() { return run(OperationKind::manual, false, LoginPurpose::standard, ProbeMode::complete); }
+
+bool ConnectionEngine::check_once(std::optional<ProbeMode> scope, const CheckRequest& request) {
+    return run(OperationKind::manual, false, LoginPurpose::standard, scope, nullptr, {}, &request);
+}
+
+bool ConnectionEngine::cancel_check(std::uint64_t id) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (mode_ == MonitoringMode::manual) return false;
-        may = can_authenticate_locked(OperationKind::automatic);
+        if (!id || active_check_id_ != id || policy_.active_kind() != OperationKind::manual) return false;
+        cancel_locked(true);
     }
-    return run(OperationKind::automatic, may, false);
+    flush();
+    return true;
 }
+
+bool ConnectionEngine::connect_even_if_online() { return run(OperationKind::manual, true, LoginPurpose::forced); }
+
+bool ConnectionEngine::automatic_round() { return run(OperationKind::automatic, true, LoginPurpose::standard); }
 
 void ConnectionEngine::cancel() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!policy_.busy()) return;
+        if (!policy_.busy()) { invalidate_early_locked(); return; }
         cancel_locked(true);
     }
     flush();
@@ -664,6 +940,7 @@ void ConnectionEngine::preserve_pending_submission_locked() {
 }
 
 void ConnectionEngine::cancel_locked(bool mark_cancelled) {
+    invalidate_early_locked();
     preserve_pending_submission_locked();
     token_.cancel();
     remembering_operation_.reset();
@@ -671,6 +948,8 @@ void ConnectionEngine::cancel_locked(bool mark_cancelled) {
     invalidate_campus_service_locked();
     credential_operation_.reset();
     policy_.cancel();
+    active_check_id_ = 0;
+    completed_automatic_id_ = 0;
     consecutive_partial_ = 0;
     consecutive_transport_passes_ = 0;
     if (status_ == EngineStatus::checking || status_ == EngineStatus::discovering)
@@ -685,11 +964,31 @@ bool ConnectionEngine::can_authenticate_locked(OperationKind kind) const {
     return mode_ != MonitoringMode::observe;
 }
 
-bool ConnectionEngine::run(OperationKind kind, bool may_authenticate, bool force) {
+bool ConnectionEngine::run(OperationKind kind, bool request_authentication, LoginPurpose purpose, std::optional<ProbeMode> check_mode,
+                           const ManualLoginContext* expected, const std::function<bool()>& claim,
+                           const CheckRequest* request) {
     ConnectionPolicy::Operation op;
+    bool may_authenticate = false;
+    std::uint64_t start_generation = 0;
     CancelToken token;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        // Decide permission under the same lock as admission, never from an earlier mode snapshot.
+        may_authenticate = request_authentication && can_authenticate_locked(kind);
+        if (recovery_repaired_ && may_authenticate)
+            may_authenticate = kind == OperationKind::manual && purpose == LoginPurpose::standard &&
+                snapshot_locked().repair_login_allowed();
+        if (request && (!request->id || request->epoch != epoch_ || sleeping_ || policy_.busy() ||
+                        !request->claim || !request->claim())) return false;
+        if (expected) {
+            if (*expected != manual_login_context_locked() || policy_.busy() || sleeping_ ||
+                (purpose == LoginPurpose::rememberNetwork && (!may_authenticate || !snapshot_locked().can_login_and_remember)) ||
+                (purpose == LoginPurpose::forced && (!offer_forced_login_ || !report_is_fresh(checked_at_, hooks_.wall_now()))) ||
+                (purpose == LoginPurpose::preflight && !snapshot_locked().can_preflight_login(hooks_.wall_now())) ||
+                !claim || !claim()) return false;
+            may_authenticate = may_authenticate && (policy_.holds().empty() || recovery_repaired_) &&
+                               !cooldown_remaining_locked() && !recovery_submission_pending_;
+        }
         if (kind == OperationKind::manual && policy_.active_kind() == OperationKind::automatic) {
             if (status_ != EngineStatus::checking) return false;
             cancel_locked(false); // Only preempt a credential-free probe, never a submission.
@@ -697,6 +996,10 @@ bool ConnectionEngine::run(OperationKind kind, bool may_authenticate, bool force
         const auto begun = policy_.begin(kind);
         if (!begun) return false;
         op = *begun;
+        active_check_id_ = request ? request->id : 0;
+        manual_recheck_ = fast_recheck_ = false;
+        completed_automatic_id_ = 0;
+        start_generation = generation_;
         token_ = token;
         conflicting_campus_hints_ = false;
         offer_forced_login_ = false;
@@ -705,11 +1008,12 @@ bool ConnectionEngine::run(OperationKind kind, bool may_authenticate, bool force
     }
     flush();
     try {
-        perform(op, token, may_authenticate, force);
+        perform(op, token, may_authenticate, purpose, check_mode, expected);
     } catch (...) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (policy_.owns(op)) {
+                invalidate_early_locked();
                 if (credential_operation_ == op.id && recovery_submission_pending_) {
                     preserve_pending_submission_locked();
                     status_ = EngineStatus::uncertain;
@@ -728,7 +1032,13 @@ bool ConnectionEngine::run(OperationKind kind, bool may_authenticate, bool force
     }
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (policy_.finish(op)) pending_change_ = true;
+        if (policy_.finish(op)) {
+            active_check_id_ = 0;
+            if (op.kind == OperationKind::automatic && generation_ == start_generation &&
+                mode_ == MonitoringMode::recover && status_ != EngineStatus::cancelled)
+                completed_automatic_id_ = op.id;
+            pending_change_ = true;
+        }
         if (credential_operation_ == op.id) credential_operation_.reset();
         if (automatic_campus_verification_operation_ == op.id) {
             automatic_campus_verification_operation_.reset();
@@ -740,8 +1050,58 @@ bool ConnectionEngine::run(OperationKind kind, bool may_authenticate, bool force
     return true;
 }
 
+void ConnectionEngine::invalidate_early_locked() {
+    ++recovery_revision_;
+    early_.reset();
+    manual_recheck_ = fast_recheck_ = false;
+}
+
+bool ConnectionEngine::fast_recheck_allowed_locked() const {
+    return can_authenticate_locked(OperationKind::automatic) && saved_ && !sleeping_ && !constrained_ &&
+        policy_.available && policy_.foreground && !policy_.failures() && policy_.holds().empty() &&
+        !recovery_submission_pending_ && !recovery_repaired_ && !recovery_write_blocked_ && !recovery_write_failed_ &&
+        !memory_write_failed_ && !preparation_retry_ && !multiple_physical_ && descriptors_.size() == 1 &&
+        authentication_scope_locked() && (policy_.authorized() || memory_level_ == MatchLevel::strong || memory_level_ == MatchLevel::medium);
+}
+
+bool ConnectionEngine::matches_success_locked(const EarlyRecovery& success) const {
+    return success.revision == recovery_revision_ && success.credentials == generation_ &&
+        success.draft == draft_revision_ && success.trust == policy_.trust_revision() &&
+        success.context == campus_service_context_locked() && success.record == memory_record_ &&
+        fast_recheck_allowed_locked() && draft_ == *saved_ && !success.record.empty() &&
+        remembered_entry_locked() == success.target && !tls_hold_ && !campus_verification_failed_;
+}
+
+bool ConnectionEngine::observe_early_locked(const ConnectivityReport& report, bool automatic) {
+    if (!early_) return false;
+    const double time = now();
+    if (!policy_.cooling_down(time) || time < early_->success_at || !matches_success_locked(*early_)) {
+        early_.reset();
+        return false;
+    }
+    if (report.complete_result == CompleteCheckResult::cancelled ||
+        report.apple.state == EndpointState::cancelled || report.microsoft.state == EndpointState::cancelled) {
+        invalidate_early_locked();
+        return false;
+    }
+    if (!automatic || !matches_lost_session(report, early_->target)) {
+        early_->last_signal.reset();
+        return false;
+    }
+    auto& last = early_->last_signal;
+    if (!last || time < *last || time - *last > 20) {
+        last = time;
+        return false;
+    }
+    const bool ready = time - *last >= 1 && time - early_->success_at >= 10;
+    last = time; // Bound discovery time from the latest observation.
+    return ready;
+}
+
 void ConnectionEngine::accept_report_locked(const ConnectivityReport& report) {
+    ++report_revision_;
     last_report_ = report;
+    checked_at_ = hooks_.wall_now();
     // A new candidate observation must not inherit a previous service-only
     // confirmation. Authentication still obtains its own fresh discovery below.
     if (physical_hint(report.apple) || physical_hint(report.microsoft)) confirmed_campus_service_.reset();
@@ -780,16 +1140,29 @@ std::optional<std::uint64_t> ConnectionEngine::generation_for(const Credentials&
     return std::nullopt;
 }
 
-void ConnectionEngine::perform(const ConnectionPolicy::Operation& op, const CancelToken& token, bool may_authenticate, bool force) {
+void ConnectionEngine::perform(const ConnectionPolicy::Operation& op, const CancelToken& token, bool may_authenticate, LoginPurpose purpose,
+                               std::optional<ProbeMode> check_mode, const ManualLoginContext* expected) {
     const OperationKind kind = op.kind;
+    const bool remember = purpose == LoginPurpose::rememberNetwork;
+    const bool force = purpose == LoginPurpose::forced;
+    const bool preflight = purpose == LoginPurpose::preflight;
+    bool repairing = false;
+    const bool automatic = kind == OperationKind::automatic;
+    const bool read_only_check = !automatic && !may_authenticate;
     CampusArea area;
     std::optional<Credentials> credentials;
     ProbeMode probe_mode;
     std::uint64_t memory_gen;
     std::optional<physical::Route> expected_route;
+    // The preflight publishes a new report. It must never renew consent for the original one.
+    std::optional<double> confirmed_at;
+    const auto expired = [&] { return (force || preflight) && expected && !report_is_fresh(confirmed_at, hooks_.wall_now()); };
     bool bound = false, prioritized = false, awaiting_submission_proof = false, prefer_teaching = false, prefer_dormitory = false, session_audit = false, preparation_pending = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (!policy_.owns(op) || token.cancelled()) return;
+        confirmed_at = checked_at_;
+        if (expected && (*expected != manual_login_context_locked() || expired())) { status_ = EngineStatus::cancelled; return; }
         memory_gen = memory_generation_;
         refresh_memory_locked();
         area = area_;
@@ -801,15 +1174,18 @@ void ConnectionEngine::perform(const ConnectionPolicy::Operation& op, const Canc
         bound = requires_physical_binding_ && authentication_route_.has_value();
         expected_route = authentication_route_;
         if (requires_physical_binding_ && !bound) { status_ = EngineStatus::unconfirmed; return; }
-        if (kind == OperationKind::automatic && full_check_pending_ && probe_mode_ == ProbeMode::complete) may_authenticate = false;
+        if (automatic && full_check_pending_ && probe_mode_ == ProbeMode::complete) may_authenticate = false;
         prioritized = kind == OperationKind::automatic && !awaiting_submission_proof && can_prioritize_recovery_locked();
-        session_audit = kind == OperationKind::automatic && may_authenticate && bound && saved_ &&
+        session_audit = automatic && may_authenticate && bound && saved_ &&
             probe_mode_ == ProbeMode::quick && !paused_locked() &&
             (memory_level_ == MatchLevel::medium || memory_level_ == MatchLevel::strong || policy_.authorized()) &&
-            session_audit_after_ && now() >= *session_audit_after_;
+            ((session_audit_after_ && now() >= *session_audit_after_) ||
+             (early_ && policy_.cooling_down(now()) && matches_success_locked(*early_)));
         preparation_pending = kind == OperationKind::automatic && may_authenticate && bound && preparation_retry_ &&
             preparation_retry_current_locked(preparation_retry_->target);
-        probe_mode = awaiting_submission_proof || session_audit || preparation_pending ? ProbeMode::complete : prioritized ? ProbeMode::quick : probe_mode_;
+        repairing = recovery_repaired_ && may_authenticate && kind == OperationKind::manual;
+        probe_mode = repairing || awaiting_submission_proof || session_audit || preparation_pending ? ProbeMode::complete :
+            prioritized ? ProbeMode::quick : check_mode.value_or(probe_mode_);
         const auto remembered_entry = remembered_entry_locked();
         prefer_teaching = remembered_entry == CampusArea::teaching;
         prefer_dormitory = remembered_entry == CampusArea::dormitory;
@@ -819,7 +1195,11 @@ void ConnectionEngine::perform(const ConnectionPolicy::Operation& op, const Canc
 
     if (!service_.set_expected_physical_route(expected_route)) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (policy_.owns(op)) { status_ = EngineStatus::unconfirmed; pending_change_ = true; }
+        if (policy_.owns(op)) {
+            invalidate_early_locked();
+            status_ = EngineStatus::unconfirmed;
+            pending_change_ = true;
+        }
         return;
     }
     if (token.cancelled()) return;
@@ -841,6 +1221,8 @@ void ConnectionEngine::perform(const ConnectionPolicy::Operation& op, const Canc
     lock.lock();
     if (!policy_.owns(op)) return;
 
+    may_authenticate = may_authenticate && can_authenticate_locked(kind) && !expired() &&
+        (!(preflight || repairing) || (completed_preflight(report) && !report.websites_deferred));
     const bool campus_redirect = bound && (physical_hint(report.apple) || physical_hint(report.microsoft));
     const bool authentication_required = bound &&
         ((physical_hint(report.apple) && report.apple.authentication_required) ||
@@ -854,19 +1236,30 @@ void ConnectionEngine::perform(const ConnectionPolicy::Operation& op, const Canc
             session_audit_after_ = partial_attempt_used_ && consecutive_transport_passes_ == 1
                 ? now() : now() + kSessionAuditSeconds;
     }
+    const bool early_pair = observe_early_locked(report, automatic);
+    const bool prompt = needs_fast_recheck(report) && fast_recheck_allowed_locked() && !cooldown_remaining_locked();
+    manual_recheck_ = read_only_check && prompt;
+    fast_recheck_ = automatic && prompt && (report.online() ? consecutive_partial_ == 0 : !policy_.consecutive_probe_failures());
     const bool partial = kind == OperationKind::automatic && bound
         ? authentication_required : report.recoverable_partial();
     consecutive_partial_ = kind == OperationKind::automatic && partial ? std::min(2, consecutive_partial_ + 1) : 0;
     const bool automatic_partial = kind == OperationKind::automatic && partial &&
-        consecutive_partial_ >= 2 && !partial_attempt_used_;
-    const bool manual_partial = kind == OperationKind::manual && partial && may_authenticate;
+        consecutive_partial_ >= 2 && (!partial_attempt_used_ || early_pair);
+    const bool manual_partial = kind == OperationKind::manual && may_authenticate &&
+        (repairing ? repair_portal_prompt(area, report, bound) : partial);
+    if (remember && (report.complete_result == CompleteCheckResult::cancelled ||
+        report.apple.state == EndpointState::cancelled || report.microsoft.state == EndpointState::cancelled)) {
+        status_ = EngineStatus::cancelled;
+        return;
+    }
     if (report.online()) {
         if (kind == OperationKind::automatic) policy_.observe_probe(true);
         else policy_.reset_probe_history();
         // A single success in a complete partial report cannot resolve an uncertain submission.
         set_online_locked(bound ? report.complete_base_passed() : report.complete_all_passed());
-        if (!(force && kind == OperationKind::manual && may_authenticate) && !automatic_partial && !manual_partial) {
-            offer_forced_login_ = kind == OperationKind::manual && may_authenticate && credentials.has_value();
+        if ((remember && !authentication_required) ||
+            (!(force && kind == OperationKind::manual && may_authenticate) && !automatic_partial && !manual_partial)) {
+            offer_forced_login_ = !preflight && kind == OperationKind::manual && may_authenticate && credentials.has_value();
             const auto healthy_endpoint = [&](const EndpointResult& endpoint) {
                 return endpoint.succeeded() || (report.mode == ProbeMode::quick && endpoint.state == EndpointState::notCompleted);
             };
@@ -889,11 +1282,13 @@ void ConnectionEngine::perform(const ConnectionPolicy::Operation& op, const Canc
     }
 
     if (!may_authenticate) return;
+    if (expected && expected->draft != draft_revision_) { status_ = EngineStatus::cancelled; return; }
     if (!credentials) { status_ = EngineStatus::needsAccount; return; }
     const auto gen = generation_for(*credentials);
+    const bool early_attempt = automatic && early_pair && cooldown_remaining_locked().has_value();
     if (kind == OperationKind::automatic) {
         if (paused_locked()) { status_ = EngineStatus::paused; return; }
-        if (cooldown_remaining_locked().has_value()) { status_ = EngineStatus::coolingDown; return; }
+        if (!early_attempt && cooldown_remaining_locked()) { status_ = EngineStatus::coolingDown; return; }
         if (!automatic_partial && policy_.consecutive_probe_failures() < 2) { status_ = EngineStatus::confirming; return; }
     }
 
@@ -908,7 +1303,7 @@ void ConnectionEngine::perform(const ConnectionPolicy::Operation& op, const Canc
         return;
     }
     CampusDiscovery discovery{Discovery::confirmed, Discovery::confirmed};
-    const bool needs_discovery = kind == OperationKind::automatic || area == CampusArea::automatic;
+    const bool needs_discovery = remember || repairing || preflight || kind == OperationKind::automatic || area == CampusArea::automatic;
     if (needs_discovery) {
         start_discovery_locked();
         status_ = EngineStatus::discovering;
@@ -919,11 +1314,26 @@ void ConnectionEngine::perform(const ConnectionPolicy::Operation& op, const Canc
         lock.lock();
         if (!policy_.owns(op) || token.cancelled() || expected_route != authentication_route_ || memory_gen != memory_generation_) return;
         last_discovery_ = discovery;
+        current_verification_at_ = hooks_.wall_now();
         refresh_memory_locked();
-        if (memory_verdict(dormitory_memory_level_, discovery, memory_ambiguous_locked()) == MemoryVerdict::authorized)
+        if (!preflight && !early_attempt && memory_verdict(dormitory_memory_level_, discovery, memory_ambiguous_locked()) == MemoryVerdict::authorized)
             touch_memory_locked(discovery.dormitory == Discovery::confirmed ? CampusArea::dormitory : CampusArea::teaching);
     }
 
+    // Callbacks can change credentials or cancel the operation. Run them before
+    // final admission so no pending marker is reserved for a withdrawn request.
+    status_ = EngineStatus::discovering;
+    pending_change_ = true;
+    lock.unlock();
+    flush();
+    lock.lock();
+    if (!policy_.owns(op) || token.cancelled()) return;
+    if (!can_authenticate_locked(kind) || expected_route != authentication_route_ || memory_gen != memory_generation_ ||
+        (kind == OperationKind::automatic && gen != generation_)) {
+        status_ = EngineStatus::cancelled;
+        return;
+    }
+    refresh_memory_locked();
     const auto remembered_entry = remembered_entry_locked();
     prefer_teaching = remembered_entry == CampusArea::teaching;
     prefer_dormitory = remembered_entry == CampusArea::dormitory;
@@ -935,12 +1345,41 @@ void ConnectionEngine::perform(const ConnectionPolicy::Operation& op, const Canc
     const auto routing = resolve_campus_routing(area, report, discovery, bound, prefer_teaching, prefer_dormitory);
     record_routing_locked(area, report, discovery, routing);
     if (routing.decision != RoutingDecision::selected) {
+        if (early_attempt) invalidate_early_locked();
         conflicting_campus_hints_ = routing.decision == RoutingDecision::conflictingHints;
         status_ = EngineStatus::unconfirmed;
         pending_change_ = true;
         return;
     }
-    if (needs_discovery && verified_scope_locked(area, report, discovery, bound, prefer_teaching, prefer_dormitory)) {
+    const auto verified = needs_discovery
+        ? verified_scope_locked(area, report, discovery, bound, prefer_teaching, prefer_dormitory) : std::nullopt;
+    if (early_attempt && (!early_ || verified != early_->target || routing.choice != early_->target ||
+        discovery.issue != CampusVerificationIssue::none ||
+        (discovery.teaching_client_bound && early_->target != CampusArea::teaching))) {
+        invalidate_early_locked();
+        status_ = EngineStatus::unconfirmed;
+        return;
+    }
+    if (remember) {
+        const auto conflicts = [&](const EndpointResult& endpoint) {
+            const auto hint = physical_hint(endpoint);
+            return hint && (*hint == CampusPortalHint::teaching) != (routing.choice == CampusArea::teaching);
+        };
+        if (!expected || !bound || !new_network_locked() || !verified || verified != routing.choice ||
+            discovery.issue != CampusVerificationIssue::none || conflicts(report.apple) || conflicts(report.microsoft) ||
+            (discovery.teaching_client_bound && routing.choice != CampusArea::teaching)) {
+            campus_verification_failed_ = true;
+            status_ = EngineStatus::unconfirmed;
+            return;
+        }
+    }
+    if ((repairing || preflight) && (expired() || verified != routing.choice)) {
+        campus_verification_failed_ = !verified;
+        status_ = verified ? EngineStatus::cancelled : EngineStatus::unconfirmed;
+        pending_change_ = true;
+        return;
+    }
+    if (verified) {
         confirmed_campus_service_ = CampusServiceConfirmation{campus_service_context_locked(), now() + kCampusServiceRefreshSeconds};
         campus_service_retry_.reset();
     }
@@ -953,7 +1392,19 @@ void ConnectionEngine::perform(const ConnectionPolicy::Operation& op, const Canc
     }
 
     // A forget / revoke while this round was in flight must not be overtaken by its stale plan.
-    if (memory_gen != memory_generation_) { status_ = EngineStatus::cancelled; return; }
+    if (memory_gen != memory_generation_ || (expected && (expected->draft != draft_revision_ ||
+        expected->account != generation_ || expected->mode != mode_ || expired()))) { status_ = EngineStatus::cancelled; return; }
+    if (recovery_repaired_) {
+        if (!repairing || kind != OperationKind::manual || purpose != LoginPurpose::standard || gen != generation_ ||
+            !snapshot_locked().repair_only() || recovery_submission_pending_ || cooldown_remaining_locked()) {
+            status_ = EngineStatus::paused;
+            return;
+        }
+    } else if (expected && (!policy_.holds().empty() || recovery_submission_pending_)) {
+        status_ = EngineStatus::paused;
+        return;
+    }
+    if (expected && cooldown_remaining_locked()) { status_ = EngineStatus::coolingDown; return; }
     CampusArea target = decision.target;
     if (kind == OperationKind::automatic && bound && preparation_retry_current_locked(target) && now() < preparation_retry_->after) {
         status_ = EngineStatus::unavailable;
@@ -964,10 +1415,38 @@ void ConnectionEngine::perform(const ConnectionPolicy::Operation& op, const Canc
     const auto previous_deadline_wall = recovery_deadline_wall_;
     const bool previous_submission_pending = recovery_submission_pending_;
     const bool previous_partial_attempt = partial_attempt_used_;
+    if (recovery_write_blocked_ || recovery_write_failed_) {
+        status_ = online_ ? EngineStatus::online : EngineStatus::offline;
+        return;
+    }
+    // Revalidate after discovery and callbacks. An early attempt spends the entire
+    // opportunity even if preparation fails, and cannot seed another one.
+    if (early_attempt && (!early_ || !early_->last_signal || target != early_->target ||
+        !matches_success_locked(*early_) || reservation_started < *early_->last_signal || reservation_started - *early_->last_signal > 20 ||
+        reservation_started - early_->success_at < 10 || !matches_lost_session(report, target))) {
+        invalidate_early_locked();
+        status_ = EngineStatus::cancelled;
+        return;
+    }
+    const bool ordinary = !early_attempt && !repairing && purpose == LoginPurpose::standard &&
+        !policy_.cooling_down(reservation_started) && gen == generation_ && fast_recheck_allowed_locked() &&
+        draft_ == *saved_ && !memory_record_.empty() && !tls_hold_;
+    invalidate_early_locked();
+    const auto revision = recovery_revision_;
+    const auto draft = draft_revision_;
     policy_.attempt_started(reservation_started);
     recovery_deadline_wall_ = hooks_.wall_now() + 90;
     recovery_submission_pending_ = true;
-    if (!persist_recovery_locked(true)) { status_ = EngineStatus::security; return; }
+    if (!persist_recovery_locked(true) || expired()) {
+        // Transport has not been entered. A later storage retry must preserve any
+        // earlier unresolved submission without inventing one for this round.
+        policy_.restore_cooldown_state(previous_cooldown);
+        recovery_deadline_wall_ = previous_deadline_wall;
+        recovery_submission_pending_ = previous_submission_pending;
+        status_ = online_ ? EngineStatus::online : EngineStatus::offline;
+        pending_change_ = true;
+        return;
+    }
     // Reserve the sustained-partial budget before invoking the transport. Restore
     // only a definitely-unsent preparation failure; uncertain results keep it spent.
     partial_attempt_used_ = true;
@@ -976,12 +1455,12 @@ void ConnectionEngine::perform(const ConnectionPolicy::Operation& op, const Canc
     credential_operation_ = op.id;
     pending_change_ = true;
     lock.unlock();
-    flush();
+    if (token.cancelled()) return;
     LoginAttempt attempt = service_.attempt_with_requirements(*credentials, target, token, routing.require_client_config);
     lock.lock();
     if (!policy_.owns(op)) return;
 
-    if ((attempt.outcome == Outcome::unavailable || attempt.outcome == Outcome::challengeRefused) &&
+    if (!remember && !early_attempt && (attempt.outcome == Outcome::unavailable || attempt.outcome == Outcome::challengeRefused) &&
         !attempt.credential_submission_started && target == CampusArea::teaching && area == CampusArea::automatic && routing.allow_unsent_fallback) {
         lock.unlock();
         const CampusDiscovery again = service_.discover(CampusArea::dormitory, token);
@@ -989,7 +1468,10 @@ void ConnectionEngine::perform(const ConnectionPolicy::Operation& op, const Canc
         if (!policy_.owns(op)) return;
         const bool manual = kind == OperationKind::manual;
         const bool again_remembered = memory_verdict(dormitory_memory_level_, again, memory_ambiguous_locked()) == MemoryVerdict::authorized;
-        if (memory_gen == memory_generation_ &&
+        const bool current = !expected || (expected->draft == draft_revision_ && expected->account == generation_ &&
+            expected->mode == mode_ && policy_.holds().empty() && !expired());
+        if (current && can_authenticate_locked(kind) && expected_route == authentication_route_ &&
+            memory_gen == memory_generation_ && !token.cancelled() &&
             ((again.teaching == Discovery::confirmed && again.dormitory == Discovery::confirmed) || again_remembered) &&
             (manual || policy_.authorized() || again_remembered) &&
             (manual || policy_.blocking(CampusArea::dormitory, gen, epoch_) == nullptr)) {
@@ -1029,6 +1511,14 @@ void ConnectionEngine::perform(const ConnectionPolicy::Operation& op, const Canc
     handle_attempt_locked(kind, target, gen, attempt);
     if (attempt.outcome != Outcome::success) return;
 
+    std::optional<EarlyRecovery> candidate;
+    if (ordinary && target == decision.target && attempt.credential_submission_started && !attempt.campus_tls_failure &&
+        gen == generation_ && memory_gen == memory_generation_ && draft == draft_revision_ && revision == recovery_revision_) {
+        candidate = EarlyRecovery{campus_service_context_locked(), target, memory_record_, generation_, draft,
+                                  policy_.trust_revision(), revision, now(), std::nullopt};
+    }
+
+    bool enroll = remember && attempt.credential_submission_started && !attempt.campus_tls_failure;
     // Read-only verification: at most three probes, never another submission.
     const double delays[] = {0, 2, 5};
     for (const double delay : delays) {
@@ -1051,6 +1541,22 @@ void ConnectionEngine::perform(const ConnectionPolicy::Operation& op, const Canc
         if (hooks_.report) hooks_.report(verify);
         lock.lock();
         if (!policy_.owns(op)) return;
+        if (enroll && verify.online() && !verify.apple.authentication_required && !verify.microsoft.authentication_required &&
+            !physical_hint(verify.apple) && !physical_hint(verify.microsoft) &&
+            verify.apple.state != EndpointState::cancelled && verify.microsoft.state != EndpointState::cancelled &&
+            verify.complete_result != CompleteCheckResult::cancelled &&
+            !token.cancelled() && expected && expected->epoch == epoch_ && expected->account == generation_ &&
+            expected->draft == draft_revision_ && expected->mode == mode_ && area == area_ &&
+            memory_gen == memory_generation_ && expected_route == authentication_route_ && revision == recovery_revision_ &&
+            !recovery_write_blocked_ && !recovery_write_failed_ && policy_.holds().empty() && new_network_locked()) {
+            enroll = false;
+            remember_verified_locked(target, {});
+        }
+        if (verify.complete_base_passed() && !verify.apple.authentication_required &&
+            !verify.microsoft.authentication_required && !token.cancelled()) {
+            if (automatic && attempt.credential_submission_started) verified_recovery_id_ = op.id;
+            if (candidate && matches_success_locked(*candidate)) early_ = std::move(candidate);
+        }
         if (verify.online() && ((bound && verify.complete_base_passed()) || !verify.complete_partial())) return;
     }
     if (last_report_ && last_report_->complete_partial()) {
@@ -1064,10 +1570,12 @@ void ConnectionEngine::perform(const ConnectionPolicy::Operation& op, const Canc
 void ConnectionEngine::handle_attempt_locked(OperationKind kind, CampusArea target, std::optional<std::uint64_t> gen,
                                              const LoginAttempt& attempt) {
     last_attempt_ = attempt;
+    current_attempt_at_ = hooks_.wall_now();
     pending_change_ = true;
     if (attempt.outcome == Outcome::success) {
         last_success_area_ = target;
         const auto released = policy_.record_success(target, gen, epoch_);
+        if (recovery_repaired_ && kind == OperationKind::manual && gen && !released.empty()) recovery_repaired_ = false;
         policy_.accepted(now(), authentication_scope_locked());
         policy_.reset_failures();
         emit(std::string(copy::text(target == CampusArea::dormitory ? "event.succeededDormitory" : "event.succeededTeaching")));
@@ -1080,6 +1588,17 @@ void ConnectionEngine::handle_attempt_locked(OperationKind kind, CampusArea targ
         preserve_pending_submission_locked();
         status_ = EngineStatus::cancelled;
         return;
+    }
+    if (attempt.outcome == Outcome::security) {
+        if (recovery_repaired_) {
+            policy_.remove_sole_security_hold();
+            recovery_repaired_ = false;
+        }
+        tls_hold_.reset();
+        if (attempt.error == PortalError::tls && attempt.campus_tls_failure && !attempt.credential_submission_started &&
+            target == CampusArea::teaching && gen == generation_ && saved_ && policy_.holds().empty()) {
+            if (const auto memory = teaching_memory_token_locked()) tls_hold_ = TlsHold{*memory, generation_};
+        }
     }
     const auto hold = policy_.record_failure(area_ == CampusArea::automatic, target, gen, epoch_, attempt);
     switch (attempt.outcome) {
@@ -1104,6 +1623,7 @@ void ConnectionEngine::handle_attempt_locked(OperationKind kind, CampusArea targ
 
 bool ConnectionEngine::paused_locked() const {
     if (mode_ != MonitoringMode::recover || !saved_) return false;
+    if (recovery_write_blocked_ || recovery_write_failed_) return true;
     const std::optional<std::uint64_t> gen = generation_;
     if (policy_.global_hold(gen, epoch_)) return true;
     if (area_ == CampusArea::automatic)
@@ -1113,6 +1633,7 @@ bool ConnectionEngine::paused_locked() const {
 
 std::optional<HoldReason> ConnectionEngine::pause_reason_locked() const {
     if (!paused_locked()) return std::nullopt;
+    if (recovery_write_blocked_ || recovery_write_failed_) return HoldReason::security;
     const std::optional<std::uint64_t> gen = generation_;
     if (const Hold* h = policy_.global_hold(gen, epoch_)) return h->reason;
     const CampusArea probe = area_ == CampusArea::automatic ? CampusArea::teaching : area_;
@@ -1167,6 +1688,7 @@ bool ConnectionEngine::automatic_campus_verification_eligible_locked() const {
 }
 
 void ConnectionEngine::invalidate_campus_service_locked() {
+    if (tls_hold_) tls_hold_->verified_at.reset();
     automatic_campus_verification_operation_.reset();
     confirmed_campus_service_.reset();
     campus_service_retry_.reset();
@@ -1213,6 +1735,7 @@ void ConnectionEngine::confirm_remembered_campus_service(const ConnectionPolicy:
         if (automatic_campus_verification_operation_ != op.id || !policy_.owns(op) || token.cancelled() ||
             context != campus_service_context_locked() || !automatic_campus_verification_eligible_locked()) return;
         last_discovery_ = discovery;
+        current_verification_at_ = hooks_.wall_now();
         record_routing_locked(context.area, report, discovery,
             resolve_campus_routing(context.area, report, discovery, context.route.has_value(), prefer_teaching, prefer_dormitory));
         const bool confirmed = verified_scope_locked(context.area, report, discovery, context.route.has_value(), prefer_teaching, prefer_dormitory).has_value();
@@ -1303,6 +1826,11 @@ Discovery ConnectionEngine::required_campus_verification_locked() const {
 std::optional<CampusArea> ConnectionEngine::verified_scope_locked(CampusArea choice, const ConnectivityReport& report,
                                                                  const CampusDiscovery& discovery, bool bound, bool prefer_teaching, bool prefer_dormitory) const {
     const auto routing = resolve_campus_routing(choice, report, discovery, bound, prefer_teaching, prefer_dormitory);
+    // Automatic denotes coverage of both services without a preferred login entry.
+    // Authentication still requires a selected route before it reaches this helper.
+    if (routing.decision == RoutingDecision::needsSelection && discovery.issue == CampusVerificationIssue::none &&
+        choice == CampusArea::automatic && bound && discovery.teaching == Discovery::confirmed &&
+        discovery.dormitory == Discovery::confirmed) return CampusArea::automatic;
     if (routing.decision != RoutingDecision::selected) return std::nullopt;
     const auto target = routing.choice;
     if (discovery.teaching != Discovery::confirmed) return std::nullopt;
@@ -1311,15 +1839,30 @@ std::optional<CampusArea> ConnectionEngine::verified_scope_locked(CampusArea cho
     return target == CampusArea::automatic ? std::optional<CampusArea>(CampusArea::teaching) : std::nullopt;
 }
 
+std::optional<double> ConnectionEngine::checked_at() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return checked_at_;
+}
+
 EngineSnapshot ConnectionEngine::snapshot() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    return snapshot_locked();
+}
+
+EngineSnapshot ConnectionEngine::snapshot_locked() const {
     EngineSnapshot s;
     s.status = status_;
     if (last_report_) s.diagnosis = last_report_->diagnosis();
     s.last_report = last_report_;
+    s.checked_at = checked_at_;
+    s.report_revision = report_revision_;
+    if (manual_recheck_ && !policy_.busy() && fast_recheck_allowed_locked() && !cooldown_remaining_locked())
+        s.manual_recheck_seconds = 1;
     s.online = online_;
     s.busy = policy_.busy();
     s.busy_kind = policy_.active_kind();
+    s.completed_automatic_id = completed_automatic_id_;
+    s.automatic_recovery_verified = completed_automatic_id_ && completed_automatic_id_ == verified_recovery_id_;
     s.mode = mode_;
     s.area = area_;
     s.probe_mode = probe_mode_;
@@ -1334,6 +1877,7 @@ EngineSnapshot ConnectionEngine::snapshot() const {
     s.holds = policy_.holds();
     s.cooldown_remaining = cooldown_remaining_locked();
     s.trusted = policy_.authorized();
+    s.trust_revision = policy_.trust_revision();
     s.multiple_networks = descriptors_.size() > 1;
     s.can_trust = !read_only_ && policy_.available && identity_.has_value() && link_active_ && !policy_.authorized() && !s.multiple_networks
         && (!requires_physical_binding_ || authentication_route_.has_value());
@@ -1344,10 +1888,17 @@ EngineSnapshot ConnectionEngine::snapshot() const {
     s.interfaces = interfaces_;
     s.authentication_route = authentication_route_;
     s.system_interfaces = system_interfaces_;
-    s.offer_forced_login = offer_forced_login_;
+    s.offer_forced_login = offer_forced_login_ && report_is_fresh(checked_at_, hooks_.wall_now());
     s.last_attempt = last_attempt_;
     s.last_success_area = last_success_area_;
     s.last_discovery = last_discovery_;
+    s.current_attempt_at = current_attempt_at_;
+    if (last_discovery_) s.current_verification_at = current_verification_at_;
+    s.recovery_write_failed = recovery_write_failed_ || recovery_write_blocked_;
+    s.recovery_unreadable = recovery_write_blocked_;
+    s.recovery_repairable = recovery_repairable_;
+    s.recovery_repaired = recovery_repaired_;
+    s.submission_pending = recovery_submission_pending_;
     s.next_check_seconds = next_check_delay_locked();
     s.epoch = epoch_;
     if (saved_) s.generation = generation_;
@@ -1358,12 +1909,16 @@ EngineSnapshot ConnectionEngine::snapshot() const {
         (!requires_physical_binding_ && area_ == CampusArea::teaching);
     s.required_campus_verification = required_campus_verification_locked();
     s.required_campus_confirmed = s.required_campus_verification == Discovery::confirmed;
+    s.dormitory_required = needs_dormitory_eligibility_locked();
     const auto routing = current_routing_locked();
-    s.needs_selection = routing && routing->decision == RoutingDecision::needsSelection &&
-        !(online_ && last_report_ && last_report_->complete_base_passed());
+    s.needs_selection = routing && routing->decision == RoutingDecision::needsSelection && !online_;
     s.discovery_revision = discovery_revision_;
     s.remember_blocker = remember_blocker_locked();
     s.can_remember = !policy_.busy() && s.remember_blocker.empty();
+    s.can_login_and_remember = s.can_remember && !s.remembered && !s.needs_selection && !conflicting_campus_hints_ &&
+        can_authenticate_locked(OperationKind::manual) && !recovery_repaired_ && !recovery_submission_pending_ &&
+        !recovery_write_blocked_ && !recovery_write_failed_ && policy_.holds().empty() &&
+        !cooldown_remaining_locked() && new_network_locked();
     s.verifying_memory = remembering_operation_.has_value();
     s.auto_verifying_campus = automatic_campus_verification_operation_.has_value();
     s.verifying_campus = campus_verification_operation_.has_value() || s.auto_verifying_campus;
@@ -1371,6 +1926,8 @@ EngineSnapshot ConnectionEngine::snapshot() const {
         campus_service_retry_ && campus_service_retry_->context == campus_service_context_locked();
     s.automatic_campus_verification_pending = s.automatic_campus_verification_failed;
     s.can_verify_campus = can_verify_campus_locked();
+    s.can_recheck_tls = can_recheck_tls_locked();
+    s.can_release_tls = s.can_recheck_tls && can_release_tls_locked();
     s.conflicting_campus_hints = conflicting_campus_hints_;
     s.memory_count = static_cast<std::size_t>(std::count_if(memory_.records().begin(), memory_.records().end(),
         [&](const MemoryRecord& record) { return !suppressed_.count(record.id); }));
@@ -1418,6 +1975,9 @@ bool ConnectionEngine::preparation_retry_current_locked(CampusArea target) const
 }
 
 int ConnectionEngine::next_check_delay_locked() const {
+    if (early_ && early_->last_signal && policy_.cooling_down(now()) && matches_success_locked(*early_))
+        return static_cast<int>(std::clamp(std::ceil(early_->success_at + 10 - now()), 1.0, 10.0));
+    if (fast_recheck_ && fast_recheck_allowed_locked() && !cooldown_remaining_locked()) return 1;
     if (mode_ == MonitoringMode::recover && !read_only_ && !paused_locked() &&
         !cooldown_remaining_locked() && preparation_retry_ && preparation_retry_current_locked(preparation_retry_->target) &&
         now() < preparation_retry_->after) {
@@ -1452,6 +2012,11 @@ int ConnectionEngine::next_check_delay_locked() const {
 Credentials ConnectionEngine::draft() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return draft_;
+}
+
+bool ConnectionEngine::draft_matches_saved() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return saved_ && saved_->account == trim(draft_.account) && saved_->password == draft_.password;
 }
 
 // ---------------- network memory ----------------
@@ -1495,6 +2060,12 @@ bool ConnectionEngine::restore_memory(const std::optional<std::string>& text) {
     return true;
 }
 
+bool ConnectionEngine::new_network_locked() const {
+    // Merging aliases and Wi-Fi preferences requires the separate network management flow.
+    return requires_physical_binding_ && authentication_route_ && !multiple_physical_ &&
+        remember_blocker_locked().empty() && memory_.matching_ids(descriptors_, hooks_.wall_now()).empty();
+}
+
 std::string ConnectionEngine::remember_blocker_locked() const {
     if (read_only_) return "readOnly";
     if (memory_unreadable_) return "unreadable";
@@ -1516,6 +2087,7 @@ bool ConnectionEngine::commit_memory_locked(NetworkMemory next, const std::vecto
     // The old file is untouched. A revocation still has to hold for this session.
     for (const auto& id : ids_to_suppress) suppressed_.insert(id);
     memory_write_failed_ = true;
+    invalidate_early_locked();
     return false;
 }
 
@@ -1551,6 +2123,7 @@ std::optional<ConnectionEngine::RememberRequest> ConnectionEngine::prepare_remem
         if (policy_.busy() || !remember_blocker_locked().empty()) return std::nullopt;
         const auto operation = policy_.begin(OperationKind::manual);
         if (!operation) return std::nullopt;
+        completed_automatic_id_ = 0;
         request.operation_ = *operation;
         request.epoch_ = epoch_;
         request.memory_generation_ = memory_generation_;
@@ -1593,6 +2166,7 @@ std::optional<ConnectionEngine::CampusVerificationRequest> ConnectionEngine::pre
         if (!can_verify_campus_locked()) return std::nullopt;
         const auto operation = policy_.begin(OperationKind::manual);
         if (!operation) return std::nullopt;
+        completed_automatic_id_ = 0;
         request.operation_ = *operation;
         request.epoch_ = epoch_;
         request.memory_generation_ = memory_generation_;
@@ -1647,6 +2221,7 @@ ConnectionEngine::CampusVerificationResult ConnectionEngine::verify_campus(const
         if (!owns_campus_verification_locked(request)) return CampusVerificationResult::cancelled;
         if (bound) {
             last_discovery_ = discovery;
+            current_verification_at_ = hooks_.wall_now();
             record_routing_locked(request.area_, selection_report, discovery,
                 resolve_campus_routing(request.area_, selection_report, discovery,
                     request.route_.has_value(), request.prefer_teaching_, request.prefer_dormitory_));
@@ -1659,10 +2234,49 @@ ConnectionEngine::CampusVerificationResult ConnectionEngine::verify_campus(const
         // A service check never changes memory age/preference, trust, holds, cooldown or probe history.
         policy_.finish(request.operation_);
         campus_verification_operation_.reset();
+        if (result == CampusVerificationResult::confirmed && can_recheck_tls_locked() &&
+            last_routing_ && last_routing_->decision == RoutingDecision::selected &&
+            last_routing_->choice == CampusArea::teaching && discovery.teaching == Discovery::confirmed &&
+            discovery.issue == CampusVerificationIssue::none && !conflicting_campus_hints_) {
+            tls_hold_->context = campus_service_context_locked();
+            tls_hold_->verified_at = now();
+            tls_hold_->discovery = discovery_revision_;
+            tls_hold_->draft = draft_revision_;
+        }
         status_ = request.previous_status_;
         pending_change_ = true;
     }
     flush();
+    return result;
+}
+
+ConnectionEngine::RememberResult ConnectionEngine::remember_verified_locked(CampusArea scope,
+        const std::vector<std::string>& merging) {
+    RememberResult result;
+    const bool dormitory_scope = scope == CampusArea::dormitory;
+    const bool both = scope == CampusArea::automatic;
+    NetworkMemory next = memory_;
+    const auto id = next.remember(descriptors_.front(), both ? "" : dormitory_scope ? "dormitory" : "teaching",
+                                  true, both || dormitory_scope, hooks_.wall_now(), hooks_.random_hex());
+    if (!id) result = RememberResult::unreliable;
+    else if (hooks_.prepare_memory_merge && [&] {
+        std::vector<std::string> removed;
+        for (const auto& candidate : merging)
+            if (std::none_of(next.records().begin(), next.records().end(), [&](const MemoryRecord& record) { return record.id == candidate; }))
+                removed.push_back(candidate);
+        return !removed.empty() && !hooks_.prepare_memory_merge(*id, removed);
+    }()) result = RememberResult::failed;
+    else if (!commit_memory_locked(std::move(next), {}, *id)) result = RememberResult::failed;
+    else {
+        invalidate_early_locked();
+        if (dormitory_scope) policy_.authorize();  // teaching memory only selects Wi-Fi; it grants no session trust
+        suppressed_.erase(*id);
+        refresh_memory_locked();
+        confirmed_campus_service_ = CampusServiceConfirmation{campus_service_context_locked(), now() + kCampusServiceRefreshSeconds};
+        campus_service_retry_.reset();
+        emit(std::string(copy::text("event.remembered")));
+        result = RememberResult::remembered;
+    }
     return result;
 }
 
@@ -1699,7 +2313,8 @@ ConnectionEngine::RememberResult ConnectionEngine::trust_and_remember(const Reme
         if (!owns_remember_locked(request)) return RememberResult::cancelled;
     }
     auto selection_report = request.selection_report_;
-    if (refresh_selection_hints(request.area_, selection_report)) {
+    if ((request.area_ == CampusArea::automatic && request.route_) ||
+        refresh_selection_hints(request.area_, selection_report)) {
         selection_report = service_.probe_verification_hints(request.token_);
         std::lock_guard<std::mutex> lock(mutex_);
         if (!owns_remember_locked(request)) return RememberResult::cancelled;
@@ -1712,35 +2327,13 @@ ConnectionEngine::RememberResult ConnectionEngine::trust_and_remember(const Reme
         std::lock_guard<std::mutex> lock(mutex_);
         if (!owns_remember_locked(request)) return RememberResult::cancelled;
         last_discovery_ = discovery;
+        current_verification_at_ = hooks_.wall_now();
         record_routing_locked(request.area_, selection_report, discovery,
             resolve_campus_routing(request.area_, selection_report, discovery,
                 request.route_.has_value(), request.prefer_teaching_, request.prefer_dormitory_));
         const auto scope = verified_scope_locked(request.area_, selection_report, discovery,
             request.route_.has_value(), request.prefer_teaching_, request.prefer_dormitory_);
-        if (scope) {
-            const bool dormitory_scope = *scope == CampusArea::dormitory;
-            NetworkMemory next = memory_;
-            const auto id = next.remember(descriptors_.front(), dormitory_scope ? "dormitory" : "teaching",
-                                          true, dormitory_scope, hooks_.wall_now(), hooks_.random_hex());
-            if (!id) result = RememberResult::unreliable;
-            else if (hooks_.prepare_memory_merge && [&] {
-                std::vector<std::string> removed;
-                for (const auto& candidate : request.merging_record_ids_)
-                    if (std::none_of(next.records().begin(), next.records().end(), [&](const MemoryRecord& record) { return record.id == candidate; }))
-                        removed.push_back(candidate);
-                return !removed.empty() && !hooks_.prepare_memory_merge(*id, removed);
-            }()) result = RememberResult::failed;
-            else if (!commit_memory_locked(std::move(next), {}, *id)) result = RememberResult::failed;
-            else {
-                if (dormitory_scope) policy_.authorize();  // teaching memory only selects Wi-Fi; it grants no session trust
-                suppressed_.erase(*id);
-                refresh_memory_locked();
-                confirmed_campus_service_ = CampusServiceConfirmation{campus_service_context_locked(), now() + kCampusServiceRefreshSeconds};
-                campus_service_retry_.reset();
-                emit(std::string(copy::text("event.remembered")));
-                result = RememberResult::remembered;
-            }
-        }
+        if (scope) result = remember_verified_locked(*scope, request.merging_record_ids_);
         // Discovery alone cannot prove Internet connectivity or settle an authentication hold.
         status_ = online_ ? EngineStatus::online : paused_locked() ? EngineStatus::paused : EngineStatus::idle;
         if (result == RememberResult::needsProof && !online_ && !paused_locked()) status_ = EngineStatus::unconfirmed;
