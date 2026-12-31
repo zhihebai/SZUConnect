@@ -215,8 +215,13 @@ void MainWindow::fit_compact_window() {
         const CompactWindow::PageLayout layout{
             ui_.tutorial_visible ? ui_.tutorial_step : 0, ui_.page == Page::settings ? ui_.settings_tab : -1,
             scene_.find("account.account") != nullptr, ui_.settings_guard_expanded, canvas_.text_rendering_info().text_scale};
-        compact_window_.fit_page(hwnd_, layout, measured, composing_ || !edit_id(GetFocus()).empty(),
-                                 animate && !composing_ && owner_ != nullptr);
+        const float target = compact_window_.fit_page(hwnd_, layout, measured, composing_ || !edit_id(GetFocus()).empty(),
+                                                      animate && !composing_ && owner_ != nullptr);
+        if (ui_.home_focus == "settings.guard.disclosure") {
+            scroll_ = {};
+            fit_guard_disclosure(scene_, target - scene_.compact_footer_height);
+            ui_.home_focus.clear();
+        }
     } else if (!popup_refit_)
         compact_window_.fit_content(hwnd_, ui_.anchored, expanded, measured, animate);
     page.viewport.bottom = std::max(page.viewport.top, height_dip() - scene_.compact_footer_height);

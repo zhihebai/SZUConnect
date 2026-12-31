@@ -581,16 +581,21 @@ void network_card(Builder& b, ViewContext& ctx, const EngineSnapshot& snap, cons
         card.row(broken);
         return;
     }
-    const bool offer = !ctx.ui.settings_guard_expanded && (!snap.remembered || snap.needs_network_memory_update) &&
+    const bool offer = (!snap.remembered || snap.needs_network_memory_update) &&
         snap.network_available && snap.can_remember && !app.read_only();
-    if (records.empty() && !offer && !ctx.ui.settings_guard_expanded) {
+    if (records.empty() && !offer) {
         CardRow empty{"settings.networks.empty", "wifi", T("settings.form.none"), T("fluent.network.none")};
         empty.title_role = Role::text;
         card.row(empty);
     }
     for (const auto& record : records)
         network_row(b, card, ctx, record, candidate(record.id), saved.current == record.id, saved.counts.at(app.network_name(record.id)) > 1);
-    if (offer) {
+    if (offer && ctx.ui.settings_guard_expanded) {
+        const auto shown = compact_status(ctx.app, snap, status::present(status::input_from(snap)));
+        CardRow current{"settings.guard.remember.row", "globe", T("compact.history.currentPath"), shown.network};
+        current.title_role = Role::text;
+        card.row(current);
+    } else if (offer) {
         const auto shown = compact_status(ctx.app, snap, status::present(status::input_from(snap)));
         const bool login = shown.offers("loginRemember") && compact_can_login_once(snap, shown);
         CardRow add{"settings.guard.remember.row", "plus", T(login ? "compact.login.remember" : "fluent.network.allow"), shown.network};
@@ -1390,7 +1395,7 @@ void build_compact_settings(Builder& b, ViewContext& ctx, const EngineSnapshot& 
         b.text(T("error.settingsUnreadable"), kLabel, "warning", Role::status, "settings.unreadable");
         b.gap(kRowGap);
     }
-    if (ctx.app.read_only() && !(ctx.ui.settings_tab == kLogin && ctx.ui.settings_guard_expanded)) {
+    if (ctx.app.read_only()) {
         b.text(T("settings.readOnlyLaunch"), TextStyle::caption, "warning", Role::status, "settings.readOnly");
         b.gap(tokens::kSpaceS);
     }

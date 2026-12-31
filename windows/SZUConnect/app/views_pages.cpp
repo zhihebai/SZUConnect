@@ -438,6 +438,16 @@ float focus_scroll_margin(const Widget& item, const Layer& pane) {
     return std::clamp(space / 2, 0.0f, 16.0f);
 }
 
+void fit_guard_disclosure(Scene& scene, float viewport_bottom) {
+    const auto* button = scene.find("settings.guard.disclosure");
+    if (!button) return;
+    auto& pane = scene.pane(*button);
+    const auto* status = scene.find("status.campusVerification");
+    const float bottom = status ? status->rect.bottom : button->rect.bottom;
+    const float limit = button->rect.top - pane.viewport.top;
+    pane.scroll = std::min(limit, std::max(pane.scroll, bottom - viewport_bottom));
+}
+
 void build_scene(Scene& scene, Canvas& canvas, ViewContext& ctx, float width, float height) {
     canvas.set_compact_type(ctx.ui.compact);
     scene.flyout = ctx.ui.compact && ctx.ui.anchored && ctx.ui.tool.empty();
@@ -547,8 +557,11 @@ void build_scene(Scene& scene, Canvas& canvas, ViewContext& ctx, float width, fl
 #ifdef SZU_VIEW_TESTING
     if (!ctx.ui.compact) legacy::caption(scene, ctx.ui, width, bar_h);
 #endif
-    if (ctx.ui.overlays.empty() && !ctx.ui.home_focus.empty()) {
+    // 独立设置窗在确定展开后的高度后再定位，避免先按旧高度滚动再逐帧滚回。
+    const bool defer_guard = ctx.panel && settings && ctx.ui.home_focus == "settings.guard.disclosure";
+    if (!defer_guard && ctx.ui.overlays.empty() && !ctx.ui.home_focus.empty()) {
         if (ctx.ui.home_focus == "page.start") scene.layers[0].scroll = 0;
+        else if (ctx.ui.home_focus == "settings.guard.disclosure") fit_guard_disclosure(scene, height);
         else if (const auto* target = scene.find(ctx.ui.home_focus);
                  target && (target->scrolls || target->id != "records.search")) {
             const float top = target->rect.top;

@@ -326,6 +326,7 @@ extern const Link kOfficialLinks[11];
 void build_scene(Scene& scene, Canvas& canvas, ViewContext& ctx, float width, float height);
 std::wstring_view compact_tooltip_text(const Widget& item);
 float focus_scroll_margin(const Widget& item, const Layer& pane);
+void fit_guard_disclosure(Scene& scene, float viewport_bottom);
 
 // helpers shared by the view files
 std::wstring T(std::string_view key);
